@@ -1,0 +1,10 @@
+#pragma once
+
+#include <initializer_list>
+
+template<class T>
+void append(T &container, std::initializer_list<typename T::value_type> listToPush) {
+    for (auto &value : listToPush) {
+        container.push_back(std::move(value));
+    }
+}

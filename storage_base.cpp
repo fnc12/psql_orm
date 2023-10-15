@@ -1,0 +1,40 @@
+#include "storage_base.hpp"
+
+namespace psql_orm {
+    namespace internal {
+        storage_base::storage_base(std::string_view connectionString, libpq_api libpqApi):
+        connectionString(std::string(connectionString)),
+        libpqApi(std::move(libpqApi))
+        {}
+    
+        storage_base::~storage_base() {
+            if (this->conn) {
+                this->libpqApi.PQfinish(this->conn);
+            }
+        }
+
+        void storage_base::connect() {
+            this->conn = this->libpqApi.PQconnectdb(this->connectionString.c_str());
+            if (this->libpqApi.PQstatus(this->conn) != CONNECTION_OK) {
+                const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
+                throw std::runtime_error(errorText);
+            }
+        }
+    
+        void storage_base::begin() {
+            PGresult *result = this->libpqApi.PQexec(this->conn, "BEGIN");
+            if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
+                const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
+                this->libpqApi.PQclear(result);
+                throw std::runtime_error(errorText);
+            } else {
+                this->libpqApi.PQclear(result);
+            }
+        }
+    
+        void storage_base::end() {
+            PGresult *result = this->libpqApi.PQexec(this->conn, "END");
+            this->libpqApi.PQclear(result);
+        }
+    }
+}
