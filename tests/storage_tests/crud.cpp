@@ -2,10 +2,7 @@
 #include <iostream>
 
 #include "LibpqProxy.hpp"
-#include "storage.hpp"
-#include "table.hpp"
-#include "column.hpp"
-#include "constraints.hpp"
+#include "psql_orm.hpp"
 #include "../framework/algorithm.hpp"
 #include "../tests_common.hpp"
 

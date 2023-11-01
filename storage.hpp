@@ -24,12 +24,27 @@ namespace psql_orm {
             storage_base(connectionString, std::move(libpqApi)), tables(std::move(tables)) {}
             
             template<class O>
-            std::vector<O> get_all() {
-                if (!this->conn) {
-                    throw std::runtime_error("connection is not opened");
-                }
+            void remove_all() {
+                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
-                using Table = typename std::decay<decltype(table)>::type;
+                
+                std::stringstream ss;
+                ss << "DELETE FROM \"" << table.name << "\"";
+                const auto sql = ss.str();
+                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
+                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
+                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
+                    std::string errorString = errorText ? errorText : "";
+                    this->libpqApi.PQclear(result);
+                    throw std::runtime_error(errorString);
+                }
+                this->libpqApi.PQclear(result);
+            }
+            
+            template<class O>
+            std::vector<O> get_all() {
+                this->throwIfNotConnected();
+                auto &table = find_table_by_object<O>(this->tables);
                 
                 std::stringstream ss;
                 ss << "SELECT ";
@@ -81,9 +96,7 @@ namespace psql_orm {
             
             template<class O, class Id>
             void remove(Id id) {
-                if (!this->conn) {
-                    throw std::runtime_error("connection is not opened");
-                }
+                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 using Table = typename std::decay<decltype(table)>::type;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
@@ -109,9 +122,7 @@ namespace psql_orm {
             
             template<class O, class Id>
             O get(Id id) {
-                if (!this->conn) {
-                    throw std::runtime_error("connection is not opened");
-                }
+                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -173,9 +184,7 @@ namespace psql_orm {
             
             template<class O>
             void update(const O &object) {
-                if (!this->conn) {
-                    throw std::runtime_error("connection is not opened");
-                }
+                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -232,9 +241,7 @@ namespace psql_orm {
             
             template<class O>
             void insert(const O &object) {
-                if (!this->conn) {
-                    throw std::runtime_error("connection is not opened");
-                }
+                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 auto &tableName = table.name;
                 std::stringstream ss;

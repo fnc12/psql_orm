@@ -1,13 +1,44 @@
 #include <catch2/catch_all.hpp>
 
 #include "LibpqProxy.hpp"
-#include "storage.hpp"
-#include "table.hpp"
-#include "constraints.hpp"
+#include "psql_orm.hpp"
 #include "../tests_common.hpp"
 #include "../framework/algorithm.hpp"
 
 using namespace psql_orm;
+
+TEST_CASE("remove_all") {
+    struct Object {
+        int id = 0;
+        std::string name;
+    };
+    
+    const std::string_view connectionString = "dbname = yevgeniyzakharov";
+    initTestDb(connectionString);
+    
+    LibpqProxy::calls.clear();
+    decltype(LibpqProxy::calls) expectedCalls;
+    auto storage = make_storage(connectionString,
+                                LibpqProxy::make(),
+                                make_table<Object>("t",
+                                                   make_column("id", &Object::id, primary_key()),
+                                                   make_column("name", &Object::name)));
+    storage.connect();
+    
+    storage.insert(Object{1, "Inna"});
+    
+    REQUIRE(storage.get_all<Object>().size() == 1);
+    
+    LibpqProxy::calls.clear();
+    storage.remove_all<Object>();
+    append(expectedCalls, {
+        LibpqProxy::PQexecCall{Ignored(), "DELETE FROM \"t\""},
+        LibpqProxy::PQresultStatusCall{Ignored()},
+        LibpqProxy::PQclearCall{Ignored()},
+    });
+    REQUIRE(LibpqProxy::calls == expectedCalls);
+    REQUIRE(storage.get_all<Object>().size() == 0);
+}
 
 TEST_CASE("get_all") {
     using Catch::Matchers::UnorderedEquals;

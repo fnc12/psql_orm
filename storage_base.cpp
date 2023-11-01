@@ -36,5 +36,11 @@ namespace psql_orm {
             PGresult *result = this->libpqApi.PQexec(this->conn, "END");
             this->libpqApi.PQclear(result);
         }
+    
+        void storage_base::throwIfNotConnected() {
+            if (!this->conn) {
+                throw std::runtime_error("connection is not opened");
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include "LibpqProxy.hpp"
-#include "storage.hpp"
+#include "psql_orm.hpp"
 
 using namespace psql_orm;
 

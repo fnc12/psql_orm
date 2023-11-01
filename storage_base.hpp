@@ -17,6 +17,8 @@ namespace psql_orm {
             void end();
             
         protected:
+            void throwIfNotConnected();
+            
             const std::string connectionString;
             const libpq_api libpqApi;
             PGconn* conn = nullptr;
