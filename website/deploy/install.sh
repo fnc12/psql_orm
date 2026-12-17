@@ -4,7 +4,8 @@
 # Step "cert" needs psqlorm.org and www.psqlorm.org to resolve to this VPS.
 #
 # Paths and commands can be overridden for a dry run without root, e.g.
-#   SUDO= WEBROOT=/tmp/w CONF=/tmp/c/psqlorm.org ENABLED=/tmp/e NGINX_TEST=true NGINX_RELOAD=true \
+#   SUDO= WEBROOT=/tmp/w CONF=/tmp/c/psqlorm.org REPO_CONF=/tmp/c/psqlorm.org.conf.repo ENABLED=/tmp/e \
+#   NGINX_TEST=true NGINX_RELOAD=true \
 #   LOG_READER= sh deploy/install.sh site
 set -eu
 
@@ -12,6 +13,8 @@ site_dir=$(cd "$(dirname "$0")/.." && pwd)
 SUDO=${SUDO-sudo}
 WEBROOT=${WEBROOT:-/var/www/psqlorm.org/htdocs}
 CONF=${CONF:-/etc/nginx/sites-available/psqlorm.org}
+# Copy of deploy/psqlorm.org.conf as last installed: certbot edits $CONF, so changes are detected against this.
+REPO_CONF=${REPO_CONF:-/etc/nginx/psqlorm.org.conf.repo}
 ENABLED=${ENABLED:-/etc/nginx/sites-enabled}
 NGINX_TEST=${NGINX_TEST:-nginx -t}
 NGINX_RELOAD=${NGINX_RELOAD:-systemctl reload nginx}
@@ -46,12 +49,18 @@ site)
     [ -z "$SUDO" ] || $SUDO chown -R root:www-data "$WEBROOT"
 
     # certbot adds the 443 server to the installed vhost, so it is never overwritten.
+    repo_conf="$site_dir/deploy/psqlorm.org.conf"
     if [ ! -e "$CONF" ]; then
-        $SUDO mkdir -p "$(dirname "$CONF")" "$ENABLED"
-        $SUDO cp "$site_dir/deploy/psqlorm.org.conf" "$CONF"
+        $SUDO mkdir -p "$(dirname "$CONF")" "$(dirname "$REPO_CONF")" "$ENABLED"
+        $SUDO cp "$repo_conf" "$CONF"
+        $SUDO cp "$repo_conf" "$REPO_CONF"
         $SUDO ln -sf "$CONF" "$ENABLED/psqlorm.org"
-    elif ! cmp -s "$site_dir/deploy/psqlorm.org.conf" "$CONF"; then
-        echo "warning: $CONF differs from deploy/psqlorm.org.conf; vhost not updated, merge by hand" >&2
+    elif [ ! -e "$REPO_CONF" ]; then
+        # Installed before $REPO_CONF existed: take the current repo conf as the installed one.
+        $SUDO cp "$repo_conf" "$REPO_CONF"
+        echo "note: $REPO_CONF recorded from deploy/psqlorm.org.conf; check that $CONF matches it apart from certbot's changes" >&2
+    elif ! cmp -s "$repo_conf" "$REPO_CONF"; then
+        echo "warning: deploy/psqlorm.org.conf changed since last install; vhost not updated, merge by hand into $CONF, then: $SUDO cp deploy/psqlorm.org.conf $REPO_CONF" >&2
     fi
 
     if [ -n "$LOG_READER" ] && ! id -nG "$LOG_READER" | grep -qw adm; then
