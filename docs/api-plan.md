@@ -135,8 +135,10 @@ wrote: the server stores them parsed and `pg_get_expr` prints them back normaliz
 explicit, `'x'::text`), so a text comparison with psql_orm's own SQL would report a difference every time. Instead, in
 the same transaction, `sync_schema` creates a temporary table with the declared columns, defaults, checks and
 generated columns (no foreign keys), reads it back through `pg_get_expr` and compares the server's normalized text on
-both sides; the temporary table is dropped with the transaction. Index predicates are compared the same way through
-`pg_get_indexdef` of a temporary index. A difference is applied by replacement, never by guessing: `ALTER COLUMN ...
+both sides; the temporary table is dropped with the transaction. Partial-index predicates are compared the same way: a temporary
+index with the declared predicate on the temporary table, and only the predicate is compared, `pg_get_expr(indpred,
+indrelid)` from `pg_index` on both sides (not `pg_get_indexdef`, which prints the index and table names, and these always
+differ). A difference is applied by replacement, never by guessing: `ALTER COLUMN ...
 SET DEFAULT` / `DROP DEFAULT`; a check constraint that exists only in the database is dropped and one that exists only
 in code is added (checks are matched by normalized expression, so their names do not matter); a generated column or a
 partial index whose expression changed is dropped and recreated, which `sync_schema_simulate()` reports beforehand.
