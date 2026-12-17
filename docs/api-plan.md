@@ -315,10 +315,10 @@ stated in the documentation. Server-side cursors (`DECLARE ... CURSOR`) are not 
 
 ## 8. Asynchronous storage
 
-**D15.** The same shape as `async_storage` of sqlite_orm (`docs/async.md` there): `make_async_storage(io, conninfo,
-tables...)`, every operation returns a lazy `async_task<T>`, an `async_io_context` is driven by `run()`, embedded into a
-host event loop through `native_handle()` + `poll()`, or run on its own thread; `async_when_all`, cursors with
-`co_await cursor.next()`.
+**D15.** The shape of `async_storage` of sqlite_orm (`docs/async.md` there), with one deliberate difference in
+transactions described below: `make_async_storage(io, conninfo, tables...)`, every operation returns a lazy
+`async_task<T>`, an `async_io_context` is driven by `run()`, embedded into a host event loop through `native_handle()` +
+`poll()`, or run on its own thread; `async_when_all`, cursors with `co_await cursor.next()`.
 
 ```cpp
 psql_orm::async_io_context io;
@@ -348,6 +348,14 @@ and portable:
   operations queued while the connection is busy are sent in **pipeline mode** (`PQenterPipelineMode`), so several
   queries share one network round trip. A transaction holds the connection exclusively: the callable receives `tx`,
   an awaitable view of the storage, and other coroutines' operations wait until it ends.
+- **Transactions differ from sqlite_orm.** There, `transaction` takes a synchronous callable,
+  `[](auto& storage) { storage.insert(...); return true; }`, which runs on a fiber with exclusive access to the file,
+  so each statement inside it blocks only that fiber. Here the callable is a coroutine,
+  `[](auto& tx) -> async_task<bool> { co_await tx.insert(...); co_return true; }`: every statement inside a transaction
+  is a network round trip, and a synchronous callable would block the whole `async_io_context` thread on each of them,
+  since there are no fibers (see the first point). Code moved from sqlite_orm's `async_storage` therefore changes in
+  its transactions: `co_await` before each operation, `co_return` instead of `return`. `savepoint` follows the same
+  form. Everything else keeps sqlite_orm's form.
 - Cancellation: `co_await storage.cancel()` sends a cancel request without blocking (`PQcancelStart`, libpq 17), and
   the interrupted operation fails with `pg_error` `57014` (`query_canceled`).
 - `LISTEN` / `NOTIFY`: `co_await storage.listen("channel")`, then `co_await storage.next_notification()` (from
@@ -414,4 +422,6 @@ above.
 - D4: PostgreSQL names where semantics differ (`identity()`, `upsert`), no SQLite-named aliases.
 - D8: binary wire format, `numeric` never as `double`, no implicit unsigned types.
 - D11: no connection pool in 0.1.
+- D15: asynchronous `transaction` / `savepoint` take a coroutine (`co_await tx.insert(...)`, `co_return true`), not a
+  synchronous lambda as in sqlite_orm's `async_storage`.
 - Section 11: the order of features.
