@@ -172,9 +172,11 @@ literals, by one rule implemented once (`internal::sql_literal`), without a conn
 - Integers: decimal digits with no quotes; a negative number is wrapped in parentheses, `(-1)`, so that it never
   merges with a preceding operator.
 - `double` / `float`: a round-trip form without quotes: the shortest one through `std::to_chars` where the standard
-  library has it for floating point (`__cpp_lib_to_chars`; GCC 11, Visual Studio 2019 16.4, Apple libc++ from macOS
-  13.3), otherwise 17 significant digits (9 for `float`) through `std::ostringstream` imbued with `std::locale::classic()`,
-  so the user's locale never puts a comma in; the tests pin the literal for both paths; `NaN`, `Infinity` and
+  library has it for floating point (`__cpp_lib_to_chars`; GCC 11, Visual Studio 2019 16.4), otherwise 17 significant
+  digits (9 for `float`) through `std::ostringstream` imbued with `std::locale::classic()`, so the user's locale never
+  puts a comma in. libc++ (Clang on macOS, Apple Xcode included) does not define `__cpp_lib_to_chars`, so there the
+  fallback is always taken and the literal has 17 significant digits, not the shortest form; the tests pin the literal
+  for both paths; `NaN`, `Infinity` and
   `-Infinity` as `'NaN'::double precision` and the like. `bool`: `TRUE` / `FALSE`. `NULL`: `NULL`.
 - Other types (`numeric`, `uuid`, dates and times, `json`, arrays): `'<text form>'::<type>`, with the text form produced
   by `type_traits<T>::to_literal` (D8). A type without it cannot be used as a constant in the schema; this fails to
