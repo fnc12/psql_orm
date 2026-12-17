@@ -22,7 +22,14 @@ sh website/tests/test_install.sh
 2. In Namecheap DNS set the `A` records of `psqlorm.org` and `www` to the VPS address (`5.189.191.22`), remove the EasyWP ones.
 3. When `dig +short psqlorm.org` shows the VPS: `sh deploy/install.sh cert`. Renewal is done by the certbot timer already on the VPS.
 
-Updating content later: edit files here, copy `website/` to the VPS and run `sh deploy/install.sh site` again. Only the content is updated. The vhost is never overwritten once installed, because certbot adds the HTTPS server to it: if `deploy/psqlorm.org.conf` changed, the script prints `vhost not updated, merge by hand`, and the change has to be merged into `/etc/nginx/sites-available/psqlorm.org` by hand, then `sudo nginx -t && sudo systemctl reload nginx`.
+Updating content later: edit files here, copy `website/` to the VPS and run `sh deploy/install.sh site` again. Only the content is updated. The vhost is never overwritten once installed, because certbot adds the HTTPS server to it. The script keeps a copy of `deploy/psqlorm.org.conf` as last installed in `/etc/nginx/psqlorm.org.conf.repo` and compares the repo conf with that copy, not with the live vhost, so certbot's changes give no warning. If `deploy/psqlorm.org.conf` changed, the script prints `vhost not updated, merge by hand` on every run until the change is merged into `/etc/nginx/sites-available/psqlorm.org` by hand and recorded:
+
+```
+sudo nginx -t && sudo systemctl reload nginx
+sudo cp deploy/psqlorm.org.conf /etc/nginx/psqlorm.org.conf.repo
+```
+
+On a server installed before the copy existed, the first `site` run records the current repo conf as the installed one and prints a note.
 
 ## Logs (telemetry)
 
