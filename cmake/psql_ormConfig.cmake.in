@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+include(PsqlOrmFindLibpq)
+psql_orm_find_libpq()
+
+include("${CMAKE_CURRENT_LIST_DIR}/psql_ormTargets.cmake")
+check_required_components(psql_orm)
