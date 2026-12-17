@@ -160,12 +160,16 @@ literals, by one rule implemented once (`internal::sql_literal`), without a conn
 
 - Only constants from the schema declared in code reach utility statements. No function of the public API passes a
   runtime value into one; there is no `create_index(..., user_value)`.
-- Strings: `'` + text with every `'` doubled + `'`, the rule of `quote_literal` with `standard_conforming_strings =
-  on`. Backslashes are ordinary characters; the `E'...'` form is never produced. A string containing a NUL character
+- Strings: a standard SQL string literal, `'` + text with every `'` doubled + `'`. With `standard_conforming_strings =
+  on` backslashes are ordinary characters (unlike `quote_literal` / `PQescapeLiteral`, which switch to `E'...'` when
+  the text has a backslash); the `E'...'` form is never produced. A string containing a NUL character
   throws, as PostgreSQL cannot store one.
 - Integers: decimal digits with no quotes; a negative number is wrapped in parentheses, `(-1)`, so that it never
   merges with a preceding operator.
-- `double` / `float`: the shortest round-trip form (`std::to_chars`) without quotes; `NaN`, `Infinity` and
+- `double` / `float`: a round-trip form without quotes: the shortest one through `std::to_chars` where the standard
+  library has it for floating point (`__cpp_lib_to_chars`; GCC 11, Visual Studio 2019 16.4, Apple libc++ from macOS
+  13.3), otherwise 17 significant digits (9 for `float`) through `std::ostringstream` imbued with `std::locale::classic()`,
+  so the user's locale never puts a comma in; the tests pin the literal for both paths; `NaN`, `Infinity` and
   `-Infinity` as `'NaN'::double precision` and the like. `bool`: `TRUE` / `FALSE`. `NULL`: `NULL`.
 - Other types (`numeric`, `uuid`, dates and times, `json`, arrays): `'<text form>'::<type>`, with the text form produced
   by `type_traits<T>::to_literal` (D8). A type without it cannot be used as a constant in the schema; this fails to
