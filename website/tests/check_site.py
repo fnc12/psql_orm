@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Checks the static site: every page parses, local links and images exist,
-every <img> has alt/width/height, no WordPress leftovers."""
+every <img> has alt/width/height, no WordPress leftovers, deploy/install.sh
+copies every top-level item of the site."""
 import html.parser
 import pathlib
+import re
 import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PAGES = ["index.html", "pricing-and-license/index.html", "404.html"]
+NOT_DEPLOYED = {"deploy", "tests", "README.md"}
 
 
 class Page(html.parser.HTMLParser):
@@ -67,6 +70,13 @@ def main():
             for key in ("alt", "width", "height"):
                 if key not in img:
                     errors.append(f"{name}: <img src={img.get('src')}> without {key}")
+    script = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+    deployed = set(re.search(r'^content="([^"]*)"', script, re.M).group(1).split())
+    present = {p.name for p in ROOT.iterdir()} - NOT_DEPLOYED
+    for name in sorted(present - deployed):
+        errors.append(f"{name}: not in install.sh content list")
+    for name in sorted(deployed - present):
+        errors.append(f"{name}: in install.sh content list but missing")
     for error in errors:
         print(error)
     print(f"{len(PAGES)} pages, {len(errors)} errors")
