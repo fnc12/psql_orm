@@ -11,13 +11,13 @@ using namespace psql_orm;
 using std::cout;
 using std::endl;
 
-TEST_CASE("crud") {
+TEST_CASE("crud", "[integration]") {
     struct Object {
         int id = 0;
         std::string name;
     };
     
-    const std::string_view connectionString = "dbname = yevgeniyzakharov";
+    const std::string connectionString = testConnectionString();
     initTestDb(connectionString);
     
     LibpqProxy::calls.clear();

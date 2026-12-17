@@ -2,13 +2,14 @@
 
 #include "LibpqProxy.hpp"
 #include "psql_orm.hpp"
+#include "../tests_common.hpp"
 
 using namespace psql_orm;
 
-TEST_CASE("begin end") {
+TEST_CASE("begin end", "[integration]") {
     LibpqProxy::calls.clear();
     decltype(LibpqProxy::calls) expectedCalls;
-    const std::string_view connectionString = "dbname = postgres";
+    const std::string connectionString = testConnectionString();
     {
         auto storage = make_storage(connectionString, LibpqProxy::make());
         
