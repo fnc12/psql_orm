@@ -44,8 +44,10 @@ What is changed, and why:
 
 ## 2. Baseline
 
-**D1. Language and platforms.** The synchronous library needs C++17 (it already relies on `if constexpr` and fold
-expressions; C++17 is what the users of sqlite_orm compile with). The asynchronous part needs C++20 coroutines and is
+**D1. Language and platforms.** The synchronous library needs C++17: the 2023 code already relies on `if constexpr`
+(`table_traits.hpp`) and fold expressions, and keeping C++14 would mean rewriting them as the tag dispatch and recursive
+templates sqlite_orm carries for its C++14 build. This is a deliberate difference: sqlite_orm itself still builds from
+C++14 (its `CMakeLists.txt` falls back to `CMAKE_CXX_STANDARD 14`), psql_orm does not. The asynchronous part needs C++20 coroutines and is
 compiled only where they are available, as in sqlite_orm. C++20 additions are used when present and do not change the
 API: `std::chrono` calendar types for `date` (D8), `std::span` for parameter ranges. Linux, macOS, Windows; GCC, Clang,
 MSVC.
