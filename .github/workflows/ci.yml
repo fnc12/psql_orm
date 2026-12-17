@@ -14,7 +14,7 @@ jobs:
   amalgamation:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: python3 scripts/amalgamate.py --check
 
   linux:
@@ -87,7 +87,7 @@ jobs:
             apt-get update -qq
           fi
           apt-get install -y -qq --no-install-recommends libpq-dev
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -107,7 +107,7 @@ jobs:
       matrix:
         std: [17, 20]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install and start PostgreSQL
         run: |
           brew install libpq postgresql@17
@@ -153,7 +153,7 @@ jobs:
     env:
       PSQL_ORM_TEST_CONNINFO: host=localhost user=postgres password=root dbname=postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install the v141 toolset
         if: matrix.toolset == 'v141'
         shell: pwsh
@@ -178,6 +178,14 @@ jobs:
           -DPSQL_ORM_BUILD_TESTS=${{ matrix.tests }}
           "-DPostgreSQL_ROOT=$env:PGROOT"
       - name: Build
-        run: cmake --build build --config Debug -- /m:1
+        shell: pwsh
+        run: |
+          cmake --build build --config Debug -- /m:1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            # the compiler errors as annotations of the job, readable without the full log
+            Select-String -Path build.log -Pattern ': (fatal )?error ' | Select-Object -First 20 |
+              ForEach-Object { Write-Output "::error::$($_.Line.Trim())" }
+            exit $LASTEXITCODE
+          }
       - name: Test
         run: ctest --test-dir build -C Debug --output-on-failure
