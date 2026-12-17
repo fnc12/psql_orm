@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# Compilers of docs/api-plan.md, D1: the minimums (GCC 9, Clang with libc++ 8, Visual Studio 2017 15.9), the
+# minimums of the asynchronous part (GCC 13, Clang 14, Visual Studio 2019) and current versions. Servers of D3: the
+# oldest and the newest supported PostgreSQL. Every build runs in one thread.
+
+jobs:
+  amalgamation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/amalgamate.py --check
+
+  linux:
+    name: ${{ matrix.name }}, PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC 9, C++17
+            image: ubuntu:22.04
+            packages: g++-9
+            cxx: g++-9
+            std: 17
+            postgres: 15
+          - name: Clang 8 libc++ 8, C++17
+            image: ubuntu:20.04
+            packages: clang-8 libc++-8-dev libc++abi-8-dev
+            pgdg: focal
+            cxx: clang++-8
+            cxxflags: -stdlib=libc++
+            std: 17
+            postgres: 15
+          - name: GCC 13, C++20
+            image: ubuntu:24.04
+            packages: g++-13
+            cxx: g++-13
+            std: 20
+            postgres: 15
+          - name: Clang 14 libc++, C++20
+            image: ubuntu:22.04
+            packages: clang-14 libc++-14-dev libc++abi-14-dev
+            cxx: clang++-14
+            cxxflags: -stdlib=libc++
+            std: 20
+            postgres: 15
+          - name: GCC 14, C++20
+            image: ubuntu:24.04
+            packages: g++-14
+            cxx: g++-14
+            std: 20
+            postgres: 19
+          - name: Clang 18 libc++, C++20
+            image: ubuntu:24.04
+            packages: clang-18 libc++-18-dev libc++abi-18-dev
+            cxx: clang++-18
+            cxxflags: -stdlib=libc++
+            std: 20
+            postgres: 19
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: psql_orm
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      PSQL_ORM_TEST_CONNINFO: host=postgres user=postgres password=psql_orm dbname=postgres
+    steps:
+      - name: Install the compiler, CMake and libpq
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg git cmake make python3 pkg-config ${{ matrix.packages }}
+          if [ -n "${{ matrix.pgdg }}" ]; then
+            # libpq 14 or newer (D3) is not in this release of Ubuntu: take it from the PostgreSQL archive
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+            echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt-archive.postgresql.org/pub/repos/apt ${{ matrix.pgdg }}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+            apt-get update -qq
+          fi
+          apt-get install -y -qq --no-install-recommends libpq-dev
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_CXX_STANDARD=${{ matrix.std }}
+          "-DCMAKE_CXX_FLAGS=${{ matrix.cxxflags }}"
+      - name: Build
+        run: cmake --build build -j1
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: AppleClang, C++${{ matrix.std }}, PostgreSQL 17
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        std: [17, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and start PostgreSQL
+        run: |
+          brew install libpq postgresql@17
+          brew services start postgresql@17
+          for i in $(seq 1 30); do "$(brew --prefix postgresql@17)/bin/pg_isready" -h localhost && break; sleep 1; done
+          echo "PSQL_ORM_TEST_CONNINFO=host=localhost dbname=postgres" >> "$GITHUB_ENV"
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=${{ matrix.std }}
+          -DCMAKE_PREFIX_PATH="$(brew --prefix libpq)"
+      - name: Build
+        run: cmake --build build -j1
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  windows:
+    name: ${{ matrix.name }}, C++${{ matrix.std }}, PostgreSQL 14
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 14.16 is Visual Studio 2017 15.9, the minimum of D1. Catch2 3 does not support it: only the
+          # amalgamated header is compiled and run there, without the Catch2 tests.
+          - name: Visual Studio 2017 15.9 (v141)
+            toolset: v141
+            std: 17
+            tests: OFF
+          # The oldest Visual Studio 2019 toolset that GitHub runners can install is 14.29 (16.11); 16.8 is not
+          # offered by the Visual Studio installer any more.
+          - name: Visual Studio 2019 16.11 (v142)
+            toolset: v142
+            std: 20
+            tests: ON
+          - name: Visual Studio 2022 (v143)
+            toolset: v143
+            std: 17
+            tests: ON
+          - name: Visual Studio 2022 (v143)
+            toolset: v143
+            std: 20
+            tests: ON
+    env:
+      PSQL_ORM_TEST_CONNINFO: host=localhost user=postgres password=root dbname=postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the preinstalled PostgreSQL
+        shell: pwsh
+        run: |
+          $service = Get-Service -Name postgresql*
+          Set-Service -InputObject $service -StartupType Manual
+          Start-Service -InputObject $service
+          Add-Content $env:GITHUB_PATH $env:PGBIN
+      - name: Configure
+        shell: pwsh
+        run: >-
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T ${{ matrix.toolset }}
+          -DCMAKE_CXX_STANDARD=${{ matrix.std }}
+          -DPSQL_ORM_BUILD_TESTS=${{ matrix.tests }}
+          "-DPostgreSQL_ROOT=$env:PGROOT"
+      - name: Build
+        run: cmake --build build --config Debug -- /m:1
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure
