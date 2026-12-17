@@ -29,8 +29,9 @@ assert the exact sequence of libpq calls. These are kept.
 What is changed, and why:
 
 - **Values are pasted into SQL text.** `serialize(std::string)` writes `'` + value + `'` with no escaping: a name with an
-  apostrophe breaks the query, and any user input is an SQL injection. From now on values are never part of the SQL
-  text; they are sent separately as parameters `$1, $2, ...` (D7).
+  apostrophe breaks the query, and any user input is an SQL injection. From now on values of queries are never part of
+  the SQL text; they are sent separately as parameters `$1, $2, ...`. Utility statements (DDL), which take no
+  parameters, get constants from the schema declared in code, written by one escaping rule (D7).
 - **`update` with a composite key joins the key comparisons with `", "`** instead of `AND`; `get`/`remove` do not
   support composite keys at all. Composite primary keys become first-class (D5).
 - **Identifiers are quoted in some places (`"t"`) and not in others (`id`).** All identifiers are quoted, always (D7).
@@ -127,16 +128,58 @@ PostgreSQL advantages used deliberately: DDL is transactional, so `sync_schema` 
 applies everything or nothing; and `ALTER TABLE` can add, drop and retype columns and constraints in place, so tables
 are altered rather than copied. The current schema is read from `pg_catalog` (not `information_schema`, which hides
 identity and expression details). `sync_schema_simulate()` returns the plan without executing it.
+
+Defaults, checks, generated columns and partial-index predicates are compared as expressions, not as the text psql_orm
+wrote: the server stores them parsed and `pg_get_expr` prints them back normalized (`(length(email) > 3)`, casts made
+explicit, `'x'::text`), so a text comparison with psql_orm's own SQL would report a difference every time. Instead, in
+the same transaction, `sync_schema` creates a temporary table with the declared columns, defaults, checks and
+generated columns (no foreign keys), reads it back through `pg_get_expr` and compares the server's normalized text on
+both sides; the temporary table is dropped with the transaction. Index predicates are compared the same way through
+`pg_get_indexdef` of a temporary index. A difference is applied by replacement, never by guessing: `ALTER COLUMN ...
+SET DEFAULT` / `DROP DEFAULT`; a check constraint that exists only in the database is dropped and one that exists only
+in code is added (checks are matched by normalized expression, so their names do not matter); a generated column or a
+partial index whose expression changed is dropped and recreated, which `sync_schema_simulate()` reports beforehand.
 `create_table<T>()`, `drop_table<T>()`, `table_exists<T>()` are provided separately.
 
 ## 4. Queries
 
-**D7. SQL text and parameters.** Every value goes as a parameter (`$1`, `$2`, ...) through `PQexecParams` /
-`PQsendQueryParams`, with its type OID and binary representation (D8). No value is ever written into SQL text,
-including integers, so the same query shape always produces the same SQL, which is what makes prepared statements and
-the server's plan cache effective. Every identifier is double-quoted with embedded quotes doubled (the rule of
-`PQescapeIdentifier`, implemented without a connection so serialization stays testable). Tests compare the produced
-SQL and the parameter list with exact literals.
+**D7. SQL text and parameters.** Two kinds of statements, two rules.
+
+*Queries* (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, and `COPY (SELECT ...)`): every value goes as a parameter
+(`$1`, `$2`, ...) through `PQexecParams` / `PQsendQueryParams`, with its type OID and binary representation (D8). No
+value of a query is ever written into SQL text, including integers, so the same query shape always produces the same
+SQL, which is what makes prepared statements and the server's plan cache effective.
+
+*Utility statements* (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`, `CREATE TYPE ... AS ENUM`, `ALTER TYPE`): the
+PostgreSQL protocol accepts no parameters in them, yet `default_value(...)`, `check(...)`, `generated_always_as(...)`,
+partial indexes `.where(...)` and enum labels (D5) carry constants. These constants are written into the SQL text as
+literals, by one rule implemented once (`internal::sql_literal`), without a connection:
+
+- Only constants from the schema declared in code reach utility statements. No function of the public API passes a
+  runtime value into one; there is no `create_index(..., user_value)`.
+- Strings: `'` + text with every `'` doubled + `'`, the rule of `quote_literal` with `standard_conforming_strings =
+  on`. Backslashes are ordinary characters; the `E'...'` form is never produced. A string containing a NUL character
+  throws, as PostgreSQL cannot store one.
+- Integers: decimal digits with no quotes; a negative number is wrapped in parentheses, `(-1)`, so that it never
+  merges with a preceding operator.
+- `double` / `float`: the shortest round-trip form (`std::to_chars`) without quotes; `NaN`, `Infinity` and
+  `-Infinity` as `'NaN'::double precision` and the like. `bool`: `TRUE` / `FALSE`. `NULL`: `NULL`.
+- Other types (`numeric`, `uuid`, dates and times, `json`, arrays): `'<text form>'::<type>`, with the text form produced
+  by `type_traits<T>::to_literal` (D8). A type without it cannot be used as a constant in the schema; this fails to
+  compile.
+- The rule needs `standard_conforming_strings = on`, the server default since PostgreSQL 9.1. The storage checks
+  `PQparameterStatus(conn, "standard_conforming_strings")` when the connection opens and throws
+  `orm_error_code::unsupported_server_setting` if it is `off`, rather than writing literals that the server would read
+  differently.
+- Tests compare the exact literal for each case above (apostrophe, backslash, negative number, `NaN`, empty string).
+
+Statements outside both kinds take no constants from the user: `LISTEN` / `UNLISTEN` take the channel as an identifier
+(quoted as below), `NOTIFY` is sent as `SELECT pg_notify($1, $2)`, and per-connection settings are applied with
+`SELECT set_config($1, $2, false)` rather than `SET`, so both stay parameterized.
+
+Every identifier is double-quoted with embedded quotes doubled (the rule of `PQescapeIdentifier`, implemented without a
+connection so serialization stays testable). Tests compare the produced SQL and the parameter list with exact
+literals.
 
 The query API mirrors sqlite_orm:
 
@@ -202,7 +245,8 @@ other `std::vector` is an array; `timestamp` and `timestamptz` are distinct C++ 
 common PostgreSQL bug.
 
 Extension point: one trait per type, `psql_orm::type_traits<T>` with the SQL type name, the OID (or the type name to
-resolve at connect, for extension types such as `citext`, `hstore` or PostGIS), `to_binary` and `from_binary`. It
+resolve at connect, for extension types such as `citext`, `hstore` or PostGIS), `to_binary` and `from_binary`, and
+optionally `to_literal` (the text form used for constants in utility statements, D7). It
 replaces the three traits of sqlite_orm (`type_printer`, `statement_binder`, `row_extractor`), because in PostgreSQL
 they always change together.
 
@@ -219,7 +263,8 @@ same type traits. Values still never go into the text.
   (`is_integrity_constraint_violation`, `is_serialization_failure` for `40001` / `40P01`).
 - `psql_orm::connection_error` for failures to connect or a lost connection (`PQstatus() == CONNECTION_BAD`).
 - `std::system_error` with `psql_orm::orm_error_code` for errors of the library itself, as sqlite_orm does
-  (`not_found`, `column_count_mismatch`, `type_mismatch` when a result column's OID does not match the C++ type).
+  (`not_found`, `column_count_mismatch`, `type_mismatch` when a result column's OID does not match the C++ type,
+  `unsupported_server_setting` when `standard_conforming_strings` is `off`, D7).
 
 ## 5. Connection and storage
 
@@ -227,7 +272,8 @@ same type traits. Values still never go into the text.
 `connection_params{{"host", "..."}, {"dbname", "..."}}` passed to `PQconnectdbParams` (no string escaping needed).
 The connection opens lazily on first use, as in sqlite_orm; `storage.open()` opens it eagerly and reports failure
 early. One storage owns one `PGconn` and is not thread-safe, like a `PGconn` itself; it is movable, not copyable.
-`on_open` callback for per-connection setup (`SET search_path`, `SET application_name`). Connection information:
+`on_open` callback for per-connection setup (`search_path`, `application_name`; `storage.set_config(name, value)`
+sends `SELECT set_config($1, $2, false)`, D7). Connection information:
 `server_version()`, `backend_pid()`, `transaction_status()`, `is_open()`, `reset()` (reconnect via `PQreset`).
 `libpq_api` stays as the injection point for tests: `make_storage(conninfo, libpq_api, tables...)`.
 
@@ -332,8 +378,10 @@ Each item is one card and one pull request with tests; each leaves the library u
 2. Executor and errors (D10), connection (D11) with lazy open, `connection_params`, `on_open`.
 3. Parameters and binary format (D7, D8) for `bool`, integers, floats, `text`, `std::optional`; existing CRUD moved to
    parameters, identifiers quoted, composite keys fixed.
-4. Schema DSL: constraints, `identity()`, defaults, checks, foreign keys, composite keys; `create_table`, `drop_table`.
-5. `sync_schema` over `pg_catalog`, in one transaction, with `sync_schema_simulate`.
+4. Schema DSL: constraints, `identity()`, defaults, checks, foreign keys, composite keys; `create_table`, `drop_table`;
+   literals for utility statements (`internal::sql_literal`, D7).
+5. `sync_schema` over `pg_catalog`, in one transaction, with `sync_schema_simulate`; expressions compared through a
+   temporary table (D6).
 6. `insert ... RETURNING`, `insert_range`, `upsert` / `on_conflict`, `returning(...)`.
 7. Conditions and operators; `get_all` / `remove_all` / `update_all` with `where`, `order_by`, `limit`, `offset`.
 8. `select` with `columns`, aggregates, joins, `group_by` / `having`.
@@ -359,7 +407,9 @@ above.
 
 ## 13. Decisions that need the owner
 
-- D1: C++17 for the synchronous library, C++20 only for async.
+- D1: C++17 for the synchronous library (sqlite_orm keeps C++14, psql_orm does not), C++20 only for async.
+- D7: queries only with parameters; constants of the declared schema written into utility statements as literals by
+  one rule; `standard_conforming_strings = off` is refused.
 - D3: libpq 14 as the build minimum (pipeline mode); libpq 17 features used when available.
 - D4: PostgreSQL names where semantics differ (`identity()`, `upsert`), no SQLite-named aliases.
 - D8: binary wire format, `numeric` never as `double`, no implicit unsigned types.
