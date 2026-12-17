@@ -2,29 +2,70 @@
 # Installs the static psqlorm.org site on the VPS (nginx + certbot already there).
 # Run from the website/ directory as a sudoer:  sh deploy/install.sh
 # Step "cert" needs psqlorm.org and www.psqlorm.org to resolve to this VPS.
+#
+# Paths and commands can be overridden for a dry run without root, e.g.
+#   SUDO= WEBROOT=/tmp/w CONF=/tmp/c/psqlorm.org ENABLED=/tmp/e NGINX_TEST=true NGINX_RELOAD=true \
+#   LOG_READER= sh deploy/install.sh site
 set -eu
 
 site_dir=$(cd "$(dirname "$0")/.." && pwd)
-webroot=/var/www/psqlorm.org/htdocs
-conf=/etc/nginx/sites-available/psqlorm.org
+SUDO=${SUDO-sudo}
+WEBROOT=${WEBROOT:-/var/www/psqlorm.org/htdocs}
+CONF=${CONF:-/etc/nginx/sites-available/psqlorm.org}
+ENABLED=${ENABLED:-/etc/nginx/sites-enabled}
+NGINX_TEST=${NGINX_TEST:-nginx -t}
+NGINX_RELOAD=${NGINX_RELOAD:-systemctl reload nginx}
+# User who reads the nginx logs (/var/log/nginx is www-data:adm 0640): added to group adm.
+LOG_READER=${LOG_READER-${SUDO_USER:-$(id -un)}}
+
+# Site content; deploy/, tests/ and README.md stay out of the webroot.
+content="index.html 404.html robots.txt css img pricing-and-license"
+
+need() {
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || [ -x "/usr/sbin/$cmd" ] || { echo "install.sh: '$cmd' not found, install it first" >&2; exit 1; }
+    done
+}
 
 step=${1:-site}
 
 case "$step" in
 site)
-    sudo mkdir -p "$webroot"
-    sudo rsync -a --delete --exclude deploy --exclude tests --exclude README.md "$site_dir/" "$webroot/"
-    sudo chown -R root:www-data "$webroot"
-    if [ ! -e "$conf" ]; then
-        sudo cp "$site_dir/deploy/psqlorm.org.conf" "$conf"
-        sudo ln -sf "$conf" /etc/nginx/sites-enabled/psqlorm.org
+    need cp mkdir rm cmp
+    [ -z "$SUDO" ] || need "$SUDO"
+    [ "$NGINX_TEST" = true ] || need nginx
+    for item in $content; do
+        [ -e "$site_dir/$item" ] || { echo "install.sh: $site_dir/$item missing" >&2; exit 1; }
+    done
+
+    $SUDO rm -rf "$WEBROOT"
+    $SUDO mkdir -p "$WEBROOT"
+    for item in $content; do
+        $SUDO cp -R "$site_dir/$item" "$WEBROOT/"
+    done
+    [ -z "$SUDO" ] || $SUDO chown -R root:www-data "$WEBROOT"
+
+    # certbot adds the 443 server to the installed vhost, so it is never overwritten.
+    if [ ! -e "$CONF" ]; then
+        $SUDO mkdir -p "$(dirname "$CONF")" "$ENABLED"
+        $SUDO cp "$site_dir/deploy/psqlorm.org.conf" "$CONF"
+        $SUDO ln -sf "$CONF" "$ENABLED/psqlorm.org"
+    elif ! cmp -s "$site_dir/deploy/psqlorm.org.conf" "$CONF"; then
+        echo "warning: $CONF differs from deploy/psqlorm.org.conf; vhost not updated, merge by hand" >&2
     fi
-    sudo nginx -t
-    sudo systemctl reload nginx
+
+    if [ -n "$LOG_READER" ] && ! id -nG "$LOG_READER" | grep -qw adm; then
+        $SUDO usermod -aG adm "$LOG_READER"
+        echo "$LOG_READER added to group adm: nginx logs readable after next login"
+    fi
+
+    $SUDO $NGINX_TEST
+    $SUDO $NGINX_RELOAD
     echo "site installed: curl -H 'Host: psqlorm.org' http://127.0.0.1/"
     ;;
 cert)
-    sudo certbot --nginx --non-interactive --agree-tos --redirect \
+    need certbot
+    $SUDO certbot --nginx --non-interactive --agree-tos --redirect \
         -m fnc12@me.com -d psqlorm.org -d www.psqlorm.org
     echo "certificate installed, renewal by the existing certbot timer"
     ;;
