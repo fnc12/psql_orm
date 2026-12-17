@@ -4,6 +4,9 @@
 #include <sstream>  //  std::stringstream
 #include <type_traits>  //  std::decay
 #include <vector>   //  std::vector
+#include <string>   //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <stdexcept>  //  std::runtime_error
 
 #include "storage_base.hpp"
 #include "table_traits.hpp"
