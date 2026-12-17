@@ -50,9 +50,14 @@ What is changed, and why:
 C++20 coroutines and is compiled only where they are available, as in sqlite_orm. C++20 additions are used when present
 and do not change the API: `std::chrono` calendar types for `date` (D8), `std::span` for parameter ranges. Linux,
 macOS, Windows. Minimum compilers are those of sqlite_orm: GCC 9 (libstdc++ 9), Clang with libc++ 8 (Xcode 11),
-Visual Studio 2017 15.9 (`_MSC_VER` 1916); for the asynchronous part GCC 11, Clang 14, Visual Studio 2019 16.8. Library
-features newer than these minimums (floating-point `std::to_chars`, D7) are detected by their feature-test macros and
-have a fallback.
+Visual Studio 2017 15.9 (`_MSC_VER` 1916). The asynchronous part needs GCC 13 or newer, as in sqlite_orm
+(`docs/async.md` there): GCC 11 and 12 miscompile temporaries that live across a suspension in a `co_await`
+expression, which breaks ordinary code such as `co_await storage.insert(User{...})` (D15). sqlite_orm's async part is
+Linux-only and names no Clang or MSVC minimum, so for psql_orm, whose async part runs on all three platforms, Clang 14
+and Visual Studio 2019 16.8 are its own decision; the CI compiler matrix set up in item 1 (section 11) includes GCC 13,
+Clang 14 and Visual Studio 2019 16.8, and from item 17 on the async tests run on exactly these, so the minimums are
+checked, not assumed. Library features newer than these minimums
+(floating-point `std::to_chars`, D7) are detected by their feature-test macros and have a fallback.
 
 **D2. Packaging.** Header-only, with a single amalgamated header `include/psql_orm/psql_orm.h` (as `sqlite_orm.h`) and
 the split headers under `dev/`. CMake target `psql_orm::psql_orm` that links `PostgreSQL::PostgreSQL`
@@ -388,8 +393,8 @@ reads with `COPY (SELECT ...) TO STDOUT`. For bulk loads it is an order of magni
 
 Each item is one card and one pull request with tests; each leaves the library usable.
 
-1. Repository: CMake, header-only layout, amalgamation script, CI with PostgreSQL, README, LICENSE (AGPL-3.0) and
-   COMM-LICENSE. The 2023 tests run green.
+1. Repository: CMake, header-only layout, amalgamation script, CI with PostgreSQL and the compiler matrix of D1
+   (minimums and current versions), README, LICENSE (AGPL-3.0) and COMM-LICENSE. The 2023 tests run green.
 2. Executor and errors (D10), connection (D11) with lazy open, `connection_params`, `on_open`.
 3. Parameters and binary format (D7, D8) for `bool`, integers, floats, `text`, `std::optional`; existing CRUD moved to
    parameters, identifiers quoted, composite keys fixed.
