@@ -154,6 +154,15 @@ jobs:
       PSQL_ORM_TEST_CONNINFO: host=localhost user=postgres password=root dbname=postgres
     steps:
       - uses: actions/checkout@v4
+      - name: Install the v141 toolset
+        if: matrix.toolset == 'v141'
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -property installationPath
+          $arguments = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.v141.x86.x64 --quiet --norestart --nocache"
+          $process = Start-Process -FilePath "$installer\vs_installer.exe" -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) { exit $process.ExitCode }
       - name: Start the preinstalled PostgreSQL
         shell: pwsh
         run: |
