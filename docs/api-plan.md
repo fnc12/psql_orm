@@ -45,13 +45,14 @@ What is changed, and why:
 
 ## 2. Baseline
 
-**D1. Language and platforms.** The synchronous library needs C++17: the 2023 code already relies on `if constexpr`
-(`table_traits.hpp`) and fold expressions, and keeping C++14 would mean rewriting them as the tag dispatch and recursive
-templates sqlite_orm carries for its C++14 build. This is a deliberate difference: sqlite_orm itself still builds from
-C++14 (its `CMakeLists.txt` falls back to `CMAKE_CXX_STANDARD 14`), psql_orm does not. The asynchronous part needs C++20 coroutines and is
-compiled only where they are available, as in sqlite_orm. C++20 additions are used when present and do not change the
-API: `std::chrono` calendar types for `date` (D8), `std::span` for parameter ranges. Linux, macOS, Windows; GCC, Clang,
-MSVC.
+**D1. Language and platforms.** The synchronous library needs C++17, the baseline of sqlite_orm (since 2025), and the
+2023 code already relies on `if constexpr` (`table_traits.hpp:13`) and fold expressions. The asynchronous part needs
+C++20 coroutines and is compiled only where they are available, as in sqlite_orm. C++20 additions are used when present
+and do not change the API: `std::chrono` calendar types for `date` (D8), `std::span` for parameter ranges. Linux,
+macOS, Windows. Minimum compilers are those of sqlite_orm: GCC 9 (libstdc++ 9), Clang with libc++ 8 (Xcode 11),
+Visual Studio 2017 15.9 (`_MSC_VER` 1916); for the asynchronous part GCC 11, Clang 14, Visual Studio 2019 16.8. Library
+features newer than these minimums (floating-point `std::to_chars`, D7) are detected by their feature-test macros and
+have a fallback.
 
 **D2. Packaging.** Header-only, with a single amalgamated header `include/psql_orm/psql_orm.h` (as `sqlite_orm.h`) and
 the split headers under `dev/`. CMake target `psql_orm::psql_orm` that links `PostgreSQL::PostgreSQL`
@@ -415,7 +416,7 @@ above.
 
 ## 13. Decisions that need the owner
 
-- D1: C++17 for the synchronous library (sqlite_orm keeps C++14, psql_orm does not), C++20 only for async.
+- D1: C++17 for the synchronous library (same baseline as sqlite_orm), C++20 only for async.
 - D7: queries only with parameters; constants of the declared schema written into utility statements as literals by
   one rule; `standard_conforming_strings = off` is refused.
 - D3: libpq 14 as the build minimum (pipeline mode); libpq 17 features used when available.
