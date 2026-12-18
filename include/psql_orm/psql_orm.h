@@ -562,7 +562,9 @@ namespace psql_orm {
         }
 
         static T from_binary(std::string_view data) {
-            internal::check_binary_length(data, sizeof(T), internal::signed_integer_type_traits<T, sizeof(T)>::sql_type_name);
+            internal::check_binary_length(data,
+                                          sizeof(T),
+                                          internal::signed_integer_type_traits<T, sizeof(T)>::sql_type_name);
             return T(internal::read_big_endian<unsigned_type>(data));
         }
     };
@@ -1631,7 +1633,8 @@ namespace psql_orm {
                 int columnIndex = 0;
                 table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
                     using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    object.*column.member_pointer = read_field<field_type>(queryResult, row, columnIndex++, column.name);
+                    object.*column.member_pointer =
+                        read_field<field_type>(queryResult, row, columnIndex++, column.name);
                 });
                 return object;
             }
@@ -1647,7 +1650,9 @@ namespace psql_orm {
         return {std::string(connectionString), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::string(connectionString), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     
@@ -1659,7 +1664,9 @@ namespace psql_orm {
         return {std::move(connectionParams), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
 }
@@ -1762,7 +1769,8 @@ namespace psql_orm {
             static constexpr int columns_count = static_cast<int>(std::tuple_size<columns_type>::value);
             static constexpr int primary_key_columns_count = count_true({Cs::has_primary_key...});
             
-            static_assert(count_true({is_column<Cs>::value...}) == columns_count, "Non-column is passed to columns pack");
+            static_assert(count_true({is_column<Cs>::value...}) == columns_count,
+                          "Non-column is passed to columns pack");
             
             table_t(std::string name, columns_type columns):
             table_base{std::move(name)},

@@ -32,7 +32,8 @@ namespace psql_orm {
             static constexpr int columns_count = static_cast<int>(std::tuple_size<columns_type>::value);
             static constexpr int primary_key_columns_count = count_true({Cs::has_primary_key...});
             
-            static_assert(count_true({is_column<Cs>::value...}) == columns_count, "Non-column is passed to columns pack");
+            static_assert(count_true({is_column<Cs>::value...}) == columns_count,
+                          "Non-column is passed to columns pack");
             
             table_t(std::string name, columns_type columns):
             table_base{std::move(name)},

@@ -218,7 +218,8 @@ namespace psql_orm {
                 int columnIndex = 0;
                 table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
                     using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    object.*column.member_pointer = read_field<field_type>(queryResult, row, columnIndex++, column.name);
+                    object.*column.member_pointer =
+                        read_field<field_type>(queryResult, row, columnIndex++, column.name);
                 });
                 return object;
             }
@@ -234,7 +235,9 @@ namespace psql_orm {
         return {std::string(connectionString), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::string(connectionString), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     
@@ -246,7 +249,9 @@ namespace psql_orm {
         return {std::move(connectionParams), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
 }

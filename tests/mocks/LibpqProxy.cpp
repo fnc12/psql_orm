@@ -267,7 +267,8 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQntuplesCall &ntup
 }
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetvalueCall &getvalueCall) {
-    os << "PQgetvalueCall(" << getvalueCall.res << ", " << getvalueCall.tup_num << ", " << getvalueCall.field_num << ")";
+    os << "PQgetvalueCall(" << getvalueCall.res << ", " << getvalueCall.tup_num << ", " << getvalueCall.field_num
+       << ")";
     return os;
 }
 
@@ -277,12 +278,14 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQftypeCall &ftypeC
 }
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetisnullCall &getisnullCall) {
-    os << "PQgetisnullCall(" << getisnullCall.res << ", " << getisnullCall.tup_num << ", " << getisnullCall.field_num << ")";
+    os << "PQgetisnullCall(" << getisnullCall.res << ", " << getisnullCall.tup_num << ", " << getisnullCall.field_num
+       << ")";
     return os;
 }
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetlengthCall &getlengthCall) {
-    os << "PQgetlengthCall(" << getlengthCall.res << ", " << getlengthCall.tup_num << ", " << getlengthCall.field_num << ")";
+    os << "PQgetlengthCall(" << getlengthCall.res << ", " << getlengthCall.tup_num << ", " << getlengthCall.field_num
+       << ")";
     return os;
 }
 

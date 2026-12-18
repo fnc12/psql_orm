@@ -120,7 +120,8 @@ TEST_CASE("types survive the round trip through a real server", "[integration]")
     //  the server stored the values, not their text: compare with what it computes itself
     REQUIRE(execTestSql(connectionString,
                             "SELECT concat_ws(',', flag, small, regular, \"select\", \"Twice\" = 0.1::float8, "
-                            "label, \"maybe \"\"text\"\"\" IS NULL, maybe_int) FROM \"psql_orm values\" WHERE id = 1") ==
+                            "label, \"maybe \"\"text\"\"\" IS NULL, maybe_int) FROM \"psql_orm values\" "
+                            "WHERE id = 1") ==
             "t,-32768,2147483647,-9223372036854775808,t,it's a \\ \"quoted\" Привет,f,-7");
     REQUIRE(execTestSql(connectionString,
                             "SELECT concat_ws(',', single::text, \"Twice\", \"maybe \"\"text\"\"\" IS NULL, "

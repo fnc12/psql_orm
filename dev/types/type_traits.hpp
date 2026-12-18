@@ -133,7 +133,9 @@ namespace psql_orm {
         }
 
         static T from_binary(std::string_view data) {
-            internal::check_binary_length(data, sizeof(T), internal::signed_integer_type_traits<T, sizeof(T)>::sql_type_name);
+            internal::check_binary_length(data,
+                                          sizeof(T),
+                                          internal::signed_integer_type_traits<T, sizeof(T)>::sql_type_name);
             return T(internal::read_big_endian<unsigned_type>(data));
         }
     };
