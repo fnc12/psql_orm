@@ -25,6 +25,9 @@ struct libpq_api {
     char* (*PQfname)(const PGresult *res, int field_num);
     int (*PQntuples)(const PGresult *res);
     char* (*PQgetvalue)(const PGresult *res, int tup_num, int field_num);
+    Oid (*PQftype)(const PGresult *res, int field_num);
+    int (*PQgetisnull)(const PGresult *res, int tup_num, int field_num);
+    int (*PQgetlength)(const PGresult *res, int tup_num, int field_num);
     void (*PQfinish)(PGconn *conn);
     char* (*PQresultErrorMessage)(const PGresult *res);
     const char* (*PQparameterStatus)(const PGconn *conn, const char *paramName);
@@ -48,6 +51,9 @@ PQnfields(::PQnfields),
 PQfname(::PQfname),
 PQntuples(::PQntuples),
 PQgetvalue(::PQgetvalue),
+PQftype(::PQftype),
+PQgetisnull(::PQgetisnull),
+PQgetlength(::PQgetlength),
 PQfinish(::PQfinish),
 PQresultErrorMessage(::PQresultErrorMessage),
 PQparameterStatus(::PQparameterStatus),
