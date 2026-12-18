@@ -74,7 +74,7 @@ TEST_CASE("executor: server error becomes pg_error with every field") {
     }
     REQUIRE(caught);
     std::vector<LibpqProxy::Call> expectedCalls = {
-        LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+        LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQstatusCall{LibpqFake::connection()},
     };
@@ -110,7 +110,7 @@ TEST_CASE("executor: lost connection becomes connection_error") {
                            connection_error,
                            Catch::Matchers::Message("server closed the connection unexpectedly"));
     const std::vector<LibpqProxy::Call> expectedCalls = {
-        LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+        LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQstatusCall{LibpqFake::connection()},
         LibpqProxy::PQerrorMessageCall{LibpqFake::connection()},

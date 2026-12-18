@@ -24,19 +24,6 @@ namespace {
                                                make_column("id", &Object::id, primary_key()),
                                                make_column("name", &Object::name)));
     }
-    
-    //  runs one statement on a connection of its own
-    std::string execOnce(const std::string &connectionString, const std::string &sql) {
-        PGconn *conn = PQconnectdb(connectionString.c_str());
-        REQUIRE(PQstatus(conn) == CONNECTION_OK);
-        PGresult *result = PQexec(conn, sql.c_str());
-        const ExecStatusType status = PQresultStatus(result);
-        std::string value = status == PGRES_TUPLES_OK && PQntuples(result) > 0 ? PQgetvalue(result, 0, 0) : "";
-        PQclear(result);
-        PQfinish(conn);
-        REQUIRE((status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK));
-        return value;
-    }
 }
 
 TEST_CASE("connection opens lazily on a real server", "[integration]") {
@@ -51,9 +38,11 @@ TEST_CASE("connection opens lazily on a real server", "[integration]") {
         LibpqProxy::PQconnectdbCall{connectionString},
         LibpqProxy::PQstatusCall{Ignored()},
         LibpqProxy::PQparameterStatusCall{Ignored(), "standard_conforming_strings"},
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "SELECT \"id\", \"name\" FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
         LibpqProxy::PQntuplesCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     };
@@ -208,7 +197,7 @@ TEST_CASE("lost connection on a real server", "[integration]") {
     };
     const int pid = storage.backend_pid();
     //  with a timeout the call waits until the backend has exited (PostgreSQL 14)
-    REQUIRE(execOnce(connectionString, "SELECT pg_terminate_backend(" + std::to_string(pid) + ", 10000)") == "t");
+    REQUIRE(execTestSql(connectionString, "SELECT pg_terminate_backend(" + std::to_string(pid) + ", 10000)") == "t");
     
     REQUIRE_THROWS_AS(storage.get_all<Object>(), connection_error);
     REQUIRE_FALSE(storage.is_open());

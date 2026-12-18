@@ -39,7 +39,12 @@ TEST_CASE("crud", "[integration]") {
     Object object{1, "Hello"};
     storage.insert(object);
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "INSERT INTO \"t\"(id, name) VALUES (1, 'Hello')"},
+        LibpqProxy::PQexecParamsCall{Ignored(),
+                                     "INSERT INTO \"t\" (\"id\", \"name\") VALUES ($1, $2)",
+                                     {23, 25},
+                                     {binary("\0\0\0\1"), "Hello"},
+                                     {1, 1},
+                                     1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     });
@@ -49,7 +54,12 @@ TEST_CASE("crud", "[integration]") {
     object.name = "world";
     storage.update(object);
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "UPDATE \"t\" SET name = 'world' WHERE id = 1"},
+        LibpqProxy::PQexecParamsCall{Ignored(),
+                                     "UPDATE \"t\" SET \"name\" = $1 WHERE \"id\" = $2",
+                                     {25, 23},
+                                     {"world", binary("\0\0\0\1")},
+                                     {1, 1},
+                                     1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     });
@@ -60,22 +70,41 @@ TEST_CASE("crud", "[integration]") {
     REQUIRE(extratedObject.id == object.id);
     REQUIRE(extratedObject.name == object.name);
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\" WHERE id = 1"},
+        LibpqProxy::PQexecParamsCall{Ignored(),
+                                     "SELECT \"id\", \"name\" FROM \"t\" WHERE \"id\" = $1",
+                                     {23},
+                                     {binary("\0\0\0\1")},
+                                     {1},
+                                     1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQntuplesCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 1},
-        LibpqProxy::PQclearCall{Ignored()}
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
+    });
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 1));
+    append(expectedCalls, {
+        LibpqProxy::PQclearCall{Ignored()},
     });
     REQUIRE(LibpqProxy::calls == expectedCalls);
     
     //  remove
     storage.remove<Object>(1);
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "DELETE FROM \"t\" WHERE id = 1"},
+        LibpqProxy::PQexecParamsCall{Ignored(),
+                                     "DELETE FROM \"t\" WHERE \"id\" = $1",
+                                     {23},
+                                     {binary("\0\0\0\1")},
+                                     {1},
+                                     1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     });
     REQUIRE(LibpqProxy::calls == expectedCalls);
+    REQUIRE_THROWS_MATCHES(storage.get<Object>(1),
+                           std::system_error,
+                           Catch::Matchers::Predicate<std::system_error>([](const std::system_error &error) {
+                               return error.code() == orm_error_code::not_found;
+                           }));
 }

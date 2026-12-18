@@ -34,12 +34,17 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp
         schema/table_tests.cpp
+        statement_serializer/quote_identifier_tests.cpp
         storage_tests/begin_end.cpp
+        storage_tests/composite_key.cpp
         storage_tests/crud.cpp
         storage_tests/non_crud.cpp
+        storage_tests/result_types_mock.cpp
+        storage_tests/types_integration.cpp
         table_traits_tests.cpp
         tests_common.cpp
-        tuple_helper_tests.cpp)
+        tuple_helper_tests.cpp
+        types/type_traits_tests.cpp)
     target_include_directories(psql_orm_tests PRIVATE mocks)
     target_link_libraries(psql_orm_tests PRIVATE psql_orm::dev Catch2::Catch2WithMain)
 
