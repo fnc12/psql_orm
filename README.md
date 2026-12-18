@@ -7,8 +7,7 @@ structs. It talks to the server through libpq. Site: [psqlorm.org](https://psqlo
 **Status: early development.** The API is fixed in advance in [docs/api-plan.md](docs/api-plan.md) and implemented
 one feature at a time in the order of its section 11. What works today is the 2023 core: `make_storage`,
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
-`end`, with the connection and errors of item 2 (below). Until the parameters of item 3 land, values are still written into the SQL text without escaping: do not pass
-untrusted input.
+`end`, with the connection and errors of item 2 and the parameters and types of item 3 (below).
 
 ```cpp
 #include <psql_orm/psql_orm.h>
@@ -58,6 +57,45 @@ Errors:
 - `std::system_error` with `psql_orm::orm_error_code` for errors of the library: `not_found`,
   `column_count_mismatch`, `type_mismatch`, `unsupported_server_setting` (a server with
   `standard_conforming_strings = off` is refused when the connection opens).
+
+## Parameters and types
+
+No value is ever written into the SQL text: every value goes as a parameter `$1`, `$2`, ... with the OID of its type,
+and parameters and results use the binary format of PostgreSQL, which does not depend on session settings and is
+exact for floating point. Every identifier is double-quoted, so table and column names keep their case and may be
+keywords.
+
+```cpp
+storage.insert(User{1, "it's fine"});  // INSERT INTO "users" ("id", "name") VALUES ($1, $2)
+storage.get<User>(1);                  // SELECT "id", "name" FROM "users" WHERE "id" = $1
+```
+
+| C++ | PostgreSQL |
+| --- | --- |
+| `bool` | `boolean` |
+| `int16_t` | `smallint` |
+| `int32_t` | `integer` |
+| `int64_t` | `bigint` |
+| `float` | `real` |
+| `double` | `double precision` |
+| `std::string` (read also from `varchar`, `char`, `name`) | `text` |
+| `std::optional<T>` | `T` or `NULL` |
+
+Unsigned integers do not compile: PostgreSQL has no unsigned types. The type of every result column is checked against
+the C++ field before the rows are read; a column of another type, or a `NULL` into a field that is not
+`std::optional`, is `std::system_error` with `orm_error_code::type_mismatch`. Other types follow in the order of the
+plan; `psql_orm::type_traits<T>` (D8) is where they plug in.
+
+A primary key may have several columns: mark each with `primary_key()`, and pass one id per key column, in the order
+of declaration, to `get` and `remove`; `update` compares all of them.
+
+```cpp
+make_table<Membership>("memberships",
+                       make_column("team", &Membership::team, primary_key()),
+                       make_column("user_id", &Membership::userId, primary_key()),
+                       make_column("role", &Membership::role));
+storage.get<Membership>("core", 7);  // ... WHERE "team" = $1 AND "user_id" = $2
+```
 
 ## Requirements
 
