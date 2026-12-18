@@ -23,7 +23,7 @@ TEST_CASE("remove_all", "[integration]") {
                                 make_table<Object>("t",
                                                    make_column("id", &Object::id, primary_key()),
                                                    make_column("name", &Object::name)));
-    storage.connect();
+    storage.open();
     
     storage.insert(Object{1, "Inna"});
     
@@ -62,7 +62,7 @@ TEST_CASE("get_all", "[integration]") {
                                 make_table<Object>("t",
                                                    make_column("id", &Object::id, primary_key()),
                                                    make_column("name", &Object::name)));
-    storage.connect();
+    storage.open();
     
     //  get 0 objects
     LibpqProxy::calls.clear();

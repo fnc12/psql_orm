@@ -27,10 +27,11 @@ TEST_CASE("crud", "[integration]") {
                                 make_table<Object>("t",
                                                    make_column("id", &Object::id, primary_key()),
                                                    make_column("name", &Object::name)));
-    storage.connect();
+    storage.open();
     append(expectedCalls, {
         LibpqProxy::PQconnectdbCall{std::string(connectionString)},
         LibpqProxy::PQstatusCall{Ignored()},
+        LibpqProxy::PQparameterStatusCall{Ignored(), "standard_conforming_strings"},
     });
     REQUIRE(LibpqProxy::calls == expectedCalls);
     
@@ -76,4 +77,5 @@ TEST_CASE("crud", "[integration]") {
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     });
+    REQUIRE(LibpqProxy::calls == expectedCalls);
 }

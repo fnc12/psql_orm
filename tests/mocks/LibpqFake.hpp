@@ -1,0 +1,73 @@
+#pragma once
+
+#include <deque>
+#include <map>
+#include <string>
+
+#include "libpq_api.hpp"
+
+/**
+ *  libpq without a server, for the paths a real server cannot easily produce: a failed connect, a lost connection,
+ *  error fields, settings. Every call is recorded into LibpqProxy::calls with the call types of LibpqProxy, so a test
+ *  asserts the exact sequence the same way.
+ */
+struct LibpqFake {
+    struct Reply {
+        ExecStatusType status = PGRES_COMMAND_OK;
+        std::map<int, std::string> errorFields;
+        
+        //  the connection is BAD after this reply
+        bool losesConnection = false;
+        
+        //  PQexec returns nullptr
+        bool noResult = false;
+    };
+    
+    static libpq_api make();
+    
+    //  back to a server that accepts the connection and answers PGRES_COMMAND_OK
+    static void reset();
+    
+    static ConnStatusType connectStatus;
+    static ConnStatusType resetStatus;
+    static ConnStatusType status;
+    static std::string errorMessage;
+    static const char *standardConformingStrings;
+    static int serverVersion;
+    static int backendPID;
+    static PGTransactionStatusType transactionStatus;
+    static std::deque<Reply> replies;
+    
+    //  PGresults given out and not yet cleared
+    static int liveResults;
+    
+    static PGconn *connection();
+    
+    static PGconn* PQconnectdb(const char *conninfo);
+    static PGconn* PQconnectdbParams(const char *const *keywords, const char *const *values, int expand_dbname);
+    static ConnStatusType PQstatus(const PGconn *conn);
+    static char* PQerrorMessage(const PGconn *conn);
+    static PGresult* PQexec(PGconn *conn, const char *query);
+    static PGresult* PQexecParams(PGconn *conn,
+                                  const char *command,
+                                  int nParams,
+                                  const Oid *paramTypes,
+                                  const char *const *paramValues,
+                                  const int *paramLengths,
+                                  const int *paramFormats,
+                                  int resultFormat);
+    static ExecStatusType PQresultStatus(const PGresult *res);
+    static char* PQresultErrorField(const PGresult *res, int fieldcode);
+    static void PQclear(PGresult *res);
+    static void PQfinish(PGconn *conn);
+    static const char* PQparameterStatus(const PGconn *conn, const char *paramName);
+    static int PQserverVersion(const PGconn *conn);
+    static int PQbackendPID(const PGconn *conn);
+    static PGTransactionStatusType PQtransactionStatus(const PGconn *conn);
+    static void PQreset(PGconn *conn);
+    
+private:
+    static PGresult *takeReply();
+    
+    static Reply currentReply;
+};

@@ -5,6 +5,328 @@
 // #include "psql_orm.hpp"
 
 
+// #include "errors/orm_error_code.hpp"
+
+#include <string>  //  std::string
+#include <system_error>  //  std::error_code, std::error_category, std::is_error_code_enum
+#include <type_traits>  //  std::true_type
+
+namespace psql_orm {
+
+    /**
+     *  Errors of the library itself, as opposed to errors reported by the server (pg_error) and failures of the
+     *  connection (connection_error). They come as std::system_error with a code of this enum, as in sqlite_orm.
+     */
+    enum class orm_error_code {
+        not_found = 1,
+        column_count_mismatch,
+        type_mismatch,
+        unsupported_server_setting,
+    };
+
+    namespace internal {
+        class orm_error_category : public std::error_category {
+        public:
+            const char *name() const noexcept override {
+                return "psql_orm";
+            }
+
+            std::string message(int code) const override {
+                switch (orm_error_code(code)) {
+                    case orm_error_code::not_found:
+                        return "Not found";
+                    case orm_error_code::column_count_mismatch:
+                        return "Number of result columns does not match the number of mapped columns";
+                    case orm_error_code::type_mismatch:
+                        return "Type of a result column does not match the C++ type";
+                    case orm_error_code::unsupported_server_setting:
+                        return "Server setting is not supported by psql_orm";
+                }
+                return "Unknown error";
+            }
+        };
+    }
+
+    inline const std::error_category &get_orm_error_category() {
+        static const internal::orm_error_category category;
+        return category;
+    }
+
+    inline std::error_code make_error_code(orm_error_code code) {
+        return {int(code), get_orm_error_category()};
+    }
+}
+
+namespace std {
+    template<>
+    struct is_error_code_enum<psql_orm::orm_error_code> : std::true_type {};
+}
+
+// #include "errors/sqlstate.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::error_code, std::error_category, std::is_error_code_enum
+#include <type_traits>  //  std::true_type
+
+namespace psql_orm {
+    namespace internal {
+
+        constexpr int sqlstate_digit_value(char c) {
+            return c >= '0' && c <= '9' ? c - '0' : (c >= 'A' && c <= 'Z' ? c - 'A' + 10 : -1);
+        }
+
+        /**
+         *  A SQLSTATE is five characters out of 0-9 and A-Z; read as a number in base 36 it is the value of a
+         *  std::error_code (36^5 fits in int). -1 for anything that is not a SQLSTATE.
+         */
+        constexpr int sqlstate_value(const char *code, std::size_t size) {
+            if (size != 5) {
+                return -1;
+            }
+            int value = 0;
+            for (std::size_t index = 0; index < size; ++index) {
+                const int digit = sqlstate_digit_value(code[index]);
+                if (digit < 0) {
+                    return -1;
+                }
+                value = value * 36 + digit;
+            }
+            return value;
+        }
+
+        template<std::size_t N>
+        constexpr int sqlstate_value(const char (&code)[N]) {
+            return sqlstate_value(code, N - 1);
+        }
+
+        inline int sqlstate_value(std::string_view code) {
+            return sqlstate_value(code.data(), code.size());
+        }
+
+        inline std::string sqlstate_string(int value) {
+            if (value < 0 || value >= 36 * 36 * 36 * 36 * 36) {
+                return {};
+            }
+            std::string code(5, '0');
+            for (int index = 4; index >= 0; --index) {
+                const int digit = value % 36;
+                code[index] = char(digit < 10 ? '0' + digit : 'A' + digit - 10);
+                value /= 36;
+            }
+            return code;
+        }
+    }
+
+    /**
+     *  SQLSTATE codes of the errors an application most often handles (PostgreSQL documentation, appendix A).
+     *  Any other code reported by the server is compared the same way: pg_error::sqlstate() has the five characters.
+     */
+    enum class sqlstate {
+        integrity_constraint_violation = internal::sqlstate_value("23000"),
+        restrict_violation = internal::sqlstate_value("23001"),
+        not_null_violation = internal::sqlstate_value("23502"),
+        foreign_key_violation = internal::sqlstate_value("23503"),
+        unique_violation = internal::sqlstate_value("23505"),
+        check_violation = internal::sqlstate_value("23514"),
+        exclusion_violation = internal::sqlstate_value("23P01"),
+        string_data_right_truncation = internal::sqlstate_value("22001"),
+        numeric_value_out_of_range = internal::sqlstate_value("22003"),
+        division_by_zero = internal::sqlstate_value("22012"),
+        invalid_text_representation = internal::sqlstate_value("22P02"),
+        active_sql_transaction = internal::sqlstate_value("25001"),
+        read_only_sql_transaction = internal::sqlstate_value("25006"),
+        no_active_sql_transaction = internal::sqlstate_value("25P01"),
+        in_failed_sql_transaction = internal::sqlstate_value("25P02"),
+        invalid_authorization_specification = internal::sqlstate_value("28000"),
+        invalid_password = internal::sqlstate_value("28P01"),
+        invalid_catalog_name = internal::sqlstate_value("3D000"),
+        serialization_failure = internal::sqlstate_value("40001"),
+        deadlock_detected = internal::sqlstate_value("40P01"),
+        syntax_error = internal::sqlstate_value("42601"),
+        insufficient_privilege = internal::sqlstate_value("42501"),
+        undefined_column = internal::sqlstate_value("42703"),
+        datatype_mismatch = internal::sqlstate_value("42804"),
+        undefined_function = internal::sqlstate_value("42883"),
+        undefined_table = internal::sqlstate_value("42P01"),
+        duplicate_table = internal::sqlstate_value("42P07"),
+        too_many_connections = internal::sqlstate_value("53300"),
+        lock_not_available = internal::sqlstate_value("55P03"),
+        query_canceled = internal::sqlstate_value("57014"),
+        admin_shutdown = internal::sqlstate_value("57P01"),
+        internal_error = internal::sqlstate_value("XX000"),
+    };
+
+    namespace internal {
+        class sqlstate_category : public std::error_category {
+        public:
+            const char *name() const noexcept override {
+                return "sqlstate";
+            }
+
+            std::string message(int value) const override {
+                const std::string code = sqlstate_string(value);
+                return code.empty() ? "SQLSTATE unknown" : "SQLSTATE " + code;
+            }
+        };
+    }
+
+    inline const std::error_category &get_sqlstate_category() {
+        static const internal::sqlstate_category category;
+        return category;
+    }
+
+    inline std::error_code make_error_code(sqlstate code) {
+        return {int(code), get_sqlstate_category()};
+    }
+}
+
+namespace std {
+    template<>
+    struct is_error_code_enum<psql_orm::sqlstate> : std::true_type {};
+}
+
+// #include "errors/pg_error.hpp"
+
+#include <string>  //  std::string
+#include <system_error>  //  std::system_error, std::error_code
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+
+    /**
+     *  The fields of an error reported by the server, as PQresultErrorField gives them; absent fields are empty.
+     */
+    struct pg_error_fields {
+        std::string sqlstate;
+        std::string severity;
+        std::string message;
+        std::string detail;
+        std::string hint;
+        std::string schema_name;
+        std::string table_name;
+        std::string column_name;
+        std::string constraint_name;
+    };
+
+    /**
+     *  An error reported by the server. code() is in the SQLSTATE category, so
+     *  `error.code() == psql_orm::sqlstate::unique_violation` works; what() is the primary message.
+     */
+    class pg_error : public std::system_error {
+    public:
+        explicit pg_error(pg_error_fields fields) :
+            std::system_error(std::error_code(internal::sqlstate_value(fields.sqlstate), get_sqlstate_category()),
+                              fields.message),
+            fields(std::move(fields)) {}
+
+        const char *what() const noexcept override {
+            return this->fields.message.c_str();
+        }
+
+        /**
+         *  The five characters of the SQLSTATE, for example "23505".
+         */
+        const std::string &sqlstate() const noexcept {
+            return this->fields.sqlstate;
+        }
+
+        /**
+         *  ERROR, FATAL or PANIC, never localized.
+         */
+        const std::string &severity() const noexcept {
+            return this->fields.severity;
+        }
+
+        const std::string &message() const noexcept {
+            return this->fields.message;
+        }
+
+        const std::string &detail() const noexcept {
+            return this->fields.detail;
+        }
+
+        const std::string &hint() const noexcept {
+            return this->fields.hint;
+        }
+
+        const std::string &schema_name() const noexcept {
+            return this->fields.schema_name;
+        }
+
+        const std::string &table_name() const noexcept {
+            return this->fields.table_name;
+        }
+
+        const std::string &column_name() const noexcept {
+            return this->fields.column_name;
+        }
+
+        const std::string &constraint_name() const noexcept {
+            return this->fields.constraint_name;
+        }
+
+        /**
+         *  Class 23: not null, foreign key, unique, check and exclusion violations.
+         */
+        bool is_integrity_constraint_violation() const noexcept {
+            return this->fields.sqlstate.compare(0, 2, "23") == 0;
+        }
+
+        /**
+         *  40001 or 40P01: the transaction can be retried as a whole.
+         */
+        bool is_serialization_failure() const noexcept {
+            return this->fields.sqlstate == "40001" || this->fields.sqlstate == "40P01";
+        }
+
+    private:
+        pg_error_fields fields;
+    };
+}
+
+// #include "errors/connection_error.hpp"
+
+#include <stdexcept>  //  std::runtime_error
+#include <string>  //  std::string
+
+namespace psql_orm {
+
+    /**
+     *  A failure to connect or a lost connection (PQstatus() == CONNECTION_BAD); what() is the message of libpq.
+     *  After a lost connection the storage reconnects with reset().
+     */
+    class connection_error : public std::runtime_error {
+    public:
+        explicit connection_error(const std::string &message) : std::runtime_error(message) {}
+    };
+}
+
+// #include "connection/connection_params.hpp"
+
+#include <initializer_list>  //  std::initializer_list
+#include <string>  //  std::string
+#include <utility>  //  std::pair
+#include <vector>  //  std::vector
+
+namespace psql_orm {
+
+    /**
+     *  Connection parameters as keyword/value pairs, passed to PQconnectdbParams as they are, so values need no
+     *  escaping: `connection_params{{"host", "localhost"}, {"dbname", "app"}}`. A "dbname" value that is itself a
+     *  connection string or URI is not expanded.
+     */
+    struct connection_params {
+        std::vector<std::pair<std::string, std::string>> entries;
+
+        connection_params() = default;
+
+        connection_params(std::initializer_list<std::pair<std::string, std::string>> entries) : entries(entries) {}
+    };
+}
+
 // #include "storage.hpp"
 
 #include <tuple>    //  std::tuple, std::make_tuple
@@ -13,14 +335,13 @@
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
-#include <stdexcept>  //  std::runtime_error
+#include <system_error>  //  std::system_error
 
 
 // #include "storage_base.hpp"
 
-#include <string_view>
+#include <functional>  //  std::function
 #include <string>
-#include <stdexcept>  //  std::runtime_error
 #include <utility>  //  std::move
 
 
@@ -32,10 +353,20 @@ struct libpq_api {
     libpq_api();
     
     PGconn* (*PQconnectdb)(const char *conninfo);
+    PGconn* (*PQconnectdbParams)(const char *const *keywords, const char *const *values, int expand_dbname);
     ConnStatusType (*PQstatus)(const PGconn *conn);
     char* (*PQerrorMessage)(const PGconn *conn);
     PGresult* (*PQexec)(PGconn *conn, const char *query);
+    PGresult* (*PQexecParams)(PGconn *conn,
+                              const char *command,
+                              int nParams,
+                              const Oid *paramTypes,
+                              const char *const *paramValues,
+                              const int *paramLengths,
+                              const int *paramFormats,
+                              int resultFormat);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
+    char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
     int (*PQnfields)(const PGresult *res);
     char* (*PQfname)(const PGresult *res, int field_num);
@@ -43,79 +374,466 @@ struct libpq_api {
     char* (*PQgetvalue)(const PGresult *res, int tup_num, int field_num);
     void (*PQfinish)(PGconn *conn);
     char* (*PQresultErrorMessage)(const PGresult *res);
+    const char* (*PQparameterStatus)(const PGconn *conn, const char *paramName);
+    int (*PQserverVersion)(const PGconn *conn);
+    int (*PQbackendPID)(const PGconn *conn);
+    PGTransactionStatusType (*PQtransactionStatus)(const PGconn *conn);
+    void (*PQreset)(PGconn *conn);
 };
 
 inline libpq_api::libpq_api():
 PQconnectdb(::PQconnectdb),
+PQconnectdbParams(::PQconnectdbParams),
 PQstatus(::PQstatus),
 PQerrorMessage(::PQerrorMessage),
 PQexec(::PQexec),
+PQexecParams(::PQexecParams),
 PQresultStatus(::PQresultStatus),
+PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
 PQnfields(::PQnfields),
 PQfname(::PQfname),
 PQntuples(::PQntuples),
 PQgetvalue(::PQgetvalue),
 PQfinish(::PQfinish),
-PQresultErrorMessage(::PQresultErrorMessage){}
+PQresultErrorMessage(::PQresultErrorMessage),
+PQparameterStatus(::PQparameterStatus),
+PQserverVersion(::PQserverVersion),
+PQbackendPID(::PQbackendPID),
+PQtransactionStatus(::PQtransactionStatus),
+PQreset(::PQreset){}
+
+// #include "connection/connection_holder.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::move, std::exchange
+#include <variant>  //  std::variant, std::get_if
+#include <vector>  //  std::vector
+
+
+// #include "executor/executor.hpp"
+
+#include <string>  //  std::string, std::to_string
+#include <utility>  //  std::move
+#include <vector>  //  std::vector
+
+
+// #include "executor/result.hpp"
+
+#include <utility>  //  std::exchange
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Owns one PGresult: PQclear in the destructor, on every path, exceptions included.
+         */
+        class result {
+        public:
+            result(const libpq_api &libpqApi, PGresult *handle) : libpqApi(&libpqApi), handle(handle) {}
+
+            result(result &&other) noexcept : libpqApi(other.libpqApi), handle(std::exchange(other.handle, nullptr)) {}
+
+            result(const result &) = delete;
+            result &operator=(const result &) = delete;
+            result &operator=(result &&) = delete;
+
+            ~result() {
+                if (this->handle) {
+                    this->libpqApi->PQclear(this->handle);
+                }
+            }
+
+            PGresult *get() const noexcept {
+                return this->handle;
+            }
+
+        private:
+            const libpq_api *libpqApi = nullptr;
+            PGresult *handle = nullptr;
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Message of libpq without the trailing newline it always has.
+         */
+        inline std::string libpq_message(const char *message) {
+            std::string result = message ? message : "";
+            while (!result.empty() && (result.back() == '\n' || result.back() == '\r')) {
+                result.pop_back();
+            }
+            return result;
+        }
+
+        /**
+         *  Runs statements on an open connection and translates every failure into an exception: connection_error
+         *  when the connection is lost, pg_error with the fields of the server's error otherwise. The PGresult is
+         *  owned by the returned result from the moment libpq gives it.
+         */
+        class executor {
+        public:
+            executor(const libpq_api &libpqApi, PGconn *conn) : libpqApi(libpqApi), conn(conn) {}
+
+            result execute(const std::string &sql, ExecStatusType expectedStatus) const {
+                return this->check(this->libpqApi.PQexec(this->conn, sql.c_str()), expectedStatus);
+            }
+
+            /**
+             *  Parameters are text values ($1, $2, ...), sent in the binary format as `text` (OID 25); the result is
+             *  requested in the binary format.
+             */
+            result execute(const std::string &sql,
+                           const std::vector<std::string> &textParameters,
+                           ExecStatusType expectedStatus) const {
+                constexpr Oid textOid = 25;
+                const int parametersCount = int(textParameters.size());
+                std::vector<Oid> types(textParameters.size(), textOid);
+                std::vector<const char *> values;
+                std::vector<int> lengths;
+                std::vector<int> formats(textParameters.size(), 1);
+                values.reserve(textParameters.size());
+                lengths.reserve(textParameters.size());
+                for (auto &parameter: textParameters) {
+                    values.push_back(parameter.data());
+                    lengths.push_back(int(parameter.size()));
+                }
+                PGresult *handle = this->libpqApi.PQexecParams(this->conn,
+                                                               sql.c_str(),
+                                                               parametersCount,
+                                                               types.data(),
+                                                               values.data(),
+                                                               lengths.data(),
+                                                               formats.data(),
+                                                               1);
+                return this->check(handle, expectedStatus);
+            }
+
+        private:
+            result check(PGresult *handle, ExecStatusType expectedStatus) const {
+                result owner(this->libpqApi, handle);
+                if (!handle) {
+                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                }
+                const ExecStatusType status = this->libpqApi.PQresultStatus(handle);
+                if (status == expectedStatus) {
+                    return owner;
+                }
+                if (this->libpqApi.PQstatus(this->conn) == CONNECTION_BAD) {
+                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                }
+                pg_error_fields fields = this->error_fields(handle);
+                if (fields.message.empty()) {
+                    fields.message = "unexpected result status " + std::to_string(int(status));
+                }
+                throw pg_error(std::move(fields));
+            }
+
+            pg_error_fields error_fields(const PGresult *handle) const {
+                auto field = [this, handle](int fieldCode) {
+                    const char *value = this->libpqApi.PQresultErrorField(handle, fieldCode);
+                    return std::string(value ? value : "");
+                };
+                pg_error_fields fields;
+                fields.sqlstate = field(PG_DIAG_SQLSTATE);
+                fields.severity = field(PG_DIAG_SEVERITY_NONLOCALIZED);
+                fields.message = field(PG_DIAG_MESSAGE_PRIMARY);
+                fields.detail = field(PG_DIAG_MESSAGE_DETAIL);
+                fields.hint = field(PG_DIAG_MESSAGE_HINT);
+                fields.schema_name = field(PG_DIAG_SCHEMA_NAME);
+                fields.table_name = field(PG_DIAG_TABLE_NAME);
+                fields.column_name = field(PG_DIAG_COLUMN_NAME);
+                fields.constraint_name = field(PG_DIAG_CONSTRAINT_NAME);
+                return fields;
+            }
+
+            const libpq_api &libpqApi;
+            PGconn *conn = nullptr;
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Owns the PGconn of a storage. Nothing is connected until open(); a failed open leaves no handle behind,
+         *  so the next open() tries again. Movable, not copyable, like the PGconn it owns.
+         */
+        class connection_holder {
+        public:
+            connection_holder(std::string conninfo, libpq_api libpqApi) :
+                source(std::move(conninfo)), libpqApi(std::move(libpqApi)) {}
+
+            connection_holder(connection_params params, libpq_api libpqApi) :
+                source(std::move(params)), libpqApi(std::move(libpqApi)) {}
+
+            connection_holder(connection_holder &&other) noexcept :
+                source(std::move(other.source)), libpqApi(std::move(other.libpqApi)),
+                conn(std::exchange(other.conn, nullptr)) {}
+
+            connection_holder &operator=(connection_holder &&other) noexcept {
+                if (this != &other) {
+                    this->close();
+                    this->source = std::move(other.source);
+                    this->libpqApi = std::move(other.libpqApi);
+                    this->conn = std::exchange(other.conn, nullptr);
+                }
+                return *this;
+            }
+
+            connection_holder(const connection_holder &) = delete;
+            connection_holder &operator=(const connection_holder &) = delete;
+
+            ~connection_holder() {
+                this->close();
+            }
+
+            /**
+             *  Connects if there is no connection yet; throws connection_error if libpq cannot connect and
+             *  std::system_error(orm_error_code::unsupported_server_setting) if standard_conforming_strings is not
+             *  on (docs/api-plan.md, D7). Returns true if it connected now.
+             */
+            bool open() {
+                if (this->conn) {
+                    return false;
+                }
+                PGconn *handle = this->connect();
+                if (this->libpqApi.PQstatus(handle) != CONNECTION_OK) {
+                    const std::string message = libpq_message(this->libpqApi.PQerrorMessage(handle));
+                    if (handle) {
+                        this->libpqApi.PQfinish(handle);
+                    }
+                    throw connection_error(message);
+                }
+                this->conn = handle;
+                this->check_server_settings();
+                return true;
+            }
+
+            /**
+             *  Reconnects with the same parameters (PQreset). Without a connection it opens one.
+             */
+            void reset() {
+                if (this->open()) {
+                    return;
+                }
+                this->libpqApi.PQreset(this->conn);
+                if (this->libpqApi.PQstatus(this->conn) != CONNECTION_OK) {
+                    const std::string message = libpq_message(this->libpqApi.PQerrorMessage(this->conn));
+                    this->close();
+                    throw connection_error(message);
+                }
+                this->check_server_settings();
+            }
+
+            void close() noexcept {
+                if (this->conn) {
+                    this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
+                }
+            }
+
+            /**
+             *  A connection exists and libpq has not seen it fail.
+             */
+            bool is_open() const {
+                return this->conn && this->libpqApi.PQstatus(this->conn) == CONNECTION_OK;
+            }
+
+            PGconn *get() const noexcept {
+                return this->conn;
+            }
+
+            const libpq_api &api() const noexcept {
+                return this->libpqApi;
+            }
+
+            executor get_executor() const {
+                return {this->libpqApi, this->conn};
+            }
+
+        private:
+            PGconn *connect() const {
+                if (auto conninfo = std::get_if<std::string>(&this->source)) {
+                    return this->libpqApi.PQconnectdb(conninfo->c_str());
+                }
+                auto &params = std::get<connection_params>(this->source);
+                std::vector<const char *> keywords;
+                std::vector<const char *> values;
+                keywords.reserve(params.entries.size() + 1);
+                values.reserve(params.entries.size() + 1);
+                for (auto &entry: params.entries) {
+                    keywords.push_back(entry.first.c_str());
+                    values.push_back(entry.second.c_str());
+                }
+                keywords.push_back(nullptr);
+                values.push_back(nullptr);
+                return this->libpqApi.PQconnectdbParams(keywords.data(), values.data(), 0);
+            }
+
+            void check_server_settings() {
+                const char *value = this->libpqApi.PQparameterStatus(this->conn, "standard_conforming_strings");
+                if (!value || std::string_view(value) != "on") {
+                    this->close();
+                    throw std::system_error(make_error_code(orm_error_code::unsupported_server_setting),
+                                            "standard_conforming_strings must be on");
+                }
+            }
+
+            std::variant<std::string, connection_params> source;
+            libpq_api libpqApi;
+            PGconn *conn = nullptr;
+        };
+    }
+}
 
 namespace psql_orm {
     namespace internal {
         struct storage_base {
-            storage_base(std::string_view connectionString, libpq_api libpqApi);
-            ~storage_base();
+            storage_base(std::string connectionString, libpq_api libpqApi);
+            storage_base(connection_params connectionParams, libpq_api libpqApi);
+
+            /**
+             *  Called with the new PGconn every time the storage connects: on the first use, on open() and after
+             *  reset(). For per-connection setup, for example `storage.set_config("search_path", "app")`.
+             */
+            std::function<void(PGconn *)> on_open;
             
-            void connect();
+            /**
+             *  Connects now instead of on first use, to report a failure early. Does nothing if connected.
+             */
+            void open();
+            
+            bool is_open() const;
+            
+            /**
+             *  Reconnects with the same parameters (PQreset), for example after a connection_error.
+             */
+            void reset();
+            
+            /**
+             *  PQserverVersion: 190001 for 19.1. Connects if needed.
+             */
+            int server_version();
+            
+            /**
+             *  PQbackendPID. Connects if needed.
+             */
+            int backend_pid();
+            
+            /**
+             *  PQtransactionStatus; PQTRANS_UNKNOWN if not connected.
+             */
+            PGTransactionStatusType transaction_status() const;
+            
+            /**
+             *  Sets a server setting for the session: `SELECT set_config($1, $2, false)`.
+             */
+            void set_config(const std::string &name, const std::string &value);
             
             void begin();
             void end();
             
         protected:
-            void throwIfNotConnected();
+            const libpq_api &libpqApi() const {
+                return this->connection.api();
+            }
             
-            const std::string connectionString;
-            const libpq_api libpqApi;
-            PGconn* conn = nullptr;
+            /**
+             *  The executor of the connection, connecting first if there is no connection yet.
+             */
+            executor get_executor();
+            
+            void open_connection();
+            
+            /**
+             *  Calls on_open; if it throws, the connection is closed, so the next use connects and calls it again.
+             */
+            void notify_open();
+            
+            connection_holder connection;
         };
 
-        inline storage_base::storage_base(std::string_view connectionString, libpq_api libpqApi):
-        connectionString(std::string(connectionString)),
-        libpqApi(std::move(libpqApi))
+        inline storage_base::storage_base(std::string connectionString, libpq_api libpqApi):
+        connection(std::move(connectionString), std::move(libpqApi))
         {}
-    
-        inline storage_base::~storage_base() {
-            if (this->conn) {
-                this->libpqApi.PQfinish(this->conn);
-            }
+
+        inline storage_base::storage_base(connection_params connectionParams, libpq_api libpqApi):
+        connection(std::move(connectionParams), std::move(libpqApi))
+        {}
+
+        inline void storage_base::open() {
+            this->open_connection();
         }
 
-        inline void storage_base::connect() {
-            this->conn = this->libpqApi.PQconnectdb(this->connectionString.c_str());
-            if (this->libpqApi.PQstatus(this->conn) != CONNECTION_OK) {
-                const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
-                throw std::runtime_error(errorText);
+        inline bool storage_base::is_open() const {
+            return this->connection.is_open();
+        }
+
+        inline void storage_base::reset() {
+            if (!this->connection.get()) {
+                this->open_connection();
+                return;
             }
+            this->connection.reset();
+            this->notify_open();
+        }
+
+        inline int storage_base::server_version() {
+            this->open_connection();
+            return this->connection.api().PQserverVersion(this->connection.get());
+        }
+
+        inline int storage_base::backend_pid() {
+            this->open_connection();
+            return this->connection.api().PQbackendPID(this->connection.get());
+        }
+
+        inline PGTransactionStatusType storage_base::transaction_status() const {
+            if (!this->connection.get()) {
+                return PQTRANS_UNKNOWN;
+            }
+            return this->connection.api().PQtransactionStatus(this->connection.get());
+        }
+
+        inline void storage_base::set_config(const std::string &name, const std::string &value) {
+            this->get_executor().execute("SELECT set_config($1, $2, false)", {name, value}, PGRES_TUPLES_OK);
         }
     
         inline void storage_base::begin() {
-            PGresult *result = this->libpqApi.PQexec(this->conn, "BEGIN");
-            if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
-                this->libpqApi.PQclear(result);
-                throw std::runtime_error(errorText);
-            } else {
-                this->libpqApi.PQclear(result);
-            }
+            this->get_executor().execute("BEGIN", PGRES_COMMAND_OK);
         }
     
         inline void storage_base::end() {
-            PGresult *result = this->libpqApi.PQexec(this->conn, "END");
-            this->libpqApi.PQclear(result);
+            this->get_executor().execute("END", PGRES_COMMAND_OK);
         }
-    
-        inline void storage_base::throwIfNotConnected() {
-            if (!this->conn) {
-                throw std::runtime_error("connection is not opened");
+
+        inline executor storage_base::get_executor() {
+            this->open_connection();
+            return this->connection.get_executor();
+        }
+
+        inline void storage_base::open_connection() {
+            if (this->connection.open()) {
+                this->notify_open();
+            }
+        }
+
+        inline void storage_base::notify_open() {
+            if (!this->on_open) {
+                return;
+            }
+            try {
+                this->on_open(this->connection.get());
+            } catch (...) {
+                this->connection.close();
+                throw;
             }
         }
     }
@@ -257,30 +975,24 @@ namespace psql_orm {
             
             tables_type tables;
             
-            storage_t(std::string_view connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(connectionString, std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
+            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            
+            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
             template<class O>
             void remove_all() {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 std::stringstream ss;
                 ss << "DELETE FROM \"" << table.name << "\"";
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O>
             std::vector<O> get_all() {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 std::stringstream ss;
@@ -298,19 +1010,13 @@ namespace psql_orm {
                 ss << " FROM \"" << table.name << "\"";
                 
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_TUPLES_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                const int resultFieldsCount = this->libpqApi.PQnfields(result);
+                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
+                PGresult *result = queryResult.get();
+                const int resultFieldsCount = this->libpqApi().PQnfields(result);
                 if (resultFieldsCount != allColumnNamesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("incorrect number of fields (" + std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
                 }
-                const int resultTuplesCount = this->libpqApi.PQntuples(result);
+                const int resultTuplesCount = this->libpqApi().PQntuples(result);
                 std::vector<O> objects;
                 for (int tupleIndex = 0; tupleIndex < resultTuplesCount; ++tupleIndex) {
                     columnIndex = 0;
@@ -319,7 +1025,7 @@ namespace psql_orm {
                         using Column = typename std::decay<decltype(column)>::type;
                         using FieldType = typename Column::field_type;
                         
-                        const char* fieldString = this->libpqApi.PQgetvalue(result, tupleIndex, columnIndex);
+                        const char* fieldString = this->libpqApi().PQgetvalue(result, tupleIndex, columnIndex);
                         row_extractor<FieldType> extractor;
                         auto memberPointer = column.member_pointer;
                         object.*memberPointer = extractor.extract(fieldString);
@@ -327,13 +1033,11 @@ namespace psql_orm {
                     });
                     objects.push_back(std::move(object));
                 }
-                this->libpqApi.PQclear(result);
                 return objects;
             }
             
             template<class O, class Id>
             void remove(Id id) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 using Table = typename std::decay<decltype(table)>::type;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
@@ -347,19 +1051,11 @@ namespace psql_orm {
                     }
                 });
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O, class Id>
             O get(Id id) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -386,22 +1082,15 @@ namespace psql_orm {
                     }
                 });
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_TUPLES_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                const int resultTuplesCount = this->libpqApi.PQntuples(result);
+                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
+                PGresult *result = queryResult.get();
+                const int resultTuplesCount = this->libpqApi().PQntuples(result);
                 if (0 == resultTuplesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("not found");
+                    throw std::system_error(make_error_code(orm_error_code::not_found));
                 }
-                const int resultFieldsCount = this->libpqApi.PQnfields(result);
+                const int resultFieldsCount = this->libpqApi().PQnfields(result);
                 if (resultFieldsCount != allColumnNamesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("incorrect number of fields (" + std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
                 }
                 O object;
                 columnIndex = 0;
@@ -409,19 +1098,17 @@ namespace psql_orm {
                     using Column = typename std::decay<decltype(column)>::type;
                     using FieldType = typename Column::field_type;
                     
-                    const char* fieldString = this->libpqApi.PQgetvalue(result, 0, columnIndex);
+                    const char* fieldString = this->libpqApi().PQgetvalue(result, 0, columnIndex);
                     row_extractor<FieldType> extractor;
                     auto memberPointer = column.member_pointer;
                     object.*memberPointer = extractor.extract(fieldString);
                     ++columnIndex;
                 });
-                this->libpqApi.PQclear(result);
                 return object;
             }
             
             template<class O>
             void update(const O &object) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -466,19 +1153,11 @@ namespace psql_orm {
                     }
                 }
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O>
             void insert(const O &object) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 auto &tableName = table.name;
                 std::stringstream ss;
@@ -508,18 +1187,15 @@ namespace psql_orm {
                 }
                 ss << ")";
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
         };
     }
     
+    /**
+     *  A storage over a libpq connection string or URI (`postgresql://user@host/db`). Nothing connects until the
+     *  first operation or open().
+     */
     template<class ...Ts>
     inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, Ts ...tables) {
         return {std::string(connectionString), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
@@ -527,6 +1203,18 @@ namespace psql_orm {
     template<class ...Ts>
     inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, libpq_api libpqApi, Ts ...tables) {
         return {std::string(connectionString), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
+    }
+    
+    /**
+     *  A storage over keyword/value connection parameters, passed to PQconnectdbParams.
+     */
+    template<class ...Ts>
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, Ts ...tables) {
+        return {std::move(connectionParams), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
+    }
+    template<class ...Ts>
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, libpq_api libpqApi, Ts ...tables) {
+        return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
 }
 

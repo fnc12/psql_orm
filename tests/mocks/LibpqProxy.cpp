@@ -7,10 +7,13 @@ static std::string StirngFromCString(const char *cString) {
 libpq_api LibpqProxy::make() {
     libpq_api result;
     result.PQconnectdb = LibpqProxy::PQconnectdb;
+    result.PQconnectdbParams = LibpqProxy::PQconnectdbParams;
     result.PQstatus = LibpqProxy::PQstatus;
     result.PQerrorMessage = LibpqProxy::PQerrorMessage;
     result.PQexec = LibpqProxy::PQexec;
+    result.PQexecParams = LibpqProxy::PQexecParams;
     result.PQresultStatus = LibpqProxy::PQresultStatus;
+    result.PQresultErrorField = LibpqProxy::PQresultErrorField;
     result.PQclear = LibpqProxy::PQclear;
     result.PQnfields = LibpqProxy::PQnfields;
     result.PQfname = LibpqProxy::PQfname;
@@ -18,12 +21,27 @@ libpq_api LibpqProxy::make() {
     result.PQgetvalue = LibpqProxy::PQgetvalue;
     result.PQfinish = LibpqProxy::PQfinish;
     result.PQresultErrorMessage = LibpqProxy::PQresultErrorMessage;
+    result.PQparameterStatus = LibpqProxy::PQparameterStatus;
+    result.PQserverVersion = LibpqProxy::PQserverVersion;
+    result.PQbackendPID = LibpqProxy::PQbackendPID;
+    result.PQtransactionStatus = LibpqProxy::PQtransactionStatus;
+    result.PQreset = LibpqProxy::PQreset;
     return result;
 }
 
 PGconn* LibpqProxy::PQconnectdb(const char *conninfo) {
     calls.push_back(PQconnectdbCall{StirngFromCString(conninfo)});
     return ::PQconnectdb(conninfo);
+}
+
+PGconn* LibpqProxy::PQconnectdbParams(const char *const *keywords, const char *const *values, int expand_dbname) {
+    PQconnectdbParamsCall call;
+    for (int index = 0; keywords[index]; ++index) {
+        call.params.emplace_back(keywords[index], StirngFromCString(values[index]));
+    }
+    call.expand_dbname = expand_dbname;
+    calls.push_back(std::move(call));
+    return ::PQconnectdbParams(keywords, values, expand_dbname);
 }
 
 ConnStatusType LibpqProxy::PQstatus(const PGconn *conn) {
@@ -41,9 +59,42 @@ PGresult* LibpqProxy::PQexec(PGconn *conn, const char *query) {
     return ::PQexec(conn, query);
 }
 
+PGresult* LibpqProxy::PQexecParams(PGconn *conn,
+                                   const char *command,
+                                   int nParams,
+                                   const Oid *paramTypes,
+                                   const char *const *paramValues,
+                                   const int *paramLengths,
+                                   const int *paramFormats,
+                                   int resultFormat) {
+    PQexecParamsCall call;
+    call.conn = conn;
+    call.command = StirngFromCString(command);
+    for (int index = 0; index < nParams; ++index) {
+        call.paramTypes.push_back(paramTypes ? paramTypes[index] : 0);
+        const int format = paramFormats ? paramFormats[index] : 0;
+        call.paramFormats.push_back(format);
+        if (!paramValues[index]) {
+            call.paramValues.emplace_back("NULL");
+        } else if (format == 1) {
+            call.paramValues.emplace_back(paramValues[index], std::size_t(paramLengths[index]));
+        } else {
+            call.paramValues.emplace_back(paramValues[index]);
+        }
+    }
+    call.resultFormat = resultFormat;
+    calls.push_back(std::move(call));
+    return ::PQexecParams(conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat);
+}
+
 ExecStatusType LibpqProxy::PQresultStatus(const PGresult *res) {
     calls.push_back(PQresultStatusCall{res});
     return ::PQresultStatus(res);
+}
+
+char* LibpqProxy::PQresultErrorField(const PGresult *res, int fieldcode) {
+    calls.push_back(PQresultErrorFieldCall{res, fieldcode});
+    return ::PQresultErrorField(res, fieldcode);
 }
 
 void LibpqProxy::PQclear(PGresult *res) {
@@ -81,10 +132,44 @@ char *LibpqProxy::PQresultErrorMessage(const PGresult *res) {
     return ::PQresultErrorMessage(res);
 }
 
+const char* LibpqProxy::PQparameterStatus(const PGconn *conn, const char *paramName) {
+    calls.push_back(PQparameterStatusCall{conn, StirngFromCString(paramName)});
+    return ::PQparameterStatus(conn, paramName);
+}
+
+int LibpqProxy::PQserverVersion(const PGconn *conn) {
+    calls.push_back(PQserverVersionCall{conn});
+    return ::PQserverVersion(conn);
+}
+
+int LibpqProxy::PQbackendPID(const PGconn *conn) {
+    calls.push_back(PQbackendPIDCall{conn});
+    return ::PQbackendPID(conn);
+}
+
+PGTransactionStatusType LibpqProxy::PQtransactionStatus(const PGconn *conn) {
+    calls.push_back(PQtransactionStatusCall{conn});
+    return ::PQtransactionStatus(conn);
+}
+
+void LibpqProxy::PQreset(PGconn *conn) {
+    calls.push_back(PQresetCall{conn});
+    ::PQreset(conn);
+}
+
 std::vector<LibpqProxy::Call> LibpqProxy::calls;
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQconnectdbCall &connectdbCall) {
     os << "PQconnectdbCall(" << connectdbCall.conninfo << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQconnectdbParamsCall &connectdbParamsCall) {
+    os << "PQconnectdbParamsCall(";
+    for (auto &param : connectdbParamsCall.params) {
+        os << param.first << "=" << param.second << " ";
+    }
+    os << connectdbParamsCall.expand_dbname << ")";
     return os;
 }
 
@@ -103,8 +188,23 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecCall &execCal
     return os;
 }
 
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &execParamsCall) {
+    os << "PQexecParamsCall(" << execParamsCall.conn << ", " << execParamsCall.command;
+    for (std::size_t index = 0; index < execParamsCall.paramValues.size(); ++index) {
+        os << ", [" << execParamsCall.paramTypes[index] << " " << execParamsCall.paramFormats[index] << " "
+           << execParamsCall.paramValues[index] << "]";
+    }
+    os << ", " << execParamsCall.resultFormat << ")";
+    return os;
+}
+
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultStatusCall &resultStatusCall) {
     os << "PQresultStatusCall(" << resultStatusCall.res << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorFieldCall &resultErrorFieldCall) {
+    os << "PQresultErrorFieldCall(" << resultErrorFieldCall.res << ", " << resultErrorFieldCall.fieldcode << ")";
     return os;
 }
 
@@ -140,5 +240,30 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQfinishCall &finis
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorMessageCall &finishCall) {
     os << "PQresultErrorMessageCall(" << finishCall.res << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQparameterStatusCall &parameterStatusCall) {
+    os << "PQparameterStatusCall(" << parameterStatusCall.conn << ", " << parameterStatusCall.paramName << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQserverVersionCall &serverVersionCall) {
+    os << "PQserverVersionCall(" << serverVersionCall.conn << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQbackendPIDCall &backendPIDCall) {
+    os << "PQbackendPIDCall(" << backendPIDCall.conn << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQtransactionStatusCall &transactionStatusCall) {
+    os << "PQtransactionStatusCall(" << transactionStatusCall.conn << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresetCall &resetCall) {
+    os << "PQresetCall(" << resetCall.conn << ")";
     return os;
 }

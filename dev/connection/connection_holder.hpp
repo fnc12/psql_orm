@@ -1,0 +1,148 @@
+#pragma once
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::move, std::exchange
+#include <variant>  //  std::variant, std::get_if
+#include <vector>  //  std::vector
+
+#include "../libpq_api.hpp"
+#include "../errors/connection_error.hpp"
+#include "../errors/orm_error_code.hpp"
+#include "../executor/executor.hpp"
+#include "connection_params.hpp"
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Owns the PGconn of a storage. Nothing is connected until open(); a failed open leaves no handle behind,
+         *  so the next open() tries again. Movable, not copyable, like the PGconn it owns.
+         */
+        class connection_holder {
+        public:
+            connection_holder(std::string conninfo, libpq_api libpqApi) :
+                source(std::move(conninfo)), libpqApi(std::move(libpqApi)) {}
+
+            connection_holder(connection_params params, libpq_api libpqApi) :
+                source(std::move(params)), libpqApi(std::move(libpqApi)) {}
+
+            connection_holder(connection_holder &&other) noexcept :
+                source(std::move(other.source)), libpqApi(std::move(other.libpqApi)),
+                conn(std::exchange(other.conn, nullptr)) {}
+
+            connection_holder &operator=(connection_holder &&other) noexcept {
+                if (this != &other) {
+                    this->close();
+                    this->source = std::move(other.source);
+                    this->libpqApi = std::move(other.libpqApi);
+                    this->conn = std::exchange(other.conn, nullptr);
+                }
+                return *this;
+            }
+
+            connection_holder(const connection_holder &) = delete;
+            connection_holder &operator=(const connection_holder &) = delete;
+
+            ~connection_holder() {
+                this->close();
+            }
+
+            /**
+             *  Connects if there is no connection yet; throws connection_error if libpq cannot connect and
+             *  std::system_error(orm_error_code::unsupported_server_setting) if standard_conforming_strings is not
+             *  on (docs/api-plan.md, D7). Returns true if it connected now.
+             */
+            bool open() {
+                if (this->conn) {
+                    return false;
+                }
+                PGconn *handle = this->connect();
+                if (this->libpqApi.PQstatus(handle) != CONNECTION_OK) {
+                    const std::string message = libpq_message(this->libpqApi.PQerrorMessage(handle));
+                    if (handle) {
+                        this->libpqApi.PQfinish(handle);
+                    }
+                    throw connection_error(message);
+                }
+                this->conn = handle;
+                this->check_server_settings();
+                return true;
+            }
+
+            /**
+             *  Reconnects with the same parameters (PQreset). Without a connection it opens one.
+             */
+            void reset() {
+                if (this->open()) {
+                    return;
+                }
+                this->libpqApi.PQreset(this->conn);
+                if (this->libpqApi.PQstatus(this->conn) != CONNECTION_OK) {
+                    const std::string message = libpq_message(this->libpqApi.PQerrorMessage(this->conn));
+                    this->close();
+                    throw connection_error(message);
+                }
+                this->check_server_settings();
+            }
+
+            void close() noexcept {
+                if (this->conn) {
+                    this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
+                }
+            }
+
+            /**
+             *  A connection exists and libpq has not seen it fail.
+             */
+            bool is_open() const {
+                return this->conn && this->libpqApi.PQstatus(this->conn) == CONNECTION_OK;
+            }
+
+            PGconn *get() const noexcept {
+                return this->conn;
+            }
+
+            const libpq_api &api() const noexcept {
+                return this->libpqApi;
+            }
+
+            executor get_executor() const {
+                return {this->libpqApi, this->conn};
+            }
+
+        private:
+            PGconn *connect() const {
+                if (auto conninfo = std::get_if<std::string>(&this->source)) {
+                    return this->libpqApi.PQconnectdb(conninfo->c_str());
+                }
+                auto &params = std::get<connection_params>(this->source);
+                std::vector<const char *> keywords;
+                std::vector<const char *> values;
+                keywords.reserve(params.entries.size() + 1);
+                values.reserve(params.entries.size() + 1);
+                for (auto &entry: params.entries) {
+                    keywords.push_back(entry.first.c_str());
+                    values.push_back(entry.second.c_str());
+                }
+                keywords.push_back(nullptr);
+                values.push_back(nullptr);
+                return this->libpqApi.PQconnectdbParams(keywords.data(), values.data(), 0);
+            }
+
+            void check_server_settings() {
+                const char *value = this->libpqApi.PQparameterStatus(this->conn, "standard_conforming_strings");
+                if (!value || std::string_view(value) != "on") {
+                    this->close();
+                    throw std::system_error(make_error_code(orm_error_code::unsupported_server_setting),
+                                            "standard_conforming_strings must be on");
+                }
+            }
+
+            std::variant<std::string, connection_params> source;
+            libpq_api libpqApi;
+            PGconn *conn = nullptr;
+        };
+    }
+}
