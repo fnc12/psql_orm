@@ -6,9 +6,10 @@
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
-#include <stdexcept>  //  std::runtime_error
+#include <system_error>  //  std::system_error
 
 #include "storage_base.hpp"
+#include "errors/orm_error_code.hpp"
 #include "table_traits.hpp"
 #include "tuple_helper.hpp"
 #include "statement_serializer/statement_serializer.hpp"
@@ -23,30 +24,24 @@ namespace psql_orm {
             
             tables_type tables;
             
-            storage_t(std::string_view connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(connectionString, std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
+            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            
+            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
             template<class O>
             void remove_all() {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 std::stringstream ss;
                 ss << "DELETE FROM \"" << table.name << "\"";
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O>
             std::vector<O> get_all() {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 std::stringstream ss;
@@ -64,19 +59,13 @@ namespace psql_orm {
                 ss << " FROM \"" << table.name << "\"";
                 
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_TUPLES_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                const int resultFieldsCount = this->libpqApi.PQnfields(result);
+                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
+                PGresult *result = queryResult.get();
+                const int resultFieldsCount = this->libpqApi().PQnfields(result);
                 if (resultFieldsCount != allColumnNamesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("incorrect number of fields (" + std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
                 }
-                const int resultTuplesCount = this->libpqApi.PQntuples(result);
+                const int resultTuplesCount = this->libpqApi().PQntuples(result);
                 std::vector<O> objects;
                 for (int tupleIndex = 0; tupleIndex < resultTuplesCount; ++tupleIndex) {
                     columnIndex = 0;
@@ -85,7 +74,7 @@ namespace psql_orm {
                         using Column = typename std::decay<decltype(column)>::type;
                         using FieldType = typename Column::field_type;
                         
-                        const char* fieldString = this->libpqApi.PQgetvalue(result, tupleIndex, columnIndex);
+                        const char* fieldString = this->libpqApi().PQgetvalue(result, tupleIndex, columnIndex);
                         row_extractor<FieldType> extractor;
                         auto memberPointer = column.member_pointer;
                         object.*memberPointer = extractor.extract(fieldString);
@@ -93,13 +82,11 @@ namespace psql_orm {
                     });
                     objects.push_back(std::move(object));
                 }
-                this->libpqApi.PQclear(result);
                 return objects;
             }
             
             template<class O, class Id>
             void remove(Id id) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 using Table = typename std::decay<decltype(table)>::type;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
@@ -113,19 +100,11 @@ namespace psql_orm {
                     }
                 });
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O, class Id>
             O get(Id id) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -152,22 +131,15 @@ namespace psql_orm {
                     }
                 });
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_TUPLES_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                const int resultTuplesCount = this->libpqApi.PQntuples(result);
+                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
+                PGresult *result = queryResult.get();
+                const int resultTuplesCount = this->libpqApi().PQntuples(result);
                 if (0 == resultTuplesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("not found");
+                    throw std::system_error(make_error_code(orm_error_code::not_found));
                 }
-                const int resultFieldsCount = this->libpqApi.PQnfields(result);
+                const int resultFieldsCount = this->libpqApi().PQnfields(result);
                 if (resultFieldsCount != allColumnNamesCount) {
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error("incorrect number of fields (" + std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
                 }
                 O object;
                 columnIndex = 0;
@@ -175,19 +147,17 @@ namespace psql_orm {
                     using Column = typename std::decay<decltype(column)>::type;
                     using FieldType = typename Column::field_type;
                     
-                    const char* fieldString = this->libpqApi.PQgetvalue(result, 0, columnIndex);
+                    const char* fieldString = this->libpqApi().PQgetvalue(result, 0, columnIndex);
                     row_extractor<FieldType> extractor;
                     auto memberPointer = column.member_pointer;
                     object.*memberPointer = extractor.extract(fieldString);
                     ++columnIndex;
                 });
-                this->libpqApi.PQclear(result);
                 return object;
             }
             
             template<class O>
             void update(const O &object) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 using Table = typename std::decay<decltype(table)>::type;
@@ -232,19 +202,11 @@ namespace psql_orm {
                     }
                 }
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
             
             template<class O>
             void insert(const O &object) {
-                this->throwIfNotConnected();
                 auto &table = find_table_by_object<O>(this->tables);
                 auto &tableName = table.name;
                 std::stringstream ss;
@@ -274,18 +236,15 @@ namespace psql_orm {
                 }
                 ss << ")";
                 const auto sql = ss.str();
-                PGresult* result = this->libpqApi.PQexec(this->conn, sql.c_str());
-                if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
-                    const char *errorText = this->libpqApi.PQresultErrorMessage(result);
-                    std::string errorString = errorText ? errorText : "";
-                    this->libpqApi.PQclear(result);
-                    throw std::runtime_error(errorString);
-                }
-                this->libpqApi.PQclear(result);
+                this->get_executor().execute(sql, PGRES_COMMAND_OK);
             }
         };
     }
     
+    /**
+     *  A storage over a libpq connection string or URI (`postgresql://user@host/db`). Nothing connects until the
+     *  first operation or open().
+     */
     template<class ...Ts>
     inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, Ts ...tables) {
         return {std::string(connectionString), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
@@ -293,5 +252,17 @@ namespace psql_orm {
     template<class ...Ts>
     inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, libpq_api libpqApi, Ts ...tables) {
         return {std::string(connectionString), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
+    }
+    
+    /**
+     *  A storage over keyword/value connection parameters, passed to PQconnectdbParams.
+     */
+    template<class ...Ts>
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, Ts ...tables) {
+        return {std::move(connectionParams), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
+    }
+    template<class ...Ts>
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, libpq_api libpqApi, Ts ...tables) {
+        return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
 }

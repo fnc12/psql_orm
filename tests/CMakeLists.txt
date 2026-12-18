@@ -24,9 +24,12 @@ if(PSQL_ORM_BUILD_TESTS)
     endif()
 
     add_executable(psql_orm_tests
+        connection_tests/connection_integration.cpp
+        connection_tests/connection_mock.cpp
         errors/orm_error_code_tests.cpp
         errors/pg_error_tests.cpp
         errors/sqlstate_tests.cpp
+        executor_tests/executor_mock.cpp
         framework/ignored.cpp
         mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp

@@ -15,9 +15,10 @@ TEST_CASE("begin end", "[integration]") {
         
         REQUIRE(LibpqProxy::calls.empty());
         
-        storage.connect();
+        storage.open();
         expectedCalls.push_back(LibpqProxy::PQconnectdbCall{std::string(connectionString)});
         expectedCalls.push_back(LibpqProxy::PQstatusCall{Ignored()});
+        expectedCalls.push_back(LibpqProxy::PQparameterStatusCall{Ignored(), "standard_conforming_strings"});
         REQUIRE(LibpqProxy::calls == expectedCalls);
         
         storage.begin();
@@ -28,6 +29,7 @@ TEST_CASE("begin end", "[integration]") {
         
         storage.end();
         expectedCalls.push_back(LibpqProxy::PQexecCall{Ignored(), "END"});
+        expectedCalls.push_back(LibpqProxy::PQresultStatusCall{Ignored()});
         expectedCalls.push_back(LibpqProxy::PQclearCall{Ignored()});
         REQUIRE(LibpqProxy::calls == expectedCalls);
     }
