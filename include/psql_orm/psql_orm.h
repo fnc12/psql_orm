@@ -5,6 +5,305 @@
 // #include "psql_orm.hpp"
 
 
+// #include "errors/orm_error_code.hpp"
+
+#include <string>  //  std::string
+#include <system_error>  //  std::error_code, std::error_category, std::is_error_code_enum
+#include <type_traits>  //  std::true_type
+
+namespace psql_orm {
+
+    /**
+     *  Errors of the library itself, as opposed to errors reported by the server (pg_error) and failures of the
+     *  connection (connection_error). They come as std::system_error with a code of this enum, as in sqlite_orm.
+     */
+    enum class orm_error_code {
+        not_found = 1,
+        column_count_mismatch,
+        type_mismatch,
+        unsupported_server_setting,
+    };
+
+    namespace internal {
+        class orm_error_category : public std::error_category {
+        public:
+            const char *name() const noexcept override {
+                return "psql_orm";
+            }
+
+            std::string message(int code) const override {
+                switch (orm_error_code(code)) {
+                    case orm_error_code::not_found:
+                        return "Not found";
+                    case orm_error_code::column_count_mismatch:
+                        return "Number of result columns does not match the number of mapped columns";
+                    case orm_error_code::type_mismatch:
+                        return "Type of a result column does not match the C++ type";
+                    case orm_error_code::unsupported_server_setting:
+                        return "Server setting is not supported by psql_orm";
+                }
+                return "Unknown error";
+            }
+        };
+    }
+
+    inline const std::error_category &get_orm_error_category() {
+        static const internal::orm_error_category category;
+        return category;
+    }
+
+    inline std::error_code make_error_code(orm_error_code code) {
+        return {int(code), get_orm_error_category()};
+    }
+}
+
+namespace std {
+    template<>
+    struct is_error_code_enum<psql_orm::orm_error_code> : std::true_type {};
+}
+
+// #include "errors/sqlstate.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::error_code, std::error_category, std::is_error_code_enum
+#include <type_traits>  //  std::true_type
+
+namespace psql_orm {
+    namespace internal {
+
+        constexpr int sqlstate_digit_value(char c) {
+            return c >= '0' && c <= '9' ? c - '0' : (c >= 'A' && c <= 'Z' ? c - 'A' + 10 : -1);
+        }
+
+        /**
+         *  A SQLSTATE is five characters out of 0-9 and A-Z; read as a number in base 36 it is the value of a
+         *  std::error_code (36^5 fits in int). -1 for anything that is not a SQLSTATE.
+         */
+        constexpr int sqlstate_value(const char *code, std::size_t size) {
+            if (size != 5) {
+                return -1;
+            }
+            int value = 0;
+            for (std::size_t index = 0; index < size; ++index) {
+                const int digit = sqlstate_digit_value(code[index]);
+                if (digit < 0) {
+                    return -1;
+                }
+                value = value * 36 + digit;
+            }
+            return value;
+        }
+
+        template<std::size_t N>
+        constexpr int sqlstate_value(const char (&code)[N]) {
+            return sqlstate_value(code, N - 1);
+        }
+
+        inline int sqlstate_value(std::string_view code) {
+            return sqlstate_value(code.data(), code.size());
+        }
+
+        inline std::string sqlstate_string(int value) {
+            if (value < 0 || value >= 36 * 36 * 36 * 36 * 36) {
+                return {};
+            }
+            std::string code(5, '0');
+            for (int index = 4; index >= 0; --index) {
+                const int digit = value % 36;
+                code[index] = char(digit < 10 ? '0' + digit : 'A' + digit - 10);
+                value /= 36;
+            }
+            return code;
+        }
+    }
+
+    /**
+     *  SQLSTATE codes of the errors an application most often handles (PostgreSQL documentation, appendix A).
+     *  Any other code reported by the server is compared the same way: pg_error::sqlstate() has the five characters.
+     */
+    enum class sqlstate {
+        integrity_constraint_violation = internal::sqlstate_value("23000"),
+        restrict_violation = internal::sqlstate_value("23001"),
+        not_null_violation = internal::sqlstate_value("23502"),
+        foreign_key_violation = internal::sqlstate_value("23503"),
+        unique_violation = internal::sqlstate_value("23505"),
+        check_violation = internal::sqlstate_value("23514"),
+        exclusion_violation = internal::sqlstate_value("23P01"),
+        string_data_right_truncation = internal::sqlstate_value("22001"),
+        numeric_value_out_of_range = internal::sqlstate_value("22003"),
+        division_by_zero = internal::sqlstate_value("22012"),
+        invalid_text_representation = internal::sqlstate_value("22P02"),
+        active_sql_transaction = internal::sqlstate_value("25001"),
+        read_only_sql_transaction = internal::sqlstate_value("25006"),
+        no_active_sql_transaction = internal::sqlstate_value("25P01"),
+        in_failed_sql_transaction = internal::sqlstate_value("25P02"),
+        invalid_authorization_specification = internal::sqlstate_value("28000"),
+        invalid_password = internal::sqlstate_value("28P01"),
+        invalid_catalog_name = internal::sqlstate_value("3D000"),
+        serialization_failure = internal::sqlstate_value("40001"),
+        deadlock_detected = internal::sqlstate_value("40P01"),
+        syntax_error = internal::sqlstate_value("42601"),
+        insufficient_privilege = internal::sqlstate_value("42501"),
+        undefined_column = internal::sqlstate_value("42703"),
+        datatype_mismatch = internal::sqlstate_value("42804"),
+        undefined_function = internal::sqlstate_value("42883"),
+        undefined_table = internal::sqlstate_value("42P01"),
+        duplicate_table = internal::sqlstate_value("42P07"),
+        too_many_connections = internal::sqlstate_value("53300"),
+        lock_not_available = internal::sqlstate_value("55P03"),
+        query_canceled = internal::sqlstate_value("57014"),
+        admin_shutdown = internal::sqlstate_value("57P01"),
+        internal_error = internal::sqlstate_value("XX000"),
+    };
+
+    namespace internal {
+        class sqlstate_category : public std::error_category {
+        public:
+            const char *name() const noexcept override {
+                return "sqlstate";
+            }
+
+            std::string message(int value) const override {
+                const std::string code = sqlstate_string(value);
+                return code.empty() ? "SQLSTATE unknown" : "SQLSTATE " + code;
+            }
+        };
+    }
+
+    inline const std::error_category &get_sqlstate_category() {
+        static const internal::sqlstate_category category;
+        return category;
+    }
+
+    inline std::error_code make_error_code(sqlstate code) {
+        return {int(code), get_sqlstate_category()};
+    }
+}
+
+namespace std {
+    template<>
+    struct is_error_code_enum<psql_orm::sqlstate> : std::true_type {};
+}
+
+// #include "errors/pg_error.hpp"
+
+#include <string>  //  std::string
+#include <system_error>  //  std::system_error, std::error_code
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+
+    /**
+     *  The fields of an error reported by the server, as PQresultErrorField gives them; absent fields are empty.
+     */
+    struct pg_error_fields {
+        std::string sqlstate;
+        std::string severity;
+        std::string message;
+        std::string detail;
+        std::string hint;
+        std::string schema_name;
+        std::string table_name;
+        std::string column_name;
+        std::string constraint_name;
+    };
+
+    /**
+     *  An error reported by the server. code() is in the SQLSTATE category, so
+     *  `error.code() == psql_orm::sqlstate::unique_violation` works; what() is the primary message.
+     */
+    class pg_error : public std::system_error {
+    public:
+        explicit pg_error(pg_error_fields fields) :
+            std::system_error(std::error_code(internal::sqlstate_value(fields.sqlstate), get_sqlstate_category()),
+                              fields.message),
+            fields(std::move(fields)) {}
+
+        const char *what() const noexcept override {
+            return this->fields.message.c_str();
+        }
+
+        /**
+         *  The five characters of the SQLSTATE, for example "23505".
+         */
+        const std::string &sqlstate() const noexcept {
+            return this->fields.sqlstate;
+        }
+
+        /**
+         *  ERROR, FATAL or PANIC, never localized.
+         */
+        const std::string &severity() const noexcept {
+            return this->fields.severity;
+        }
+
+        const std::string &message() const noexcept {
+            return this->fields.message;
+        }
+
+        const std::string &detail() const noexcept {
+            return this->fields.detail;
+        }
+
+        const std::string &hint() const noexcept {
+            return this->fields.hint;
+        }
+
+        const std::string &schema_name() const noexcept {
+            return this->fields.schema_name;
+        }
+
+        const std::string &table_name() const noexcept {
+            return this->fields.table_name;
+        }
+
+        const std::string &column_name() const noexcept {
+            return this->fields.column_name;
+        }
+
+        const std::string &constraint_name() const noexcept {
+            return this->fields.constraint_name;
+        }
+
+        /**
+         *  Class 23: not null, foreign key, unique, check and exclusion violations.
+         */
+        bool is_integrity_constraint_violation() const noexcept {
+            return this->fields.sqlstate.compare(0, 2, "23") == 0;
+        }
+
+        /**
+         *  40001 or 40P01: the transaction can be retried as a whole.
+         */
+        bool is_serialization_failure() const noexcept {
+            return this->fields.sqlstate == "40001" || this->fields.sqlstate == "40P01";
+        }
+
+    private:
+        pg_error_fields fields;
+    };
+}
+
+// #include "errors/connection_error.hpp"
+
+#include <stdexcept>  //  std::runtime_error
+#include <string>  //  std::string
+
+namespace psql_orm {
+
+    /**
+     *  A failure to connect or a lost connection (PQstatus() == CONNECTION_BAD); what() is the message of libpq.
+     *  After a lost connection the storage reconnects with reset().
+     */
+    class connection_error : public std::runtime_error {
+    public:
+        explicit connection_error(const std::string &message) : std::runtime_error(message) {}
+    };
+}
+
 // #include "storage.hpp"
 
 #include <tuple>    //  std::tuple, std::make_tuple

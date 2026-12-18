@@ -1,5 +1,9 @@
 #pragma once
 
+#include "errors/orm_error_code.hpp"
+#include "errors/sqlstate.hpp"
+#include "errors/pg_error.hpp"
+#include "errors/connection_error.hpp"
 #include "storage.hpp"
 #include "schema/table.hpp"
 #include "schema/column.hpp"

@@ -1,0 +1,56 @@
+#pragma once
+
+#include <string>  //  std::string
+#include <system_error>  //  std::error_code, std::error_category, std::is_error_code_enum
+#include <type_traits>  //  std::true_type
+
+namespace psql_orm {
+
+    /**
+     *  Errors of the library itself, as opposed to errors reported by the server (pg_error) and failures of the
+     *  connection (connection_error). They come as std::system_error with a code of this enum, as in sqlite_orm.
+     */
+    enum class orm_error_code {
+        not_found = 1,
+        column_count_mismatch,
+        type_mismatch,
+        unsupported_server_setting,
+    };
+
+    namespace internal {
+        class orm_error_category : public std::error_category {
+        public:
+            const char *name() const noexcept override {
+                return "psql_orm";
+            }
+
+            std::string message(int code) const override {
+                switch (orm_error_code(code)) {
+                    case orm_error_code::not_found:
+                        return "Not found";
+                    case orm_error_code::column_count_mismatch:
+                        return "Number of result columns does not match the number of mapped columns";
+                    case orm_error_code::type_mismatch:
+                        return "Type of a result column does not match the C++ type";
+                    case orm_error_code::unsupported_server_setting:
+                        return "Server setting is not supported by psql_orm";
+                }
+                return "Unknown error";
+            }
+        };
+    }
+
+    inline const std::error_category &get_orm_error_category() {
+        static const internal::orm_error_category category;
+        return category;
+    }
+
+    inline std::error_code make_error_code(orm_error_code code) {
+        return {int(code), get_orm_error_category()};
+    }
+}
+
+namespace std {
+    template<>
+    struct is_error_code_enum<psql_orm::orm_error_code> : std::true_type {};
+}

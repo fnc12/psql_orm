@@ -1,0 +1,24 @@
+#include <catch2/catch_all.hpp>
+
+#include "psql_orm.hpp"
+
+using namespace psql_orm;
+
+TEST_CASE("orm_error_code") {
+    const std::error_code code = orm_error_code::not_found;
+    REQUIRE(code.category() == get_orm_error_category());
+    REQUIRE(std::string(code.category().name()) == "psql_orm");
+    REQUIRE(code.value() == 1);
+    REQUIRE(code.message() == "Not found");
+    REQUIRE(std::error_code(orm_error_code::column_count_mismatch).message() ==
+            "Number of result columns does not match the number of mapped columns");
+    REQUIRE(std::error_code(orm_error_code::type_mismatch).message() ==
+            "Type of a result column does not match the C++ type");
+    REQUIRE(std::error_code(orm_error_code::unsupported_server_setting).message() ==
+            "Server setting is not supported by psql_orm");
+    REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
+    REQUIRE(code != sqlstate::unique_violation);
+    
+    const std::system_error error(orm_error_code::not_found);
+    REQUIRE(error.code() == orm_error_code::not_found);
+}
