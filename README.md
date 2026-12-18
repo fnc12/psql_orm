@@ -7,7 +7,9 @@ structs. It talks to the server through libpq. Site: [psqlorm.org](https://psqlo
 **Status: early development.** The API is fixed in advance in [docs/api-plan.md](docs/api-plan.md) and implemented
 one feature at a time in the order of its section 11. What works today is the 2023 core: `make_storage`,
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
-`end`, with the connection and errors of item 2, the parameters and types of item 3 and the schema of item 4 (below).
+`end`, with the connection and errors of item 2, the parameters and types of item 3, the schema of item 4,
+`sync_schema` of item 5 and the writes of item 6: `insert ... RETURNING`, `insert_range`, `upsert` and `returning(...)`
+(below).
 
 ```cpp
 #include <psql_orm/psql_orm.h>
@@ -23,7 +25,7 @@ int main() {
                                 make_table<User>("users",
                                                  make_column("id", &User::id, primary_key()),
                                                  make_column("name", &User::name)));
-    storage.insert(User{1, "Ann"});  // connects on first use
+    int id = storage.insert(User{1, "Ann"});  // connects on first use; returns the key
     User user = storage.get<User>(1);
     std::vector<User> users = storage.get_all<User>();
 }
@@ -67,7 +69,7 @@ exact for floating point. Every identifier is double-quoted, so table and column
 keywords.
 
 ```cpp
-storage.insert(User{1, "it's fine"});  // INSERT INTO "users" ("id", "name") VALUES ($1, $2)
+storage.insert(User{1, "it's fine"});  // INSERT INTO "users" ("id", "name") VALUES ($1, $2) RETURNING "id"
 storage.get<User>(1);                  // SELECT "id", "name" FROM "users" WHERE "id" = $1
 ```
 
@@ -180,6 +182,53 @@ if (storage.table_exists<User>()) { ... }
 - Tables of the database that the storage does not declare are left alone. In a transaction already open,
   `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
   are always kept.
+
+## Writes
+
+`insert` sends every column except identity and generated ones, which the server fills, and returns the primary key
+of the inserted row as the server has it (`INSERT ... RETURNING` the key columns): the value of a one-column key, a
+`std::tuple` in the order of the key for a composite one, nothing for a table without a key.
+
+```cpp
+int64_t id = storage.insert(User{0, "ann@example.com"});  // INSERT INTO "users" ("email") VALUES ($1) RETURNING "id"
+std::tuple<int64_t, std::string> row = storage.insert(user, returning(&User::id, &User::createdAt));
+```
+
+`returning(...)` names columns of the written table and works on every write: one column gives its value, several a
+`std::tuple`. A write of one row that may write none gives a `std::optional`:
+
+| Call | Returns |
+| --- | --- |
+| `insert(object, returning(...))` | the row (throws `not_found` if a trigger skipped it) |
+| `insert_range(first, last, returning(...))` | `std::vector` of rows |
+| `update(object, returning(...))` | `std::optional`: `std::nullopt` if no row has the key |
+| `remove<O>(ids..., returning(...))` | `std::optional`: `std::nullopt` if no row has the key |
+| `remove_all<O>(returning(...))` | `std::vector` of the deleted rows |
+| `upsert(object, conflict, returning(...))` | `std::optional`: `std::nullopt` if nothing was written |
+
+`insert_range(first, last)` inserts a range with one multi-row `INSERT ... VALUES (...), (...)`; an empty range sends
+nothing, and a projection turns elements into objects: `insert_range(pointers.begin(), pointers.end(), [](const User
+*user) -> const User & { return *user; })`. PostgreSQL takes at most 65535 parameters in a statement; a larger range
+is split into several statements run in one transaction (a savepoint, in a transaction already open), so it is still
+inserted whole or not at all. The rows of `returning(...)` come in the order the server returns them, which for
+`VALUES` is the order of the range, though PostgreSQL does not document it as a guarantee.
+
+`upsert` is `INSERT ... ON CONFLICT` (there is no `replace`, D4):
+
+```cpp
+storage.upsert(user, on_conflict(&User::email).do_update(set(c(&User::name) = excluded(&User::name))));
+// INSERT INTO "users" (...) VALUES (...) ON CONFLICT ("email") DO UPDATE SET "name" = excluded."name"
+storage.upsert(tag, on_conflict(&Tag::name)
+                        .do_update(set(c(&Tag::uses) = c(&Tag::uses) + 1))
+                        .where(c(&Tag::uses) < 100));  // ... SET "uses" = "tags"."uses" + $3 WHERE ...
+storage.upsert(user, on_conflict(on_constraint("users_email_key")).do_nothing());
+storage.upsert(note, on_conflict().do_nothing());       // a conflict with any unique index
+```
+
+The target is the columns of a unique index or constraint, a constraint by name, or none (only with `do_nothing()`).
+In `set(...)` and `where(...)` a column such as `c(&Tag::uses)` is the existing row, qualified with its table, and
+`excluded(&Tag::uses)` the row proposed for insertion; constants go as parameters. As in `insert`, identity and
+generated columns are not sent, so a conflict on an identity key cannot happen.
 
 ## Requirements
 
