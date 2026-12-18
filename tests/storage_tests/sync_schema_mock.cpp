@@ -23,7 +23,12 @@ namespace {
     
     const std::string columnsSql =
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coalesce(c.collname::text, ''), "
-        "a.attnotnull, a.attidentity::text, a.attgenerated::text, coalesce(pg_get_expr(d.adbin, d.adrelid), '') "
+        "a.attnotnull, a.attidentity::text, a.attgenerated::text, coalesce(pg_get_expr(d.adbin, d.adrelid), ''), "
+        "coalesce((SELECT string_agg('\"' || replace(a.attname, '\"', '\"\"') || '\"', ', ' ORDER BY k.n) FROM "
+        "unnest(ARRAY(SELECT p.refobjsubid FROM pg_depend p WHERE p.classid = 'pg_attrdef'::regclass AND p.objid = "
+        "d.oid AND p.refclassid = 'pg_class'::regclass AND p.refobjid = d.adrelid AND p.refobjsubid > 0 AND "
+        "p.refobjsubid <> d.adnum ORDER BY p.refobjsubid)) WITH ORDINALITY AS k(attnum, n) JOIN pg_attribute a ON "
+        "a.attrelid = d.adrelid AND a.attnum = k.attnum), '') "
         "FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation "
         "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
         "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum";
@@ -76,7 +81,7 @@ namespace {
     }
     
     LibpqFake::Reply columnsReply(std::vector<std::vector<std::optional<std::string>>> rows) {
-        return rowsReply({25, 25, 25, 16, 25, 25, 25}, std::move(rows));
+        return rowsReply({25, 25, 25, 16, 25, 25, 25, 25}, std::move(rows));
     }
     
     LibpqFake::Reply constraintsReply(std::vector<std::vector<std::optional<std::string>>> rows) {
@@ -87,12 +92,12 @@ namespace {
     void replyExistingShops(const std::string &nameType) {
         LibpqFake::replies.push_back(LibpqFake::Reply{});
         LibpqFake::replies.push_back(existsReply(true));
-        LibpqFake::replies.push_back(columnsReply({{"id", "integer", "", binary("\1"), "", "", ""},
-                                                   {"name", nameType, "default", binary("\1"), "", "", ""}}));
+        LibpqFake::replies.push_back(columnsReply({{"id", "integer", "", binary("\1"), "", "", "", ""},
+                                                   {"name", nameType, "default", binary("\1"), "", "", "", ""}}));
         LibpqFake::replies.push_back(constraintsReply({{"p", "shops_pkey", "\"id\"", "", "", "", " ", " "}}));
         LibpqFake::replies.push_back(LibpqFake::Reply{});
-        LibpqFake::replies.push_back(columnsReply({{"id", "integer", "", binary("\1"), "", "", ""},
-                                                   {"name", "text", "default", binary("\1"), "", "", ""}}));
+        LibpqFake::replies.push_back(columnsReply({{"id", "integer", "", binary("\1"), "", "", "", ""},
+                                                   {"name", "text", "default", binary("\1"), "", "", "", ""}}));
         LibpqFake::replies.push_back(
             constraintsReply({{"p", "psql_orm_sync_schema_pkey", "\"id\"", "", "", "", " ", " "}}));
     }

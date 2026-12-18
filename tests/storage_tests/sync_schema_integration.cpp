@@ -44,6 +44,17 @@ namespace {
         int32_t weight = 0;
     };
     
+    struct Tally {
+        int64_t id = 0;
+        int64_t score = 0;
+    };
+    
+    struct Doubled {
+        int32_t id = 0;
+        int32_t a = 0;
+        int32_t g = 0;
+    };
+    
     auto makeChangedStorage(const std::string &connectionString) {
         return make_storage(
             connectionString,
@@ -71,7 +82,8 @@ namespace {
     void dropSchemaTables(const std::string &connectionString) {
         execTestSql(connectionString,
                     "DROP TABLE IF EXISTS counters, tickets, \"order lines\", products, shops, items, users, "
-                    "departments, sync_people, sync_members, sync_teams, sync_notes, sync_labels CASCADE");
+                    "departments, sync_people, sync_members, sync_teams, sync_notes, sync_labels, sync_tallies, "
+                    "sync_doubled CASCADE");
     }
     
     std::string columnsOf(const std::string &connectionString, const std::string &table) {
@@ -237,5 +249,48 @@ TEST_CASE("sync_schema applies everything or nothing", "[integration]") {
     storage.end();
     REQUIRE(storage.sync_schema().at("sync_labels") == sync_schema_result::new_columns_added_and_old_columns_removed);
     REQUIRE(columnsOf(connectionString, "sync_labels") == "id,text,weight");
+    dropSchemaTables(connectionString);
+}
+
+TEST_CASE("sync_schema adds generated columns again around the columns they read", "[integration]") {
+    const std::string connectionString = testConnectionString();
+    dropSchemaTables(connectionString);
+    //  score reads id, whose type changes, by the same expression; g reads legacy, which the code dropped
+    execTestSql(connectionString,
+                "CREATE TABLE sync_tallies (id integer PRIMARY KEY, score bigint GENERATED ALWAYS AS (id * 3) "
+                "STORED)");
+    execTestSql(connectionString, "INSERT INTO sync_tallies (id) VALUES (2)");
+    execTestSql(connectionString,
+                "CREATE TABLE sync_doubled (id integer PRIMARY KEY, a integer NOT NULL, legacy integer, g integer "
+                "GENERATED ALWAYS AS (legacy * 2) STORED)");
+    execTestSql(connectionString, "INSERT INTO sync_doubled (id, a, legacy) VALUES (1, 5, 7)");
+    auto storage = make_storage(
+        connectionString,
+        make_table<Tally>("sync_tallies",
+                          make_column("id", &Tally::id, primary_key()),
+                          make_column("score", &Tally::score, generated_always_as(c(&Tally::id) * 3).stored())),
+        make_table<Doubled>("sync_doubled",
+                            make_column("id", &Doubled::id, primary_key()),
+                            make_column("a", &Doubled::a),
+                            make_column("g", &Doubled::g, generated_always_as(c(&Doubled::a) * 2).stored())));
+    const results_t altered = {{"sync_doubled", sync_schema_result::altered},
+                               {"sync_tallies", sync_schema_result::altered}};
+    REQUIRE(storage.sync_schema_simulate() == altered);
+    REQUIRE(storage.sync_schema() == altered);
+    REQUIRE(columnsOf(connectionString, "sync_tallies") == "id,score");
+    REQUIRE(columnsOf(connectionString, "sync_doubled") == "id,a,g");
+    REQUIRE(execTestSql(connectionString,
+                        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = "
+                        "'sync_tallies'::regclass AND attname = 'id'") == "bigint");
+    
+    //  the rows are kept; the generated columns are computed again
+    REQUIRE(storage.get<Tally>(2).score == 6);
+    const Doubled doubled = storage.get<Doubled>(1);
+    REQUIRE(doubled.a == 5);
+    REQUIRE(doubled.g == 10);
+    
+    const results_t inSync = {{"sync_doubled", sync_schema_result::already_in_sync},
+                              {"sync_tallies", sync_schema_result::already_in_sync}};
+    REQUIRE(storage.sync_schema() == inSync);
     dropSchemaTables(connectionString);
 }
