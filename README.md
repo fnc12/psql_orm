@@ -56,7 +56,7 @@ Errors:
 - `psql_orm::connection_error` when connecting fails or the connection is lost.
 - `std::system_error` with `psql_orm::orm_error_code` for errors of the library: `not_found`,
   `column_count_mismatch`, `type_mismatch`, `unsupported_server_setting` (a server with
-  `standard_conforming_strings = off` is refused when the connection opens).
+  `standard_conforming_strings = off` is refused when the connection opens), `primary_key_out_of_range`.
 
 ## Parameters and types
 
@@ -88,6 +88,11 @@ plan; `psql_orm::type_traits<T>` (D8) is where they plug in.
 
 A primary key may have several columns: mark each with `primary_key()`, and pass one id per key column, in the order
 of declaration, to `get` and `remove`; `update` compares all of them.
+
+Each id is converted to the C++ type of its key column, never narrowed: an id that type cannot hold exactly
+(`int64_t(1) << 32` for an `int32_t` key, `70000` for `int16_t`, `-1` as `uint64_t`) is `std::system_error` with
+`orm_error_code::primary_key_out_of_range` before the query is sent, and a fractional id for an integral key does not
+compile.
 
 ```cpp
 make_table<Membership>("memberships",

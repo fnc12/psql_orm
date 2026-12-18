@@ -16,6 +16,8 @@ TEST_CASE("orm_error_code") {
             "Type of a result column does not match the C++ type");
     REQUIRE(std::error_code(orm_error_code::unsupported_server_setting).message() ==
             "Server setting is not supported by psql_orm");
+    REQUIRE(std::error_code(orm_error_code::primary_key_out_of_range).message() ==
+            "Primary key value does not fit the type of its column");
     REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
     REQUIRE(code != sqlstate::unique_violation);
     
