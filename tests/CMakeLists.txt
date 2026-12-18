@@ -14,9 +14,11 @@ if(PSQL_ORM_BUILD_TESTS)
     find_package(Catch2 3 QUIET)
     if(NOT Catch2_FOUND)
         include(FetchContent)
+        # 3.16 or newer: the comparison operators of older releases are hidden friends, and Visual Studio 2019 16.8
+        # in C++20 recurses into is_eq_comparable on their reversed candidates
         FetchContent_Declare(Catch2
             GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-            GIT_TAG v3.7.1
+            GIT_TAG v3.16.1
             GIT_SHALLOW ON)
         FetchContent_MakeAvailable(Catch2)
     endif()
