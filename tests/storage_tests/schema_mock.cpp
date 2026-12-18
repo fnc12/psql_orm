@@ -1,0 +1,155 @@
+#include <catch2/catch_all.hpp>
+
+#include <string>
+#include <vector>
+
+#include "LibpqFake.hpp"
+#include "LibpqProxy.hpp"
+#include "psql_orm.hpp"
+#include "../framework/algorithm.hpp"
+#include "../schema/schema_fixtures.hpp"
+#include "../tests_common.hpp"
+
+using namespace psql_orm;
+using namespace schema_fixtures;
+
+namespace {
+    LibpqProxy::PQexecParamsCall utilityStatement(std::string sql) {
+        return {LibpqFake::connection(), std::move(sql), {}, {}, {}, 1};
+    }
+    
+    std::vector<LibpqProxy::Call> commandCalls(LibpqProxy::PQexecParamsCall call) {
+        return {call, LibpqProxy::PQresultStatusCall{Ignored()}, LibpqProxy::PQclearCall{Ignored()}};
+    }
+}
+
+TEST_CASE("create_table and drop_table: one utility statement each, without parameters") {
+    LibpqFake::reset();
+    auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
+    storage.open();
+    LibpqProxy::calls.clear();
+    storage.create_table<Shop>();
+    storage.drop_table<OrderLine>();
+    
+    std::vector<LibpqProxy::Call> expectedCalls;
+    append(expectedCalls,
+           commandCalls(utilityStatement("CREATE TABLE \"shops\" (\"id\" integer NOT NULL PRIMARY KEY, "
+                                         "\"name\" text NOT NULL, UNIQUE (\"name\"))")));
+    append(expectedCalls, commandCalls(utilityStatement("DROP TABLE \"order lines\"")));
+    REQUIRE(LibpqProxy::calls == expectedCalls);
+    REQUIRE(LibpqFake::liveResults == 0);
+}
+
+TEST_CASE("insert leaves identity and generated columns to the server") {
+    LibpqFake::reset();
+    auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
+    storage.open();
+    LibpqProxy::calls.clear();
+    storage.insert(Department{5, "R&D"});
+    storage.insert(Item{1, 2.5, 3, std::nullopt, 99, "n", true});
+    storage.insert(Ticket{"T-1", 10, 20});
+    storage.insert(Counter{3, 6});
+    
+    std::vector<LibpqProxy::Call> expectedCalls;
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "INSERT INTO \"departments\" (\"name\") VALUES ($1)",
+                         {25},
+                         {"R&D"},
+                         {1},
+                         1}));
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "INSERT INTO \"items\" (\"id\", \"price\", \"quantity\", \"discount\", \"note\", \"active\") "
+                         "VALUES ($1, $2, $3, $4, $5, $6)",
+                         {23, 701, 23, 701, 25, 16},
+                         {binary("\0\0\0\1"), binary("\x40\x04\0\0\0\0\0\0"), binary("\0\0\0\3"), std::nullopt, "n",
+                          binary("\1")},
+                         {1, 1, 1, 1, 1, 1},
+                         1}));
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "INSERT INTO \"tickets\" (\"code\") VALUES ($1)",
+                         {25},
+                         {"T-1"},
+                         {1},
+                         1}));
+    append(expectedCalls, commandCalls(utilityStatement("INSERT INTO \"counters\" DEFAULT VALUES")));
+    REQUIRE(LibpqProxy::calls == expectedCalls);
+}
+
+TEST_CASE("update sets neither generated columns nor identity().always() ones") {
+    LibpqFake::reset();
+    auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
+    storage.open();
+    LibpqProxy::calls.clear();
+    storage.update(Item{1, 2.5, 3, 0.5, 99, "n", false});
+    storage.update(Ticket{"T-1", 10, 20});
+    //  nothing but the key and a generated column: nothing to send
+    storage.update(Counter{3, 6});
+    
+    std::vector<LibpqProxy::Call> expectedCalls;
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "UPDATE \"items\" SET \"price\" = $1, \"quantity\" = $2, \"discount\" = $3, \"note\" = $4, "
+                         "\"active\" = $5 WHERE \"id\" = $6",
+                         {701, 23, 701, 25, 16, 23},
+                         {binary("\x40\x04\0\0\0\0\0\0"), binary("\0\0\0\3"), binary("\x3f\xe0\0\0\0\0\0\0"), "n",
+                          binary("\0"), binary("\0\0\0\1")},
+                         {1, 1, 1, 1, 1, 1},
+                         1}));
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "UPDATE \"tickets\" SET \"sequence\" = $1 WHERE \"code\" = $2",
+                         {23, 25},
+                         {binary("\0\0\0\x14"), "T-1"},
+                         {1, 1},
+                         1}));
+    REQUIRE(LibpqProxy::calls == expectedCalls);
+}
+
+TEST_CASE("primary_key(...) of the table: get, remove and update take the ids in its order") {
+    LibpqFake::reset();
+    auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
+    storage.open();
+    LibpqProxy::calls.clear();
+    storage.update(Product{7, "A-1", "Pen"});
+    storage.remove<Product>("A-1", 7);
+    
+    std::vector<LibpqProxy::Call> expectedCalls;
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "UPDATE \"products\" SET \"title\" = $1 WHERE \"code\" = $2 AND \"shop_id\" = $3",
+                         {25, 25, 23},
+                         {"Pen", "A-1", binary("\0\0\0\7")},
+                         {1, 1, 1},
+                         1}));
+    append(expectedCalls,
+           commandCalls({LibpqFake::connection(),
+                         "DELETE FROM \"products\" WHERE \"code\" = $1 AND \"shop_id\" = $2",
+                         {25, 23},
+                         {"A-1", binary("\0\0\0\7")},
+                         {1, 1},
+                         1}));
+    REQUIRE(LibpqProxy::calls == expectedCalls);
+    
+    LibpqProxy::calls.clear();
+    LibpqFake::Reply reply;
+    reply.status = PGRES_TUPLES_OK;
+    reply.columnTypes = {23, 25, 25};
+    reply.rows = {{binary("\0\0\0\7"), std::string("A-1"), std::string("Pen")}};
+    LibpqFake::replies.push_back(reply);
+    const Product product = storage.get<Product>("A-1", 7);
+    REQUIRE(product.shopId == 7);
+    REQUIRE(product.code == "A-1");
+    REQUIRE(product.title == "Pen");
+    REQUIRE(LibpqProxy::calls.front() ==
+            LibpqProxy::Call(LibpqProxy::PQexecParamsCall{LibpqFake::connection(),
+                                                          "SELECT \"shop_id\", \"code\", \"title\" FROM \"products\" "
+                                                          "WHERE \"code\" = $1 AND \"shop_id\" = $2",
+                                                          {25, 23},
+                                                          {"A-1", binary("\0\0\0\7")},
+                                                          {1, 1},
+                                                          1}));
+    REQUIRE(LibpqFake::liveResults == 0);
+}
