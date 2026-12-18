@@ -53,4 +53,13 @@ if(PSQL_ORM_BUILD_TESTS)
     add_test(NAME unit COMMAND psql_orm_tests "~[integration]")
     add_test(NAME integration COMMAND psql_orm_tests "[integration]")
     set_tests_properties(integration PROPERTIES LABELS integration)
+
+    # Must fail to compile with the message of its static_assert; built only by the test.
+    add_executable(psql_orm_compile_fail_fractional_id EXCLUDE_FROM_ALL compile_fail/fractional_id.cpp)
+    target_link_libraries(psql_orm_compile_fail_fractional_id PRIVATE psql_orm::dev)
+    add_test(NAME compile_fail_fractional_id
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target psql_orm_compile_fail_fractional_id
+            --config $<CONFIG>)
+    set_tests_properties(compile_fail_fractional_id PROPERTIES
+        PASS_REGULAR_EXPRESSION "a fractional id for an integral primary key column")
 endif()
