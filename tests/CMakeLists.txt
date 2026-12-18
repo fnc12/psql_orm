@@ -33,13 +33,17 @@ if(PSQL_ORM_BUILD_TESTS)
         framework/ignored.cpp
         mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp
+        schema/create_table_tests.cpp
         schema/table_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
+        statement_serializer/sql_literal_tests.cpp
         storage_tests/begin_end.cpp
         storage_tests/composite_key.cpp
         storage_tests/crud.cpp
         storage_tests/non_crud.cpp
         storage_tests/result_types_mock.cpp
+        storage_tests/schema_integration.cpp
+        storage_tests/schema_mock.cpp
         storage_tests/types_integration.cpp
         table_traits_tests.cpp
         tests_common.cpp
@@ -54,12 +58,18 @@ if(PSQL_ORM_BUILD_TESTS)
     add_test(NAME integration COMMAND psql_orm_tests "[integration]")
     set_tests_properties(integration PROPERTIES LABELS integration)
 
-    # Must fail to compile with the message of its static_assert; built only by the test.
-    add_executable(psql_orm_compile_fail_fractional_id EXCLUDE_FROM_ALL compile_fail/fractional_id.cpp)
-    target_link_libraries(psql_orm_compile_fail_fractional_id PRIVATE psql_orm::dev)
-    add_test(NAME compile_fail_fractional_id
-        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target psql_orm_compile_fail_fractional_id
-            --config $<CONFIG>)
-    set_tests_properties(compile_fail_fractional_id PROPERTIES
-        PASS_REGULAR_EXPRESSION "a fractional id for an integral primary key column")
+    # Each must fail to compile with the message of its static_assert; built only by its test.
+    function(psql_orm_compile_fail NAME MESSAGE)
+        add_executable(psql_orm_compile_fail_${NAME} EXCLUDE_FROM_ALL compile_fail/${NAME}.cpp)
+        target_link_libraries(psql_orm_compile_fail_${NAME} PRIVATE psql_orm::dev)
+        add_test(NAME compile_fail_${NAME}
+            COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target psql_orm_compile_fail_${NAME}
+                --config $<CONFIG>)
+        set_tests_properties(compile_fail_${NAME} PROPERTIES PASS_REGULAR_EXPRESSION "${MESSAGE}")
+    endfunction()
+    psql_orm_compile_fail(fractional_id "a fractional id for an integral primary key column")
+    psql_orm_compile_fail(identity_text "needs a non-nullable integer column: smallint, integer or bigint")
+    psql_orm_compile_fail(two_primary_keys "on columns or with primary_key.* on the table, not both")
+    psql_orm_compile_fail(generated_not_stored "make_column takes primary_key")
+    psql_orm_compile_fail(constant_without_literal "type_traits<T>::to_literal is needed")
 endif()

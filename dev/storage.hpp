@@ -13,6 +13,7 @@
 #include "executor/result.hpp"
 #include "table_traits.hpp"
 #include "tuple_helper.hpp"
+#include "statement_serializer/create_table.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "types/field_reader.hpp"
 #include "types/primary_key_value.hpp"
@@ -108,7 +109,9 @@ namespace psql_orm {
             }
             
             /**
-             *  Sets every column that is not in the primary key, for the row with the object's primary key.
+             *  Sets every column that is not in the primary key, for the row with the object's primary key. Generated
+             *  columns and `identity().always()` ones are not set: the server computes them. With nothing else to
+             *  set there is nothing to do and no query is sent.
              */
             template<class O>
             void update(const O &object) {
@@ -119,9 +122,9 @@ namespace psql_orm {
                 
                 std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
                 parameters values;
-                table.for_each_column([&sql, &values, &object](auto &column) {
+                table.for_each_column([&sql, &values, &object, &table](auto &column) {
                     using Column = std::decay_t<decltype(column)>;
-                    if (!Column::has_primary_key) {
+                    if (Column::is_updatable && !table.is_primary_key_column(column)) {
                         if (values.size() > 0) {
                             sql += ", ";
                         }
@@ -129,6 +132,9 @@ namespace psql_orm {
                         sql += quote_identifier(column.name) + " = " + parameter_placeholder(values.size());
                     }
                 });
+                if (values.size() == 0) {
+                    return;
+                }
                 sql += " WHERE " + primary_key_condition(table, values.size() + 1);
                 table.for_each_primary_key_column([&values, &object](auto &column) {
                     values.add(object.*column.member_pointer);
@@ -136,22 +142,54 @@ namespace psql_orm {
                 this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
+            /**
+             *  Inserts every column except identity and generated ones, which the server fills; with no other
+             *  column, `INSERT ... DEFAULT VALUES`.
+             */
             template<class O>
             void insert(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
                 
+                std::string columns;
                 std::string placeholders;
                 parameters values;
-                table.for_each_column([&placeholders, &values, &object](auto &column) {
-                    if (values.size() > 0) {
-                        placeholders += ", ";
+                table.for_each_column([&columns, &placeholders, &values, &object](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (Column::is_insertable) {
+                        if (values.size() > 0) {
+                            columns += ", ";
+                            placeholders += ", ";
+                        }
+                        values.add(object.*column.member_pointer);
+                        columns += quote_identifier(column.name);
+                        placeholders += parameter_placeholder(values.size());
                     }
-                    values.add(object.*column.member_pointer);
-                    placeholders += parameter_placeholder(values.size());
                 });
-                const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + column_names(table) +
-                                        ") VALUES (" + placeholders + ")";
+                const std::string sql = "INSERT INTO " + quote_identifier(table.name) +
+                                        (values.size() > 0 ? " (" + columns + ") VALUES (" + placeholders + ")"
+                                                           : std::string(" DEFAULT VALUES"));
                 this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  `CREATE TABLE` for the table of `O` as declared: columns, their constraints and the table constraints
+             *  (D5); constants are written as literals (D7). Tables referenced by foreign keys must exist first.
+             */
+            template<class O>
+            void create_table() {
+                auto &table = find_table_by_object<O>(this->tables);
+                this->get_executor().execute(create_table_sql(this->tables, table), parameters(), PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  `DROP TABLE` for the table of `O`; fails if there is none or another table references it.
+             */
+            template<class O>
+            void drop_table() {
+                auto &table = find_table_by_object<O>(this->tables);
+                this->get_executor().execute("DROP TABLE " + quote_identifier(table.name),
+                                             parameters(),
+                                             PGRES_COMMAND_OK);
             }
             
         private:

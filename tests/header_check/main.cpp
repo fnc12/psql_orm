@@ -42,6 +42,8 @@ namespace {
         expectConnectionError("get_all", [&storage] { storage.template get_all<User>(); });
         expectConnectionError("remove", [&storage] { storage.template remove<User>(1); });
         expectConnectionError("remove_all", [&storage] { storage.template remove_all<User>(); });
+        expectConnectionError("create_table", [&storage] { storage.template create_table<User>(); });
+        expectConnectionError("drop_table", [&storage] { storage.template drop_table<User>(); });
         expectConnectionError("set_config", [&storage] { storage.set_config("search_path", "app"); });
         expectConnectionError("server_version", [&storage] { storage.server_version(); });
         expectConnectionError("reset", [&storage] { storage.reset(); });
@@ -53,8 +55,9 @@ int main() {
 
     auto storage = make_storage("psql_orm_header_check=1",
                                 make_table<User>("users",
-                                                 make_column("id", &User::id, primary_key()),
-                                                 make_column("name", &User::name)));
+                                                 make_column("id", &User::id, primary_key(), identity()),
+                                                 make_column("name", &User::name, default_value("it's")),
+                                                 check(length(&User::name) > 0)));
     using Table = std::tuple_element_t<0, decltype(storage)::tables_type>;
     static_assert(Table::columns_count == 2, "two columns");
     static_assert(Table::primary_key_columns_count == 1, "one primary key column");
