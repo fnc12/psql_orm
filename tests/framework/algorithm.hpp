@@ -1,6 +1,7 @@
 #pragma once
 
 #include <initializer_list>
+#include <utility>  //  std::move
 
 template<class T>
 void append(T &container, std::initializer_list<typename T::value_type> listToPush) {

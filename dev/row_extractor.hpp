@@ -15,12 +15,22 @@ namespace psql_orm {
     
         template<>
         struct row_extractor<int, void> {
-            int extract(const char* columnText) const;
+            int extract(const char* columnText) const {
+                if (!columnText) {
+                    return 0;
+                }
+                return std::stoi(columnText);
+            }
         };
     
         template<>
         struct row_extractor<std::string, void> {
-            std::string extract(const char* columnText) const;
+            std::string extract(const char* columnText) const {
+                if (!columnText) {
+                    return {};
+                }
+                return columnText;
+            }
         };
     }
 }

@@ -1,19 +1,43 @@
-#include "storage_base.hpp"
+#pragma once
+
+#include <string_view>
+#include <string>
+#include <stdexcept>  //  std::runtime_error
+#include <utility>  //  std::move
+
+#include "libpq_api.hpp"
 
 namespace psql_orm {
     namespace internal {
-        storage_base::storage_base(std::string_view connectionString, libpq_api libpqApi):
+        struct storage_base {
+            storage_base(std::string_view connectionString, libpq_api libpqApi);
+            ~storage_base();
+            
+            void connect();
+            
+            void begin();
+            void end();
+            
+        protected:
+            void throwIfNotConnected();
+            
+            const std::string connectionString;
+            const libpq_api libpqApi;
+            PGconn* conn = nullptr;
+        };
+
+        inline storage_base::storage_base(std::string_view connectionString, libpq_api libpqApi):
         connectionString(std::string(connectionString)),
         libpqApi(std::move(libpqApi))
         {}
     
-        storage_base::~storage_base() {
+        inline storage_base::~storage_base() {
             if (this->conn) {
                 this->libpqApi.PQfinish(this->conn);
             }
         }
 
-        void storage_base::connect() {
+        inline void storage_base::connect() {
             this->conn = this->libpqApi.PQconnectdb(this->connectionString.c_str());
             if (this->libpqApi.PQstatus(this->conn) != CONNECTION_OK) {
                 const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
@@ -21,7 +45,7 @@ namespace psql_orm {
             }
         }
     
-        void storage_base::begin() {
+        inline void storage_base::begin() {
             PGresult *result = this->libpqApi.PQexec(this->conn, "BEGIN");
             if (this->libpqApi.PQresultStatus(result) != PGRES_COMMAND_OK) {
                 const char *errorText = this->libpqApi.PQerrorMessage(this->conn);
@@ -32,12 +56,12 @@ namespace psql_orm {
             }
         }
     
-        void storage_base::end() {
+        inline void storage_base::end() {
             PGresult *result = this->libpqApi.PQexec(this->conn, "END");
             this->libpqApi.PQclear(result);
         }
     
-        void storage_base::throwIfNotConnected() {
+        inline void storage_base::throwIfNotConnected() {
             if (!this->conn) {
                 throw std::runtime_error("connection is not opened");
             }

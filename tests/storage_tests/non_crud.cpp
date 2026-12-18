@@ -7,13 +7,13 @@
 
 using namespace psql_orm;
 
-TEST_CASE("remove_all") {
+TEST_CASE("remove_all", "[integration]") {
     struct Object {
         int id = 0;
         std::string name;
     };
     
-    const std::string_view connectionString = "dbname = yevgeniyzakharov";
+    const std::string connectionString = testConnectionString();
     initTestDb(connectionString);
     
     LibpqProxy::calls.clear();
@@ -40,7 +40,7 @@ TEST_CASE("remove_all") {
     REQUIRE(storage.get_all<Object>().size() == 0);
 }
 
-TEST_CASE("get_all") {
+TEST_CASE("get_all", "[integration]") {
     using Catch::Matchers::UnorderedEquals;
     
     struct Object {
@@ -52,7 +52,7 @@ TEST_CASE("get_all") {
         }
     };
     
-    const std::string_view connectionString = "dbname = yevgeniyzakharov";
+    const std::string connectionString = testConnectionString();
     initTestDb(connectionString);
     
     LibpqProxy::calls.clear();

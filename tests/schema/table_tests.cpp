@@ -1,8 +1,8 @@
 #include <catch2/catch_all.hpp>
 
-#include "table.hpp"
-#include "column.hpp"
-#include "constraints.hpp"
+#include "schema/table.hpp"
+#include "schema/column.hpp"
+#include "schema/constraints.hpp"
 
 using namespace psql_orm;
 
