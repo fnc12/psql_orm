@@ -110,7 +110,7 @@ TEST_CASE("composite primary key: an id that does not fit its key column throws 
                            std::system_error,
                            outOfRange("column \"user_id\": 4294967303 does not fit integer: "
                                       "Primary key value does not fit the type of its column"));
-    REQUIRE_THROWS_MATCHES(storage.get<Membership>("core", int64_t(-2147483649)),
+    REQUIRE_THROWS_MATCHES(storage.get<Membership>("core", int64_t(-2147483649LL)),
                            std::system_error,
                            outOfRange("column \"user_id\": -2147483649 does not fit integer: "
                                       "Primary key value does not fit the type of its column"));
