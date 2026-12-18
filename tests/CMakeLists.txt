@@ -44,7 +44,10 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/result_types_mock.cpp
         storage_tests/schema_integration.cpp
         storage_tests/schema_mock.cpp
+        storage_tests/sync_schema_mock.cpp
         storage_tests/types_integration.cpp
+        sync_schema/declare_table_tests.cpp
+        sync_schema/table_plan_tests.cpp
         table_traits_tests.cpp
         tests_common.cpp
         tuple_helper_tests.cpp

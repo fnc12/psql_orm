@@ -7,6 +7,7 @@
 #include "connection/connection_params.hpp"
 #include "types/type_traits.hpp"
 #include "storage.hpp"
+#include "sync_schema/sync_schema_result.hpp"
 #include "schema/table.hpp"
 #include "schema/column.hpp"
 #include "schema/constraints.hpp"
