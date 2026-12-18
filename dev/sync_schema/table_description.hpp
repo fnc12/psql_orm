@@ -34,6 +34,10 @@ namespace psql_orm {
 
             //  the default, or the generation expression of a generated column; empty if none
             std::string expression;
+
+            //  the columns a generated column reads, as pg_depend has them, in the order of the table: the server
+            //  refuses to change their type while the generated column is there
+            std::vector<std::string> dependencies;
         };
 
         /**
@@ -110,6 +114,20 @@ namespace psql_orm {
         }
 
         /**
+         *  `"a", "b"`: the other columns of its table the pg_attrdef row `attrdef` reads, quoted as
+         *  quote_identifier quotes them. pg_depend also ties a generation expression to its own column; that one
+         *  is left out.
+         */
+        inline std::string default_dependencies_sql(std::string_view attrdef) {
+            const std::string row(attrdef);
+            return attribute_list_sql("ARRAY(SELECT p.refobjsubid FROM pg_depend p WHERE p.classid = "
+                                      "'pg_attrdef'::regclass AND p.objid = " + row + ".oid AND p.refclassid = "
+                                      "'pg_class'::regclass AND p.refobjid = " + row + ".adrelid AND p.refobjsubid "
+                                      "> 0 AND p.refobjsubid <> " + row + ".adnum ORDER BY p.refobjsubid)",
+                                      row + ".adrelid");
+        }
+
+        /**
          *  Whether `quotedName` is an ordinary or a partitioned table, found by the search_path of the session.
          */
         inline bool table_exists(const executor &queries, const std::string &quotedName) {
@@ -134,9 +152,10 @@ namespace psql_orm {
             const result columns = queries.execute(
                 "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coalesce(c.collname::text, ''), "
                 "a.attnotnull, a.attidentity::text, a.attgenerated::text, coalesce(pg_get_expr(d.adbin, d.adrelid), "
-                "'') FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation "
-                "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
-                "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                "''), coalesce(" + default_dependencies_sql("d") +
+                    ", '') FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation "
+                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
                 values,
                 PGRES_TUPLES_OK);
             for (int row = 0; row < columns.rows_count(); ++row) {
@@ -148,6 +167,7 @@ namespace psql_orm {
                 column.identity = read_field<std::string>(columns, row, 4, "attidentity");
                 column.generated = read_field<std::string>(columns, row, 5, "attgenerated");
                 column.expression = read_field<std::string>(columns, row, 6, "pg_get_expr");
+                column.dependencies = parse_identifier_list(read_field<std::string>(columns, row, 7, "pg_depend"));
                 description.columns.push_back(std::move(column));
             }
             const result constraints = queries.execute(

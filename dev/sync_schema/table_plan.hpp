@@ -120,19 +120,40 @@ namespace psql_orm {
                     dropped.push_back(column.name);
                 }
             }
+            auto findExisting = [&existing](const column_description &column) {
+                return std::find_if(existing.columns.begin(),
+                                    existing.columns.end(),
+                                    [&column](const column_description &existingColumn) {
+                                        return existingColumn.name == column.name;
+                                    });
+            };
+            
+            //  ordinary columns whose type or collation changes: the server refuses ALTER COLUMN TYPE while a
+            //  generated column reads them, so the generated columns that read them are dropped and added again
+            std::vector<std::string> retyped;
             for (const column_description &column : declared.columns) {
-                const auto found = std::find_if(existing.columns.begin(),
-                                                existing.columns.end(),
-                                                [&column](const column_description &existingColumn) {
-                                                    return existingColumn.name == column.name;
-                                                });
+                const auto found = findExisting(column);
+                if (found != existing.columns.end() && found->generated.empty() && column.generated.empty() &&
+                    (found->type != column.type || found->collation != column.collation)) {
+                    retyped.push_back(column.name);
+                }
+            }
+            for (const column_description &column : declared.columns) {
+                const auto found = findExisting(column);
                 if (found == existing.columns.end()) {
                     added.push_back(column.name);
                     continue;
                 }
+                const bool readsRetyped =
+                    std::any_of(found->dependencies.begin(),
+                                found->dependencies.end(),
+                                [&retyped](const std::string &name) {
+                                    return contains(retyped, name);
+                                });
                 const bool same = found->type == column.type && found->collation == column.collation &&
                                   found->not_null == column.not_null && found->identity == column.identity &&
-                                  found->generated == column.generated && found->expression == column.expression;
+                                  found->generated == column.generated && found->expression == column.expression &&
+                                  !readsRetyped;
                 if (same) {
                     continue;
                 }
