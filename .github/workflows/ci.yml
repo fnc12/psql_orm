@@ -236,4 +236,12 @@ jobs:
             exit $LASTEXITCODE
           }
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            # the tail of the failed output as one annotation of the job, readable without the full log
+            $tail = (Get-Content test.log | Select-Object -Last 60 | ForEach-Object { $_ -replace '%', '%25' }) -join '%0A'
+            Write-Output "::error::$tail"
+            exit $LASTEXITCODE
+          }
