@@ -124,63 +124,109 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   windows:
-    name: ${{ matrix.name }}, C++${{ matrix.std }}, PostgreSQL 14
+    name: ${{ matrix.name }}, C++${{ matrix.std }}, PostgreSQL ${{ matrix.postgres }}
     runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
         include:
-          # 14.16 is Visual Studio 2017 15.9, the minimum of D1. Catch2 3 does not support it: only the
-          # amalgamated header is compiled and run there, without the Catch2 tests.
+          # The minimums of D1 come as standalone Build Tools of a fixed version: the image carries only v142 14.29
+          # and v143, and adding the v141 component to Visual Studio 2022 does not give 14.16
+          # (actions/runner-images#12764). The job fails when the compiler is not the requested one.
           - name: Visual Studio 2017 15.9 (v141)
-            toolset: v141
+            buildtools: https://aka.ms/vs/15/release/vs_buildtools.exe
+            # vcvars of Visual Studio 2017 does not recognise the newer SDKs of the image
+            components: Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.Windows10SDK.17763
+            toolset: '14.16'
             std: 17
-            tests: OFF
-          # The oldest Visual Studio 2019 toolset that GitHub runners can install is 14.29 (16.11); 16.8 is not
-          # offered by the Visual Studio installer any more.
-          - name: Visual Studio 2019 16.11 (v142)
-            toolset: v142
+            postgres: 15
+          # 16.8.7, the last 16.8 release, from learn.microsoft.com/visualstudio/releases/2019/history
+          - name: Visual Studio 2019 16.8 (v142)
+            buildtools: https://download.visualstudio.microsoft.com/download/pr/092646b7-3fd5-40c0-b3ba-33c9efc89f8e/0b4407ccb32e24a47e25392a0230227e577698231db15638f6b92cadf275eca5/vs_BuildTools.exe
+            components: Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.Windows10SDK.19041
+            toolset: '14.28'
             std: 20
-            tests: ON
+            postgres: 15
           - name: Visual Studio 2022 (v143)
-            toolset: v143
             std: 17
-            tests: ON
+            postgres: 19
           - name: Visual Studio 2022 (v143)
-            toolset: v143
             std: 20
-            tests: ON
+            postgres: 19
     env:
       PSQL_ORM_TEST_CONNINFO: host=localhost user=postgres password=root dbname=postgres
+      BUILDTOOLS_PATH: C:\BuildTools
     steps:
       - uses: actions/checkout@v5
-      - name: Install the v141 toolset
-        if: matrix.toolset == 'v141'
+      - name: Install the Build Tools
+        if: matrix.buildtools
         shell: pwsh
         run: |
-          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
-          $vs = & "$installer\vswhere.exe" -latest -property installationPath
-          $arguments = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.v141.x86.x64 --quiet --norestart --nocache"
-          $process = Start-Process -FilePath "$installer\vs_installer.exe" -ArgumentList $arguments -Wait -PassThru
-          if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) { exit $process.ExitCode }
-      - name: Start the preinstalled PostgreSQL
+          Invoke-WebRequest -Uri "${{ matrix.buildtools }}" -OutFile vs_buildtools.exe
+          $arguments = @('--quiet', '--wait', '--norestart', '--nocache', '--installPath', $env:BUILDTOOLS_PATH,
+            '--add', 'Microsoft.VisualStudio.Workload.VCTools')
+          foreach ($component in '${{ matrix.components }}'.Split(' ')) { $arguments += '--add', $component }
+          $process = Start-Process -Wait -PassThru -FilePath .\vs_buildtools.exe -ArgumentList $arguments
+          Write-Host "installer exit code: $($process.ExitCode)"
+          # 0 is success, 3010 success with a reboot pending
+          if ($process.ExitCode -notin 0, 3010) {
+            Get-ChildItem $env:TEMP -Filter 'dd_*.log' | Sort-Object LastWriteTime | Select-Object -Last 3 |
+              ForEach-Object { Get-Content $_.FullName -Tail 40 }
+            exit $process.ExitCode
+          }
+      - name: Enter the developer environment
         shell: pwsh
         run: |
-          $service = Get-Service -Name postgresql*
-          Set-Service -InputObject $service -StartupType Manual
-          Start-Service -InputObject $service
-          Add-Content $env:GITHUB_PATH $env:PGBIN
+          if ('${{ matrix.buildtools }}') { $vs = $env:BUILDTOOLS_PATH }
+          else { $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "no $vcvars" }
+          # the variables vcvars sets or changes go to the following steps
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and [Environment]::GetEnvironmentVariable($Matches[1]) -ne $Matches[2]) {
+              Add-Content $env:GITHUB_ENV "$($Matches[1])=$($Matches[2])"
+            }
+          }
+      - name: Check the toolset
+        shell: pwsh
+        run: |
+          Write-Host "toolset: $env:VCToolsVersion"
+          cl 2>&1 | Select-Object -First 1
+          $expected = '${{ matrix.toolset }}'
+          if ($expected -and -not $env:VCToolsVersion.StartsWith("$expected.")) {
+            throw "expected the $expected toolset, got $env:VCToolsVersion"
+          }
+      - name: Install and start PostgreSQL ${{ matrix.postgres }}
+        shell: pwsh
+        run: |
+          # the preinstalled server (PostgreSQL 14) is outside the range of D3 and stays stopped
+          choco install postgresql${{ matrix.postgres }} -y --no-progress --params "/Password:root /Port:5432"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = "$env:ProgramFiles\PostgreSQL\${{ matrix.postgres }}"
+          Add-Content $env:GITHUB_PATH "$root\bin"
+          Add-Content $env:GITHUB_ENV "PSQL_ORM_PGROOT=$root"
+          where.exe ninja 2>$null; if ($LASTEXITCODE -ne 0) { choco install ninja -y --no-progress }
+      - name: Check the server version
+        shell: pwsh
+        env:
+          PGPASSWORD: root
+        run: |
+          pg_config --version
+          $version = psql -h localhost -U postgres -tAc 'show server_version'
+          Write-Host "server: $version"
+          if (-not "$version".StartsWith('${{ matrix.postgres }}.')) {
+            throw "expected PostgreSQL ${{ matrix.postgres }}, the server is $version"
+          }
       - name: Configure
         shell: pwsh
         run: >-
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -T ${{ matrix.toolset }}
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_STANDARD=${{ matrix.std }}
-          -DPSQL_ORM_BUILD_TESTS=${{ matrix.tests }}
-          "-DPostgreSQL_ROOT=$env:PGROOT"
+          "-DPostgreSQL_ROOT=$env:PSQL_ORM_PGROOT"
       - name: Build
         shell: pwsh
         run: |
-          cmake --build build --config Debug -- /m:1 | Tee-Object -FilePath build.log
+          cmake --build build -j1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) {
             # the compiler errors as annotations of the job, readable without the full log
             Select-String -Path build.log -Pattern ': (fatal )?error ' | Select-Object -First 20 |
@@ -188,4 +234,4 @@ jobs:
             exit $LASTEXITCODE
           }
       - name: Test
-        run: ctest --test-dir build -C Debug --output-on-failure
+        run: ctest --test-dir build --output-on-failure
