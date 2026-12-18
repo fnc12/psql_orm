@@ -10,3 +10,7 @@
 #include "schema/table.hpp"
 #include "schema/column.hpp"
 #include "schema/constraints.hpp"
+#include "schema/foreign_key.hpp"
+#include "expressions/expression.hpp"
+#include "expressions/operators.hpp"
+#include "expressions/functions.hpp"
