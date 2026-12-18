@@ -167,8 +167,9 @@ if (storage.table_exists<User>()) { ... }
   reference one declared after it.
 - An existing table is altered in place, never dropped: columns that are only in the database are dropped, declared
   ones are added; types and collations (`ALTER COLUMN ... TYPE ... USING`), `NOT NULL`, defaults and identity are
-  changed; a generated column whose expression changed is dropped and added again; a constraint that differs is
-  dropped and the declared one added. Constraints are matched by what they constrain, not by name.
+  changed; a generated column whose expression changed, or which reads a column whose type or collation changes, is
+  dropped (before the columns it reads) and added again; a constraint that differs is dropped and the declared one
+  added. Constraints are matched by what they constrain, not by name.
 - The schema is read from `pg_catalog`. Defaults, checks and generated columns are compared as the server
   normalizes them: the declaration is created as a temporary table in the same transaction and read back the same
   way, then dropped.
