@@ -15,6 +15,7 @@
 #include "tuple_helper.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "types/field_reader.hpp"
+#include "types/primary_key_value.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -64,7 +65,8 @@ namespace psql_orm {
             
             /**
              *  Deletes the object with the given primary key: one id per key column, in the order of declaration.
-             *  Each id is converted to the C++ type of its key column.
+             *  Each id is converted to the C++ type of its key column; an id that type cannot hold exactly throws
+             *  std::system_error with orm_error_code::primary_key_out_of_range before the query is sent.
              */
             template<class O, class ...Ids>
             void remove(const Ids &...ids) {
@@ -83,7 +85,7 @@ namespace psql_orm {
             
             /**
              *  The object with the given primary key: one id per key column, in the order of declaration. Throws
-             *  std::system_error with orm_error_code::not_found if there is none.
+             *  std::system_error with orm_error_code::not_found if there is none. The ids are converted as in remove.
              */
             template<class O, class ...Ids>
             O get(const Ids &...ids) {
@@ -188,7 +190,7 @@ namespace psql_orm {
             static void bind_primary_key(const Table &table, const Ids &ids, parameters &values) {
                 table.for_each_primary_key_value(ids, [&values](auto &column, auto &id) {
                     using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    values.add(static_cast<field_type>(id));
+                    values.add(primary_key_value<field_type>(id, column.name));
                 });
             }
             
