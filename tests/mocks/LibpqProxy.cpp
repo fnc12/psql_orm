@@ -4,6 +4,26 @@ static std::string StirngFromCString(const char *cString) {
     return cString ? std::string(cString) : std::string();
 }
 
+//  binary values of parameters with their non-printable bytes as \xNN, NULL as NULL
+static std::string PrintableValue(const std::optional<std::string> &value) {
+    if (!value) {
+        return "NULL";
+    }
+    static const char digits[] = "0123456789abcdef";
+    std::string result = "'";
+    for (const char character : *value) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte < 0x20 || byte >= 0x7f || character == '\\') {
+            result += "\\x";
+            result.push_back(digits[byte >> 4]);
+            result.push_back(digits[byte & 0xf]);
+        } else {
+            result.push_back(character);
+        }
+    }
+    return result + "'";
+}
+
 libpq_api LibpqProxy::make() {
     libpq_api result;
     result.PQconnectdb = LibpqProxy::PQconnectdb;
@@ -19,6 +39,9 @@ libpq_api LibpqProxy::make() {
     result.PQfname = LibpqProxy::PQfname;
     result.PQntuples = LibpqProxy::PQntuples;
     result.PQgetvalue = LibpqProxy::PQgetvalue;
+    result.PQftype = LibpqProxy::PQftype;
+    result.PQgetisnull = LibpqProxy::PQgetisnull;
+    result.PQgetlength = LibpqProxy::PQgetlength;
     result.PQfinish = LibpqProxy::PQfinish;
     result.PQresultErrorMessage = LibpqProxy::PQresultErrorMessage;
     result.PQparameterStatus = LibpqProxy::PQparameterStatus;
@@ -75,11 +98,11 @@ PGresult* LibpqProxy::PQexecParams(PGconn *conn,
         const int format = paramFormats ? paramFormats[index] : 0;
         call.paramFormats.push_back(format);
         if (!paramValues[index]) {
-            call.paramValues.emplace_back("NULL");
+            call.paramValues.emplace_back(std::nullopt);
         } else if (format == 1) {
-            call.paramValues.emplace_back(paramValues[index], std::size_t(paramLengths[index]));
+            call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));
         } else {
-            call.paramValues.emplace_back(paramValues[index]);
+            call.paramValues.emplace_back(std::string(paramValues[index]));
         }
     }
     call.resultFormat = resultFormat;
@@ -120,6 +143,21 @@ int LibpqProxy::PQntuples(const PGresult *res) {
 char* LibpqProxy::PQgetvalue(const PGresult *res, int tup_num, int field_num) {
     calls.push_back(PQgetvalueCall{res, tup_num, field_num});
     return ::PQgetvalue(res, tup_num, field_num);
+}
+
+Oid LibpqProxy::PQftype(const PGresult *res, int field_num) {
+    calls.push_back(PQftypeCall{res, field_num});
+    return ::PQftype(res, field_num);
+}
+
+int LibpqProxy::PQgetisnull(const PGresult *res, int tup_num, int field_num) {
+    calls.push_back(PQgetisnullCall{res, tup_num, field_num});
+    return ::PQgetisnull(res, tup_num, field_num);
+}
+
+int LibpqProxy::PQgetlength(const PGresult *res, int tup_num, int field_num) {
+    calls.push_back(PQgetlengthCall{res, tup_num, field_num});
+    return ::PQgetlength(res, tup_num, field_num);
 }
 
 void LibpqProxy::PQfinish(PGconn *conn) {
@@ -192,7 +230,7 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &e
     os << "PQexecParamsCall(" << execParamsCall.conn << ", " << execParamsCall.command;
     for (std::size_t index = 0; index < execParamsCall.paramValues.size(); ++index) {
         os << ", [" << execParamsCall.paramTypes[index] << " " << execParamsCall.paramFormats[index] << " "
-           << execParamsCall.paramValues[index] << "]";
+           << PrintableValue(execParamsCall.paramValues[index]) << "]";
     }
     os << ", " << execParamsCall.resultFormat << ")";
     return os;
@@ -229,7 +267,25 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQntuplesCall &ntup
 }
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetvalueCall &getvalueCall) {
-    os << "PQgetvalueCall(" << getvalueCall.res << ", " << getvalueCall.tup_num << ", " << getvalueCall.field_num << ")";
+    os << "PQgetvalueCall(" << getvalueCall.res << ", " << getvalueCall.tup_num << ", " << getvalueCall.field_num
+       << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQftypeCall &ftypeCall) {
+    os << "PQftypeCall(" << ftypeCall.res << ", " << ftypeCall.field_num << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetisnullCall &getisnullCall) {
+    os << "PQgetisnullCall(" << getisnullCall.res << ", " << getisnullCall.tup_num << ", " << getisnullCall.field_num
+       << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetlengthCall &getlengthCall) {
+    os << "PQgetlengthCall(" << getlengthCall.res << ", " << getlengthCall.tup_num << ", " << getlengthCall.field_num
+       << ")";
     return os;
 }
 

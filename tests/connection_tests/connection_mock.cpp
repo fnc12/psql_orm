@@ -44,7 +44,7 @@ TEST_CASE("connection opens lazily") {
         storage.remove_all<User>();
         expectedCalls = openCalls;
         append(expectedCalls, {
-            LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+            LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
             LibpqProxy::PQresultStatusCall{Ignored()},
             LibpqProxy::PQclearCall{Ignored()},
         });
@@ -53,7 +53,7 @@ TEST_CASE("connection opens lazily") {
         //  the second operation uses the same connection
         storage.remove_all<User>();
         append(expectedCalls, {
-            LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+            LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
             LibpqProxy::PQresultStatusCall{Ignored()},
             LibpqProxy::PQclearCall{Ignored()},
         });
@@ -306,7 +306,7 @@ TEST_CASE("storage is movable, the connection is finished once") {
         REQUIRE(LibpqProxy::calls == expectedCalls);
         moved.remove_all<User>();
         append(expectedCalls, {
-            LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+            LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
             LibpqProxy::PQresultStatusCall{Ignored()},
             LibpqProxy::PQclearCall{Ignored()},
         });

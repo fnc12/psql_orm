@@ -39,3 +39,22 @@ void initTestDb(std::string_view connectionString) {   //  drop and create table
     
     PQfinish(conn);
 }
+
+std::string execTestSql(std::string_view connectionString, std::string_view sql) {
+    PGconn *conn = PQconnectdb(std::string(connectionString).c_str());
+    if (PQstatus(conn) != CONNECTION_OK) {
+        cout << "Connection to database failed: " << PQerrorMessage(conn) << endl;
+        PQfinish(conn);
+        REQUIRE(false);
+    }
+    PGresult *res = PQexec(conn, std::string(sql).c_str());
+    const ExecStatusType status = PQresultStatus(res);
+    if (status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
+        cout << "'" << sql << "' failed: " << PQresultErrorMessage(res) << endl;
+    }
+    std::string value = status == PGRES_TUPLES_OK && PQntuples(res) > 0 ? PQgetvalue(res, 0, 0) : "";
+    PQclear(res);
+    PQfinish(conn);
+    REQUIRE((status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK));
+    return value;
+}

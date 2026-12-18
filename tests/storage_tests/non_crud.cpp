@@ -32,7 +32,7 @@ TEST_CASE("remove_all", "[integration]") {
     LibpqProxy::calls.clear();
     storage.remove_all<Object>();
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "DELETE FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "DELETE FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
     });
@@ -69,11 +69,13 @@ TEST_CASE("get_all", "[integration]") {
     auto objects = storage.get_all<Object>();
     decltype(objects) expectedObjects;
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "SELECT \"id\", \"name\" FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
         LibpqProxy::PQntuplesCall{Ignored()},
-        LibpqProxy::PQclearCall{Ignored()}
+        LibpqProxy::PQclearCall{Ignored()},
     });
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE_THAT(objects, UnorderedEquals(expectedObjects));
@@ -88,14 +90,16 @@ TEST_CASE("get_all", "[integration]") {
     expectedCalls.clear();
     objects = storage.get_all<Object>();
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "SELECT \"id\", \"name\" FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
         LibpqProxy::PQntuplesCall{Ignored()},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 1},
-        LibpqProxy::PQclearCall{Ignored()}
     });
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 1));
+    append(expectedCalls, {LibpqProxy::PQclearCall{Ignored()}});
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE_THAT(objects, UnorderedEquals(expectedObjects));
     
@@ -109,16 +113,18 @@ TEST_CASE("get_all", "[integration]") {
     expectedCalls.clear();
     objects = storage.get_all<Object>();
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "SELECT \"id\", \"name\" FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
         LibpqProxy::PQntuplesCall{Ignored()},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 1},
-        LibpqProxy::PQgetvalueCall{Ignored(), 1, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 1, 1},
-        LibpqProxy::PQclearCall{Ignored()}
     });
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 1));
+    append(expectedCalls, LibpqProxy::readValueCalls(1, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(1, 1));
+    append(expectedCalls, {LibpqProxy::PQclearCall{Ignored()}});
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE_THAT(objects, UnorderedEquals(expectedObjects));
     
@@ -132,18 +138,20 @@ TEST_CASE("get_all", "[integration]") {
     expectedCalls.clear();
     objects = storage.get_all<Object>();
     append(expectedCalls, {
-        LibpqProxy::PQexecCall{Ignored(), "SELECT id, name FROM \"t\""},
+        LibpqProxy::PQexecParamsCall{Ignored(), "SELECT \"id\", \"name\" FROM \"t\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQftypeCall{Ignored(), 1},
         LibpqProxy::PQntuplesCall{Ignored()},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 0, 1},
-        LibpqProxy::PQgetvalueCall{Ignored(), 1, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 1, 1},
-        LibpqProxy::PQgetvalueCall{Ignored(), 2, 0},
-        LibpqProxy::PQgetvalueCall{Ignored(), 2, 1},
-        LibpqProxy::PQclearCall{Ignored()}
     });
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 1));
+    append(expectedCalls, LibpqProxy::readValueCalls(1, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(1, 1));
+    append(expectedCalls, LibpqProxy::readValueCalls(2, 0));
+    append(expectedCalls, LibpqProxy::readValueCalls(2, 1));
+    append(expectedCalls, {LibpqProxy::PQclearCall{Ignored()}});
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE_THAT(objects, UnorderedEquals(expectedObjects));
     

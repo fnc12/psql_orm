@@ -22,6 +22,7 @@ namespace psql_orm {
         column_count_mismatch,
         type_mismatch,
         unsupported_server_setting,
+        primary_key_out_of_range,
     };
 
     namespace internal {
@@ -41,6 +42,8 @@ namespace psql_orm {
                         return "Type of a result column does not match the C++ type";
                     case orm_error_code::unsupported_server_setting:
                         return "Server setting is not supported by psql_orm";
+                    case orm_error_code::primary_key_out_of_range:
+                        return "Primary key value does not fit the type of its column";
                 }
                 return "Unknown error";
             }
@@ -327,22 +330,16 @@ namespace psql_orm {
     };
 }
 
-// #include "storage.hpp"
+// #include "types/type_traits.hpp"
 
-#include <tuple>    //  std::tuple, std::make_tuple
-#include <sstream>  //  std::stringstream
-#include <type_traits>  //  std::decay
-#include <vector>   //  std::vector
-#include <string>   //  std::string, std::to_string
+#include <cstddef>  //  std::size_t
+#include <cstdint>  //  std::uint8_t, std::uint16_t, std::uint32_t, std::uint64_t
+#include <cstring>  //  std::memcpy
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
-
-
-// #include "storage_base.hpp"
-
-#include <functional>  //  std::function
-#include <string>
-#include <utility>  //  std::move
+#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same
 
 
 // #include "libpq_api.hpp"
@@ -372,6 +369,9 @@ struct libpq_api {
     char* (*PQfname)(const PGresult *res, int field_num);
     int (*PQntuples)(const PGresult *res);
     char* (*PQgetvalue)(const PGresult *res, int tup_num, int field_num);
+    Oid (*PQftype)(const PGresult *res, int field_num);
+    int (*PQgetisnull)(const PGresult *res, int tup_num, int field_num);
+    int (*PQgetlength)(const PGresult *res, int tup_num, int field_num);
     void (*PQfinish)(PGconn *conn);
     char* (*PQresultErrorMessage)(const PGresult *res);
     const char* (*PQparameterStatus)(const PGconn *conn, const char *paramName);
@@ -395,6 +395,9 @@ PQnfields(::PQnfields),
 PQfname(::PQfname),
 PQntuples(::PQntuples),
 PQgetvalue(::PQgetvalue),
+PQftype(::PQftype),
+PQgetisnull(::PQgetisnull),
+PQgetlength(::PQgetlength),
 PQfinish(::PQfinish),
 PQresultErrorMessage(::PQresultErrorMessage),
 PQparameterStatus(::PQparameterStatus),
@@ -402,6 +405,250 @@ PQserverVersion(::PQserverVersion),
 PQbackendPID(::PQbackendPID),
 PQtransactionStatus(::PQtransactionStatus),
 PQreset(::PQreset){}
+
+// #include "types/big_endian.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <type_traits>  //  std::is_unsigned
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Appends an unsigned integer in network byte order, the order of every binary value of PostgreSQL.
+         */
+        template<class U>
+        void append_big_endian(U value, std::string &out) {
+            static_assert(std::is_unsigned<U>::value, "an unsigned integer is expected");
+            for (std::size_t index = sizeof(U); index > 0; --index) {
+                out.push_back(char((value >> ((index - 1) * 8)) & 0xFF));
+            }
+        }
+
+        /**
+         *  Reads an unsigned integer in network byte order; `data` has exactly sizeof(U) bytes.
+         */
+        template<class U>
+        U read_big_endian(std::string_view data) {
+            static_assert(std::is_unsigned<U>::value, "an unsigned integer is expected");
+            U value = 0;
+            for (std::size_t index = 0; index < sizeof(U); ++index) {
+                value = U(value << 8) | U(static_cast<unsigned char>(data[index]));
+            }
+            return value;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+        template<class T>
+        struct always_false : std::false_type {};
+
+        /**
+         *  A binary value of `sqlType` must have exactly `expected` bytes; anything else is not that type.
+         */
+        inline void check_binary_length(std::string_view data, std::size_t expected, std::string_view sqlType) {
+            if (data.size() != expected) {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        std::string(sqlType) + ": " + std::to_string(data.size()) +
+                                            " bytes received, " + std::to_string(expected) + " expected");
+            }
+        }
+
+        template<class T, std::size_t Size>
+        struct signed_integer_type_traits;
+
+        template<class T>
+        struct signed_integer_type_traits<T, 2> {
+            static constexpr std::string_view sql_type_name = "smallint";
+            static constexpr Oid oid = 21;
+        };
+
+        template<class T>
+        struct signed_integer_type_traits<T, 4> {
+            static constexpr std::string_view sql_type_name = "integer";
+            static constexpr Oid oid = 23;
+        };
+
+        template<class T>
+        struct signed_integer_type_traits<T, 8> {
+            static constexpr std::string_view sql_type_name = "bigint";
+            static constexpr Oid oid = 20;
+        };
+
+        template<std::size_t Size>
+        struct unsigned_of_size;
+
+        template<>
+        struct unsigned_of_size<2> {
+            using type = std::uint16_t;
+        };
+
+        template<>
+        struct unsigned_of_size<4> {
+            using type = std::uint32_t;
+        };
+
+        template<>
+        struct unsigned_of_size<8> {
+            using type = std::uint64_t;
+        };
+
+        /**
+         *  `float` and `double` go as their IEEE 754 bits in network byte order, which is exact.
+         */
+        template<class T, class Bits>
+        struct floating_point_type_traits {
+            static_assert(std::numeric_limits<T>::is_iec559 && sizeof(T) == sizeof(Bits),
+                          "PostgreSQL floating point types are IEEE 754");
+
+            static std::string to_binary(T value) {
+                Bits bits = 0;
+                std::memcpy(&bits, &value, sizeof(bits));
+                std::string out;
+                append_big_endian(bits, out);
+                return out;
+            }
+        };
+    }
+
+    /**
+     *  How a C++ type travels to and from PostgreSQL, in the binary format (D8): the SQL type name, its OID,
+     *  `to_binary` for parameters and `from_binary` for result values. Optionally `accepts(Oid)`, when the C++ type
+     *  is also read from result columns of other types (std::string from varchar, char and name); without it only
+     *  `oid` is accepted. A NULL is never passed to these functions: std::optional<T> handles it around them.
+     *
+     *  Specialize it for your own types.
+     */
+    template<class T, class SFINAE = void>
+    struct type_traits {
+        static_assert(internal::always_false<T>::value, "psql_orm has no PostgreSQL type for this C++ type: "
+                                                        "specialize psql_orm::type_traits for it");
+    };
+
+    template<>
+    struct type_traits<bool, void> {
+        static constexpr std::string_view sql_type_name = "boolean";
+        static constexpr Oid oid = 16;
+
+        static std::string to_binary(bool value) {
+            return std::string(1, value ? '\1' : '\0');
+        }
+
+        static bool from_binary(std::string_view data) {
+            internal::check_binary_length(data, 1, sql_type_name);
+            return data[0] != '\0';
+        }
+    };
+
+    /**
+     *  `int16_t`, `int32_t`, `int64_t`, and every other signed integer type of these sizes (`long` and `long long`
+     *  alike), as smallint, integer and bigint.
+     */
+    template<class T>
+    struct type_traits<T,
+                       std::enable_if_t<std::is_integral<T>::value && std::is_signed<T>::value &&
+                                        (sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8)>>
+        : internal::signed_integer_type_traits<T, sizeof(T)> {
+        using unsigned_type = typename internal::unsigned_of_size<sizeof(T)>::type;
+
+        static std::string to_binary(T value) {
+            std::string out;
+            internal::append_big_endian(unsigned_type(value), out);
+            return out;
+        }
+
+        static T from_binary(std::string_view data) {
+            internal::check_binary_length(data,
+                                          sizeof(T),
+                                          internal::signed_integer_type_traits<T, sizeof(T)>::sql_type_name);
+            return T(internal::read_big_endian<unsigned_type>(data));
+        }
+    };
+
+    /**
+     *  PostgreSQL has no unsigned types, and an unsigned value silently becoming a wider signed type would hide an
+     *  overflow on the way back (D8).
+     */
+    template<class T>
+    struct type_traits<T, std::enable_if_t<std::is_unsigned<T>::value && !std::is_same<T, bool>::value>> {
+        static_assert(internal::always_false<T>::value, "unsigned integers have no PostgreSQL type: use a signed "
+                                                        "type or declare the column type with type(...)");
+    };
+
+    template<>
+    struct type_traits<float, void> : internal::floating_point_type_traits<float, std::uint32_t> {
+        static constexpr std::string_view sql_type_name = "real";
+        static constexpr Oid oid = 700;
+
+        static float from_binary(std::string_view data) {
+            internal::check_binary_length(data, sizeof(float), sql_type_name);
+            const auto bits = internal::read_big_endian<std::uint32_t>(data);
+            float value = 0;
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        }
+    };
+
+    template<>
+    struct type_traits<double, void> : internal::floating_point_type_traits<double, std::uint64_t> {
+        static constexpr std::string_view sql_type_name = "double precision";
+        static constexpr Oid oid = 701;
+
+        static double from_binary(std::string_view data) {
+            internal::check_binary_length(data, sizeof(double), sql_type_name);
+            const auto bits = internal::read_big_endian<std::uint64_t>(data);
+            double value = 0;
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        }
+    };
+
+    /**
+     *  The binary form of text is its bytes in the client encoding. Read also from varchar, char (with the padding
+     *  PostgreSQL keeps) and name.
+     */
+    template<>
+    struct type_traits<std::string, void> {
+        static constexpr std::string_view sql_type_name = "text";
+        static constexpr Oid oid = 25;
+
+        static bool accepts(Oid resultOid) {
+            constexpr Oid nameOid = 19;
+            constexpr Oid bpcharOid = 1042;
+            constexpr Oid varcharOid = 1043;
+            return resultOid == oid || resultOid == varcharOid || resultOid == bpcharOid || resultOid == nameOid;
+        }
+
+        static std::string to_binary(const std::string &value) {
+            return value;
+        }
+
+        static std::string from_binary(std::string_view data) {
+            return std::string(data);
+        }
+    };
+}
+
+// #include "storage.hpp"
+
+#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
+#include <type_traits>  //  std::decay_t
+#include <vector>   //  std::vector
+#include <string>   //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+
+
+// #include "storage_base.hpp"
+
+#include <functional>  //  std::function
+#include <string>
+#include <utility>  //  std::move
+
 
 // #include "connection/connection_holder.hpp"
 
@@ -420,8 +667,108 @@ PQreset(::PQreset){}
 #include <vector>  //  std::vector
 
 
+// #include "executor/parameters.hpp"
+
+#include <string>  //  std::string
+#include <utility>  //  std::move
+#include <vector>  //  std::vector
+
+
+// #include "types/nullable.hpp"
+
+#include <optional>  //  std::optional, std::nullopt
+#include <utility>  //  std::move
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  A NULL travels around type_traits: std::optional<T> is T or NULL; every other type is never NULL.
+         */
+        template<class T>
+        struct nullable_traits {
+            using value_type = T;
+            static constexpr bool is_nullable = false;
+
+            static const value_type *value(const T &field) {
+                return &field;
+            }
+
+            static T make(value_type value) {
+                return value;
+            }
+        };
+
+        template<class T>
+        struct nullable_traits<std::optional<T>> {
+            using value_type = T;
+            static constexpr bool is_nullable = true;
+
+            static const value_type *value(const std::optional<T> &field) {
+                return field ? &*field : nullptr;
+            }
+
+            static std::optional<T> make_null() {
+                return std::nullopt;
+            }
+
+            static std::optional<T> make(value_type value) {
+                return std::optional<T>(std::move(value));
+            }
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Values of $1, $2, ... in the order they are added, each with the OID of its type and in the binary format
+         *  (D7, D8). A NULL keeps the OID of the C++ type, so the server never has to guess it.
+         */
+        class parameters {
+        public:
+            template<class T>
+            void add(const T &value) {
+                using nullable = nullable_traits<T>;
+                using traits = type_traits<typename nullable::value_type>;
+                this->types.push_back(traits::oid);
+                if (const auto *nonNull = nullable::value(value)) {
+                    this->values.push_back(traits::to_binary(*nonNull));
+                    this->nulls.push_back(false);
+                } else {
+                    this->values.emplace_back();
+                    this->nulls.push_back(true);
+                }
+            }
+
+            int size() const {
+                return int(this->types.size());
+            }
+
+            const std::vector<Oid> &oids() const {
+                return this->types;
+            }
+
+            const std::string &value(int index) const {
+                return this->values[std::size_t(index)];
+            }
+
+            bool is_null(int index) const {
+                return this->nulls[std::size_t(index)];
+            }
+
+        private:
+            std::vector<Oid> types;
+            std::vector<std::string> values;
+            std::vector<bool> nulls;
+        };
+    }
+}
+
 // #include "executor/result.hpp"
 
+#include <string_view>  //  std::string_view
 #include <utility>  //  std::exchange
 
 
@@ -449,6 +796,31 @@ namespace psql_orm {
 
             PGresult *get() const noexcept {
                 return this->handle;
+            }
+
+            int columns_count() const {
+                return this->libpqApi->PQnfields(this->handle);
+            }
+
+            int rows_count() const {
+                return this->libpqApi->PQntuples(this->handle);
+            }
+
+            Oid column_type(int column) const {
+                return this->libpqApi->PQftype(this->handle, column);
+            }
+
+            bool is_null(int row, int column) const {
+                return this->libpqApi->PQgetisnull(this->handle, row, column) != 0;
+            }
+
+            /**
+             *  The value as libpq has it: binary bytes in a binary result.
+             */
+            std::string_view value(int row, int column) const {
+                const char *data = this->libpqApi->PQgetvalue(this->handle, row, column);
+                const int length = this->libpqApi->PQgetlength(this->handle, row, column);
+                return std::string_view(data, std::size_t(length));
             }
 
         private:
@@ -486,29 +858,25 @@ namespace psql_orm {
             }
 
             /**
-             *  Parameters are text values ($1, $2, ...), sent in the binary format as `text` (OID 25); the result is
-             *  requested in the binary format.
+             *  A query with parameters $1, $2, ... (D7); parameters and the result are in the binary format (D8).
              */
-            result execute(const std::string &sql,
-                           const std::vector<std::string> &textParameters,
-                           ExecStatusType expectedStatus) const {
-                constexpr Oid textOid = 25;
-                const int parametersCount = int(textParameters.size());
-                std::vector<Oid> types(textParameters.size(), textOid);
-                std::vector<const char *> values;
+            result execute(const std::string &sql, const parameters &values, ExecStatusType expectedStatus) const {
+                const int parametersCount = values.size();
+                std::vector<const char *> pointers;
                 std::vector<int> lengths;
-                std::vector<int> formats(textParameters.size(), 1);
-                values.reserve(textParameters.size());
-                lengths.reserve(textParameters.size());
-                for (auto &parameter: textParameters) {
-                    values.push_back(parameter.data());
-                    lengths.push_back(int(parameter.size()));
+                std::vector<int> formats(std::size_t(parametersCount), 1);
+                pointers.reserve(std::size_t(parametersCount));
+                lengths.reserve(std::size_t(parametersCount));
+                for (int index = 0; index < parametersCount; ++index) {
+                    const std::string &value = values.value(index);
+                    pointers.push_back(values.is_null(index) ? nullptr : value.data());
+                    lengths.push_back(int(value.size()));
                 }
                 PGresult *handle = this->libpqApi.PQexecParams(this->conn,
                                                                sql.c_str(),
                                                                parametersCount,
-                                                               types.data(),
-                                                               values.data(),
+                                                               values.oids().data(),
+                                                               pointers.data(),
                                                                lengths.data(),
                                                                formats.data(),
                                                                1);
@@ -803,7 +1171,10 @@ namespace psql_orm {
         }
 
         inline void storage_base::set_config(const std::string &name, const std::string &value) {
-            this->get_executor().execute("SELECT set_config($1, $2, false)", {name, value}, PGRES_TUPLES_OK);
+            parameters values;
+            values.add(name);
+            values.add(value);
+            this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
         }
     
         inline void storage_base::begin() {
@@ -889,85 +1260,187 @@ namespace psql_orm {
     }
 }
 
-// #include "statement_serializer/statement_serializer.hpp"
+// #include "statement_serializer/quote_identifier.hpp"
 
-#include <string>   //  std::string
-#include <sstream>  //  std::stringstream
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
 
 namespace psql_orm {
     namespace internal {
-        template<class T, class SFINAE = void>
-        struct statement_serializer;
-    
-        template<class T>
-        std::string serialize(const T &statement) {
-            statement_serializer<T> serializer;
-            return serializer(statement);
+
+        /**
+         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
+         *  identifier psql_orm writes goes through it.
+         */
+        inline std::string quote_identifier(std::string_view identifier) {
+            std::string result;
+            result.reserve(identifier.size() + 2);
+            result.push_back('"');
+            for (const char character : identifier) {
+                if (character == '"') {
+                    result.push_back('"');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
         }
-    
-        template<>
-        struct statement_serializer<int, void> {
-            using statement_type = int;
-            
-            std::string operator()(const statement_type &statement) const {
-                std::stringstream ss;
-                ss << +statement;
-                return ss.str();
-            }
-        };
-    
-        template<>
-        struct statement_serializer<std::string, void> {
-            using statement_type = std::string;
-            
-            std::string operator()(const statement_type &statement) const {
-                std::stringstream ss;
-                ss << "'" << statement << "'";
-                return ss.str();
-            }
-        };
     }
 }
 
-// #include "row_extractor.hpp"
+// #include "types/field_reader.hpp"
 
-#include <string>   //  std::stoi, std::string
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::void_t, std::false_type, std::true_type
+#include <utility>  //  std::declval
+
 
 namespace psql_orm {
     namespace internal {
-    
-        template<class V, typename Enable = void>
-        struct row_extractor {
-            /*
-             *  Called during one-step query execution (one result row) for each column of a result row.
-             */
-            V extract(const char* columnText) const = delete;
-        };
-    
-        template<>
-        struct row_extractor<int, void> {
-            int extract(const char* columnText) const {
-                if (!columnText) {
-                    return 0;
-                }
-                return std::stoi(columnText);
+        template<class Traits, class SFINAE = void>
+        struct has_accepts : std::false_type {};
+
+        template<class Traits>
+        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
+
+        template<class T>
+        bool accepts_oid(Oid oid) {
+            using traits = type_traits<T>;
+            if constexpr (has_accepts<traits>::value) {
+                return traits::accepts(oid);
+            } else {
+                return oid == traits::oid;
             }
-        };
-    
-        template<>
-        struct row_extractor<std::string, void> {
-            std::string extract(const char* columnText) const {
-                if (!columnText) {
-                    return {};
-                }
-                return columnText;
+        }
+
+        /**
+         *  Throws type_mismatch if result column `column` cannot be read into a field of type T. Checked once per
+         *  result, before the rows.
+         */
+        template<class T>
+        void check_column_type(const result &queryResult, int column, std::string_view columnName) {
+            using value_type = typename nullable_traits<T>::value_type;
+            const Oid oid = queryResult.column_type(column);
+            if (!accepts_oid<value_type>(oid)) {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        "column \"" + std::string(columnName) + "\": type OID " +
+                                            std::to_string(oid) + " received, " +
+                                            std::to_string(type_traits<value_type>::oid) + " (" +
+                                            std::string(type_traits<value_type>::sql_type_name) + ") expected");
             }
-        };
+        }
+
+        /**
+         *  The value of a cell of a binary result as T. NULL becomes std::nullopt for std::optional<T> and throws
+         *  type_mismatch for a type that cannot hold it.
+         */
+        template<class T>
+        T read_field(const result &queryResult, int row, int column, std::string_view columnName) {
+            using nullable = nullable_traits<T>;
+            using value_type = typename nullable::value_type;
+            if (queryResult.is_null(row, column)) {
+                if constexpr (nullable::is_nullable) {
+                    return nullable::make_null();
+                } else {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            "column \"" + std::string(columnName) +
+                                                "\": NULL received, the C++ type is not nullable (use std::optional)");
+                }
+            }
+            return nullable::make(type_traits<value_type>::from_binary(queryResult.value(row, column)));
+        }
+    }
+}
+
+// #include "types/primary_key_value.hpp"
+
+#include <cmath>  //  std::ldexp, std::isnan, std::isinf, std::fabs
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::is_arithmetic, std::is_integral, std::is_floating_point, std::is_signed, std::is_same
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Whether `id` survives the conversion to T unchanged: the same value, the same sign. Both are arithmetic and
+         *  a fractional `id` with an integral T never gets here.
+         */
+        template<class T, class Id>
+        bool fits_exactly(Id id) {
+            if constexpr (std::is_same<T, Id>::value) {
+                return true;
+            } else if constexpr (std::is_same<T, bool>::value) {
+                return id == Id(0) || id == Id(1);
+            } else if constexpr (std::is_same<Id, bool>::value) {
+                return true;
+            } else if constexpr (std::is_integral<T>::value) {
+                const T value = T(id);
+                if (Id(value) != id) {
+                    return false;
+                }
+                if constexpr (std::is_signed<Id>::value && !std::is_signed<T>::value) {
+                    return !(id < 0);
+                } else if constexpr (!std::is_signed<Id>::value && std::is_signed<T>::value) {
+                    return !(value < 0);
+                } else {
+                    return true;
+                }
+            } else if constexpr (std::is_integral<Id>::value) {
+                if constexpr (std::numeric_limits<Id>::digits <= std::numeric_limits<T>::digits) {
+                    return true;
+                } else {
+                    //  rounding may carry the value to 2^digits, which Id cannot hold
+                    const T value = T(id);
+                    return value < std::ldexp(T(1), std::numeric_limits<Id>::digits) && Id(value) == id;
+                }
+            } else {
+                if (std::isnan(id) || std::isinf(id)) {
+                    return true;
+                }
+                return std::fabs(id) <= std::numeric_limits<T>::max() && Id(T(id)) == id;
+            }
+        }
+
+        /**
+         *  The id passed to get or remove as the C++ type of its primary key column (the value type of a
+         *  std::optional column). An integral or floating point id that the column type cannot hold exactly throws
+         *  std::system_error with orm_error_code::primary_key_out_of_range before anything reaches the server, as a
+         *  narrowed id would select or delete another row. A fractional id for an integral column does not compile.
+         */
+        template<class Field, class Id>
+        typename nullable_traits<Field>::value_type primary_key_value(const Id &id, std::string_view columnName) {
+            using value_type = typename nullable_traits<Field>::value_type;
+            if constexpr (std::is_arithmetic<value_type>::value && std::is_arithmetic<Id>::value) {
+                static_assert(!(std::is_integral<value_type>::value && std::is_floating_point<Id>::value),
+                              "a fractional id for an integral primary key column");
+                if (!fits_exactly<value_type>(id)) {
+                    throw std::system_error(make_error_code(orm_error_code::primary_key_out_of_range),
+                                            "column \"" + std::string(columnName) + "\": " + std::to_string(id) +
+                                                " does not fit " + std::string(type_traits<value_type>::sql_type_name));
+                }
+                return value_type(id);
+            } else {
+                return value_type(id);
+            }
+        }
     }
 }
 
 namespace psql_orm {
     namespace internal {
+        
+        /**
+         *  `$n`, the placeholder of the n-th parameter.
+         */
+        inline std::string parameter_placeholder(int number) {
+            return "$" + std::to_string(number);
+        }
         
         template<class ...Ts>
         struct storage_t : storage_base {
@@ -985,209 +1458,185 @@ namespace psql_orm {
             void remove_all() {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                std::stringstream ss;
-                ss << "DELETE FROM \"" << table.name << "\"";
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                const std::string sql = "DELETE FROM " + quote_identifier(table.name);
+                this->get_executor().execute(sql, parameters(), PGRES_COMMAND_OK);
             }
             
             template<class O>
             std::vector<O> get_all() {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                std::stringstream ss;
-                ss << "SELECT ";
-                
-                const int allColumnNamesCount = table.columns_count;
-                int columnIndex = 0;
-                table.for_each_column([&ss, &columnIndex, allColumnNamesCount] (auto &column) {
-                    ss << column.name;
-                    if (columnIndex < allColumnNamesCount - 1) {
-                        ss << ", ";
-                    }
-                    ++columnIndex;
-                });
-                ss << " FROM \"" << table.name << "\"";
-                
-                const auto sql = ss.str();
-                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
-                PGresult *result = queryResult.get();
-                const int resultFieldsCount = this->libpqApi().PQnfields(result);
-                if (resultFieldsCount != allColumnNamesCount) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
-                }
-                const int resultTuplesCount = this->libpqApi().PQntuples(result);
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name);
+                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
+                check_columns(table, queryResult);
+                const int rowsCount = queryResult.rows_count();
                 std::vector<O> objects;
-                for (int tupleIndex = 0; tupleIndex < resultTuplesCount; ++tupleIndex) {
-                    columnIndex = 0;
-                    O object;
-                    table.for_each_column([&columnIndex, this, result, &object, tupleIndex] (auto &column) {
-                        using Column = typename std::decay<decltype(column)>::type;
-                        using FieldType = typename Column::field_type;
-                        
-                        const char* fieldString = this->libpqApi().PQgetvalue(result, tupleIndex, columnIndex);
-                        row_extractor<FieldType> extractor;
-                        auto memberPointer = column.member_pointer;
-                        object.*memberPointer = extractor.extract(fieldString);
-                        ++columnIndex;
-                    });
-                    objects.push_back(std::move(object));
+                objects.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    objects.push_back(read_object<O>(table, queryResult, row));
                 }
                 return objects;
             }
             
-            template<class O, class Id>
-            void remove(Id id) {
+            /**
+             *  Deletes the object with the given primary key: one id per key column, in the order of declaration.
+             *  Each id is converted to the C++ type of its key column; an id that type cannot hold exactly throws
+             *  std::system_error with orm_error_code::primary_key_out_of_range before the query is sent.
+             */
+            template<class O, class ...Ids>
+            void remove(const Ids &...ids) {
                 auto &table = find_table_by_object<O>(this->tables);
-                using Table = typename std::decay<decltype(table)>::type;
+                using Table = std::decay_t<decltype(table)>;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
                 
-                std::stringstream ss;
-                ss << "DELETE FROM \"" << table.name << "\" WHERE ";
-                table.for_each_column([&ss, &id] (auto &column) {
-                    using Column = typename std::decay_t<decltype(column)>;
-                    if (Column::has_primary_key) {
-                        ss << column.name << " = " << serialize(id);
-                    }
-                });
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                parameters values;
+                bind_primary_key(table, std::forward_as_tuple(ids...), values);
+                const std::string sql = "DELETE FROM " + quote_identifier(table.name) + " WHERE " +
+                                        primary_key_condition(table, 1);
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
-            template<class O, class Id>
-            O get(Id id) {
+            /**
+             *  The object with the given primary key: one id per key column, in the order of declaration. Throws
+             *  std::system_error with orm_error_code::not_found if there is none. The ids are converted as in remove.
+             */
+            template<class O, class ...Ids>
+            O get(const Ids &...ids) {
                 auto &table = find_table_by_object<O>(this->tables);
-                
-                using Table = typename std::decay<decltype(table)>::type;
+                using Table = std::decay_t<decltype(table)>;
                 static_assert(Table::primary_key_columns_count > 0, "can't get object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
                 
-                std::stringstream ss;
-                ss << "SELECT ";
-                
-                const int allColumnNamesCount = table.columns_count;
-                int columnIndex = 0;
-                table.for_each_column([&ss, &columnIndex, allColumnNamesCount] (auto &column) {
-                    ss << column.name;
-                    if (columnIndex < allColumnNamesCount - 1) {
-                        ss << ", ";
-                    }
-                    ++columnIndex;
-                });
-                ss << " FROM \"" << table.name << "\"";
-                ss << " WHERE ";
-                table.for_each_column([&ss, &columnIndex, &id, allColumnNamesCount] (auto &column) {
-                    using Column = typename std::decay_t<decltype(column)>;
-                    if (Column::has_primary_key) {
-                        ss << column.name << " = " << serialize(id);
-                    }
-                });
-                const auto sql = ss.str();
-                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
-                PGresult *result = queryResult.get();
-                const int resultTuplesCount = this->libpqApi().PQntuples(result);
-                if (0 == resultTuplesCount) {
+                parameters values;
+                bind_primary_key(table, std::forward_as_tuple(ids...), values);
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                                        " WHERE " + primary_key_condition(table, 1);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                if (0 == queryResult.rows_count()) {
                     throw std::system_error(make_error_code(orm_error_code::not_found));
                 }
-                const int resultFieldsCount = this->libpqApi().PQnfields(result);
-                if (resultFieldsCount != allColumnNamesCount) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
-                }
-                O object;
-                columnIndex = 0;
-                table.for_each_column([&columnIndex, this, result, &object] (auto &column) {
-                    using Column = typename std::decay<decltype(column)>::type;
-                    using FieldType = typename Column::field_type;
-                    
-                    const char* fieldString = this->libpqApi().PQgetvalue(result, 0, columnIndex);
-                    row_extractor<FieldType> extractor;
-                    auto memberPointer = column.member_pointer;
-                    object.*memberPointer = extractor.extract(fieldString);
-                    ++columnIndex;
-                });
-                return object;
+                check_columns(table, queryResult);
+                return read_object<O>(table, queryResult, 0);
             }
             
+            /**
+             *  Sets every column that is not in the primary key, for the row with the object's primary key.
+             */
             template<class O>
             void update(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
+                using Table = std::decay_t<decltype(table)>;
+                static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
+                static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
                 
-                using Table = typename std::decay<decltype(table)>::type;
-                static_assert(Table::primary_key_columns_count == 1, "UPDATE works only with 1 primary key");
-                static_assert(Table::columns_count > 1, "too few columns for UPDATE");
-                
-                auto &tableName = table.name;
-                std::stringstream ss;
-                ss << "UPDATE \"" << tableName << "\" SET ";
-                
-                std::vector<std::string> nonPrimaryKeyAssigns;
-                nonPrimaryKeyAssigns.reserve(Table::columns_count - Table::primary_key_columns_count);
-                
-                std::vector<std::string> primaryKeyComparisons;
-                primaryKeyComparisons.reserve(Table::primary_key_columns_count);
-                
-                table.for_each_column([&nonPrimaryKeyAssigns, &primaryKeyComparisons, &object] (auto &column) {
-                    using Column = typename std::decay<decltype(column)>::type;
-                    auto memberPointer = column.member_pointer;
-                    auto &fieldValue = object.*memberPointer;
-                    std::stringstream ss;
-                    ss << column.name << " = " << serialize(fieldValue);
-                    if (Column::has_primary_key) {
-                        primaryKeyComparisons.push_back(ss.str());
-                    } else {
-                        nonPrimaryKeyAssigns.push_back(ss.str());
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
+                parameters values;
+                table.for_each_column([&sql, &values, &object](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (!Column::has_primary_key) {
+                        if (values.size() > 0) {
+                            sql += ", ";
+                        }
+                        values.add(object.*column.member_pointer);
+                        sql += quote_identifier(column.name) + " = " + parameter_placeholder(values.size());
                     }
                 });
-                const int nonPrimaryKeyAssignsCount = int(nonPrimaryKeyAssigns.size());
-                for (int stringIndex = 0; stringIndex < nonPrimaryKeyAssignsCount; ++stringIndex) {
-                    ss << nonPrimaryKeyAssigns.at(stringIndex);
-                    if (stringIndex < nonPrimaryKeyAssignsCount - 1) {
-                        ss << ", ";
-                    }
-                }
-                ss << " WHERE ";
-                const int primaryKeyComparisonsCount = int(primaryKeyComparisons.size());
-                for (int stringIndex = 0; stringIndex < primaryKeyComparisonsCount; ++stringIndex) {
-                    ss << primaryKeyComparisons.at(stringIndex);
-                    if (stringIndex < primaryKeyComparisonsCount - 1) {
-                        ss << ", ";
-                    }
-                }
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                sql += " WHERE " + primary_key_condition(table, values.size() + 1);
+                table.for_each_primary_key_column([&values, &object](auto &column) {
+                    values.add(object.*column.member_pointer);
+                });
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
             template<class O>
             void insert(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
-                auto &tableName = table.name;
-                std::stringstream ss;
-                ss << "INSERT INTO \"" << tableName << "\"(";
-                const int columnsCount = table.columns_count;
-                {
-                    int columnIndex = 0;
-                    iterate_tuple(table.columns, [&ss, &columnIndex, columnsCount] (auto &column) {
-                        ss << column.name;
-                        if (columnIndex < columnsCount - 1) {
-                            ss << ", ";
-                        }
-                        ++columnIndex;
-                    });
+                
+                std::string placeholders;
+                parameters values;
+                table.for_each_column([&placeholders, &values, &object](auto &column) {
+                    if (values.size() > 0) {
+                        placeholders += ", ";
+                    }
+                    values.add(object.*column.member_pointer);
+                    placeholders += parameter_placeholder(values.size());
+                });
+                const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + column_names(table) +
+                                        ") VALUES (" + placeholders + ")";
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+            }
+            
+        private:
+            /**
+             *  `"a", "b", "c"`: every column of the table, in the order of declaration.
+             */
+            template<class Table>
+            static std::string column_names(const Table &table) {
+                std::string result;
+                table.for_each_column([&result](auto &column) {
+                    if (!result.empty()) {
+                        result += ", ";
+                    }
+                    result += quote_identifier(column.name);
+                });
+                return result;
+            }
+            
+            /**
+             *  `"a" = $n AND "b" = $n+1`: the primary key columns compared with parameters from `firstNumber` on.
+             */
+            template<class Table>
+            static std::string primary_key_condition(const Table &table, int firstNumber) {
+                std::string result;
+                int number = firstNumber;
+                table.for_each_primary_key_column([&result, &number](auto &column) {
+                    if (!result.empty()) {
+                        result += " AND ";
+                    }
+                    result += quote_identifier(column.name) + " = " + parameter_placeholder(number++);
+                });
+                return result;
+            }
+            
+            template<class Table, class Ids>
+            static void bind_primary_key(const Table &table, const Ids &ids, parameters &values) {
+                table.for_each_primary_key_value(ids, [&values](auto &column, auto &id) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    values.add(primary_key_value<field_type>(id, column.name));
+                });
+            }
+            
+            /**
+             *  The result has one column per table column, each of a type its C++ field can be read from.
+             */
+            template<class Table>
+            static void check_columns(const Table &table, const result &queryResult) {
+                const int columnsCount = queryResult.columns_count();
+                if (columnsCount != Table::columns_count) {
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
+                                            std::to_string(columnsCount) + " received, " +
+                                                std::to_string(Table::columns_count) + " expected");
                 }
-                ss << ") VALUES (";
-                {
-                    int columnIndex = 0;
-                    iterate_tuple(table.columns, [&ss, &columnIndex, columnsCount, &object] (auto &column) {
-                        auto memberPointer = column.member_pointer;
-                        ss << serialize(object.*memberPointer);
-                        if (columnIndex < columnsCount - 1) {
-                            ss << ", ";
-                        }
-                        ++columnIndex;
-                    });
-                }
-                ss << ")";
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                int columnIndex = 0;
+                table.for_each_column([&queryResult, &columnIndex](auto &column) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    check_column_type<field_type>(queryResult, columnIndex++, column.name);
+                });
+            }
+            
+            template<class O, class Table>
+            static O read_object(const Table &table, const result &queryResult, int row) {
+                O object;
+                int columnIndex = 0;
+                table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    object.*column.member_pointer =
+                        read_field<field_type>(queryResult, row, columnIndex++, column.name);
+                });
+                return object;
             }
         };
     }
@@ -1201,7 +1650,9 @@ namespace psql_orm {
         return {std::string(connectionString), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(std::string_view connectionString,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::string(connectionString), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     
@@ -1213,7 +1664,9 @@ namespace psql_orm {
         return {std::move(connectionParams), libpq_api(), std::make_tuple(std::forward<Ts>(tables)...)};
     }
     template<class ...Ts>
-    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams, libpq_api libpqApi, Ts ...tables) {
+    inline internal::storage_t<Ts...> make_storage(connection_params connectionParams,
+                                                   libpq_api libpqApi,
+                                                   Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
     }
 }
@@ -1221,8 +1674,9 @@ namespace psql_orm {
 // #include "schema/table.hpp"
 
 #include <string>   //  std::string
-#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size
+#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get
 #include <initializer_list>  //  std::initializer_list
+#include <cstddef>  //  std::size_t
 
 
 // #include "schema/column.hpp"
@@ -1315,7 +1769,8 @@ namespace psql_orm {
             static constexpr int columns_count = static_cast<int>(std::tuple_size<columns_type>::value);
             static constexpr int primary_key_columns_count = count_true({Cs::has_primary_key...});
             
-            static_assert(count_true({is_column<Cs>::value...}) == columns_count, "Non-column is passed to columns pack");
+            static_assert(count_true({is_column<Cs>::value...}) == columns_count,
+                          "Non-column is passed to columns pack");
             
             table_t(std::string name, columns_type columns):
             table_base{std::move(name)},
@@ -1325,6 +1780,36 @@ namespace psql_orm {
             template<class C>
             void for_each_column(const C &callable) const {
                 iterate_tuple(this->columns, callable);
+            }
+            
+            /**
+             *  Calls `callable(column)` for every column of the primary key, in the order of declaration.
+             */
+            template<std::size_t I = 0, class C>
+            void for_each_primary_key_column(const C &callable) const {
+                if constexpr (I < std::tuple_size<columns_type>::value) {
+                    if constexpr (std::tuple_element_t<I, columns_type>::has_primary_key) {
+                        callable(std::get<I>(this->columns));
+                    }
+                    this->for_each_primary_key_column<I + 1>(callable);
+                }
+            }
+            
+            /**
+             *  Calls `callable(column, id)` for every column of the primary key with the id of the same position in
+             *  `ids`, a tuple of as many ids as the key has columns.
+             */
+            template<std::size_t I = 0, std::size_t K = 0, class Ids, class C>
+            void for_each_primary_key_value(const Ids &ids, const C &callable) const {
+                if constexpr (I < std::tuple_size<columns_type>::value) {
+                    using column_type = std::tuple_element_t<I, columns_type>;
+                    if constexpr (column_type::has_primary_key) {
+                        callable(std::get<I>(this->columns), std::get<K>(ids));
+                        this->for_each_primary_key_value<I + 1, K + 1>(ids, callable);
+                    } else {
+                        this->for_each_primary_key_value<I + 1, K>(ids, callable);
+                    }
+                }
             }
         };
     }

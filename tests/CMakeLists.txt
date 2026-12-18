@@ -34,12 +34,18 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp
         schema/table_tests.cpp
+        statement_serializer/quote_identifier_tests.cpp
         storage_tests/begin_end.cpp
+        storage_tests/composite_key.cpp
         storage_tests/crud.cpp
         storage_tests/non_crud.cpp
+        storage_tests/result_types_mock.cpp
+        storage_tests/types_integration.cpp
         table_traits_tests.cpp
         tests_common.cpp
-        tuple_helper_tests.cpp)
+        tuple_helper_tests.cpp
+        types/primary_key_value_tests.cpp
+        types/type_traits_tests.cpp)
     target_include_directories(psql_orm_tests PRIVATE mocks)
     target_link_libraries(psql_orm_tests PRIVATE psql_orm::dev Catch2::Catch2WithMain)
 
@@ -47,4 +53,13 @@ if(PSQL_ORM_BUILD_TESTS)
     add_test(NAME unit COMMAND psql_orm_tests "~[integration]")
     add_test(NAME integration COMMAND psql_orm_tests "[integration]")
     set_tests_properties(integration PROPERTIES LABELS integration)
+
+    # Must fail to compile with the message of its static_assert; built only by the test.
+    add_executable(psql_orm_compile_fail_fractional_id EXCLUDE_FROM_ALL compile_fail/fractional_id.cpp)
+    target_link_libraries(psql_orm_compile_fail_fractional_id PRIVATE psql_orm::dev)
+    add_test(NAME compile_fail_fractional_id
+        COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target psql_orm_compile_fail_fractional_id
+            --config $<CONFIG>)
+    set_tests_properties(compile_fail_fractional_id PROPERTIES
+        PASS_REGULAR_EXPRESSION "a fractional id for an integral primary key column")
 endif()

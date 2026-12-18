@@ -15,6 +15,7 @@ namespace psql_orm {
         column_count_mismatch,
         type_mismatch,
         unsupported_server_setting,
+        primary_key_out_of_range,
     };
 
     namespace internal {
@@ -34,6 +35,8 @@ namespace psql_orm {
                         return "Type of a result column does not match the C++ type";
                     case orm_error_code::unsupported_server_setting:
                         return "Server setting is not supported by psql_orm";
+                    case orm_error_code::primary_key_out_of_range:
+                        return "Primary key value does not fit the type of its column";
                 }
                 return "Unknown error";
             }

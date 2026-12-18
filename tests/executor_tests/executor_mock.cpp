@@ -44,7 +44,8 @@ TEST_CASE("executor: server error becomes pg_error with every field") {
                                                       {PG_DIAG_SQLSTATE, "23503"},
                                                       {PG_DIAG_SEVERITY_NONLOCALIZED, "ERROR"},
                                                       {PG_DIAG_SEVERITY, "FEHLER"},
-                                                      {PG_DIAG_MESSAGE_PRIMARY, "update or delete violates foreign key"},
+                                                      {PG_DIAG_MESSAGE_PRIMARY,
+                                                       "update or delete violates foreign key"},
                                                       {PG_DIAG_MESSAGE_DETAIL, "Key (id)=(1) is still referenced."},
                                                       {PG_DIAG_MESSAGE_HINT, "Delete the posts first."},
                                                       {PG_DIAG_SCHEMA_NAME, "app"},
@@ -74,7 +75,7 @@ TEST_CASE("executor: server error becomes pg_error with every field") {
     }
     REQUIRE(caught);
     std::vector<LibpqProxy::Call> expectedCalls = {
-        LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+        LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQstatusCall{LibpqFake::connection()},
     };
@@ -110,7 +111,7 @@ TEST_CASE("executor: lost connection becomes connection_error") {
                            connection_error,
                            Catch::Matchers::Message("server closed the connection unexpectedly"));
     const std::vector<LibpqProxy::Call> expectedCalls = {
-        LibpqProxy::PQexecCall{LibpqFake::connection(), "DELETE FROM \"users\""},
+        LibpqProxy::PQexecParamsCall{LibpqFake::connection(), "DELETE FROM \"users\"", {}, {}, {}, 1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQstatusCall{LibpqFake::connection()},
         LibpqProxy::PQerrorMessageCall{LibpqFake::connection()},

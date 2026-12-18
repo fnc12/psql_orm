@@ -119,7 +119,10 @@ namespace psql_orm {
         }
 
         inline void storage_base::set_config(const std::string &name, const std::string &value) {
-            this->get_executor().execute("SELECT set_config($1, $2, false)", {name, value}, PGRES_TUPLES_OK);
+            parameters values;
+            values.add(name);
+            values.add(value);
+            this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
         }
     
         inline void storage_base::begin() {

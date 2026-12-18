@@ -7,6 +7,7 @@
 #include "../libpq_api.hpp"
 #include "../errors/connection_error.hpp"
 #include "../errors/pg_error.hpp"
+#include "parameters.hpp"
 #include "result.hpp"
 
 namespace psql_orm {
@@ -37,29 +38,25 @@ namespace psql_orm {
             }
 
             /**
-             *  Parameters are text values ($1, $2, ...), sent in the binary format as `text` (OID 25); the result is
-             *  requested in the binary format.
+             *  A query with parameters $1, $2, ... (D7); parameters and the result are in the binary format (D8).
              */
-            result execute(const std::string &sql,
-                           const std::vector<std::string> &textParameters,
-                           ExecStatusType expectedStatus) const {
-                constexpr Oid textOid = 25;
-                const int parametersCount = int(textParameters.size());
-                std::vector<Oid> types(textParameters.size(), textOid);
-                std::vector<const char *> values;
+            result execute(const std::string &sql, const parameters &values, ExecStatusType expectedStatus) const {
+                const int parametersCount = values.size();
+                std::vector<const char *> pointers;
                 std::vector<int> lengths;
-                std::vector<int> formats(textParameters.size(), 1);
-                values.reserve(textParameters.size());
-                lengths.reserve(textParameters.size());
-                for (auto &parameter: textParameters) {
-                    values.push_back(parameter.data());
-                    lengths.push_back(int(parameter.size()));
+                std::vector<int> formats(std::size_t(parametersCount), 1);
+                pointers.reserve(std::size_t(parametersCount));
+                lengths.reserve(std::size_t(parametersCount));
+                for (int index = 0; index < parametersCount; ++index) {
+                    const std::string &value = values.value(index);
+                    pointers.push_back(values.is_null(index) ? nullptr : value.data());
+                    lengths.push_back(int(value.size()));
                 }
                 PGresult *handle = this->libpqApi.PQexecParams(this->conn,
                                                                sql.c_str(),
                                                                parametersCount,
-                                                               types.data(),
-                                                               values.data(),
+                                                               values.oids().data(),
+                                                               pointers.data(),
                                                                lengths.data(),
                                                                formats.data(),
                                                                1);
