@@ -7,7 +7,7 @@ structs. It talks to the server through libpq. Site: [psqlorm.org](https://psqlo
 **Status: early development.** The API is fixed in advance in [docs/api-plan.md](docs/api-plan.md) and implemented
 one feature at a time in the order of its section 11. What works today is the 2023 core: `make_storage`,
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
-`end`. Until the parameters of item 3 land, values are still written into the SQL text without escaping: do not pass
+`end`, with the connection and errors of item 2 (below). Until the parameters of item 3 land, values are still written into the SQL text without escaping: do not pass
 untrusted input.
 
 ```cpp
@@ -24,12 +24,40 @@ int main() {
                                 make_table<User>("users",
                                                  make_column("id", &User::id, primary_key()),
                                                  make_column("name", &User::name)));
-    storage.connect();
-    storage.insert(User{1, "Ann"});
+    storage.insert(User{1, "Ann"});  // connects on first use
     User user = storage.get<User>(1);
     std::vector<User> users = storage.get_all<User>();
 }
 ```
+
+## Connection and errors
+
+`make_storage` takes a libpq connection string or URI (`postgresql://user@host/db`), or keyword/value pairs that go to
+`PQconnectdbParams` unescaped: `make_storage(connection_params{{"host", "localhost"}, {"dbname", "app"}}, ...)`.
+The connection opens on first use; `storage.open()` opens it now and reports a failure early. One storage is one
+`PGconn`: movable, not copyable, not thread-safe.
+
+```cpp
+storage.on_open = [&storage](PGconn *) {           // after every connect, reset() included
+    storage.set_config("search_path", "app");      // SELECT set_config($1, $2, false)
+};
+storage.server_version();      // 190001 for 19.1
+storage.backend_pid();
+storage.transaction_status();  // PQTRANS_IDLE, PQTRANS_INTRANS, ...; PQTRANS_UNKNOWN before connecting
+storage.is_open();
+storage.reset();               // reconnect (PQreset), for example after a connection_error
+```
+
+Errors:
+
+- `psql_orm::pg_error` (a `std::system_error`) for errors reported by the server: `sqlstate()`, `severity()`,
+  `message()`, `detail()`, `hint()`, `schema_name()`, `table_name()`, `column_name()`, `constraint_name()`;
+  `error.code() == psql_orm::sqlstate::unique_violation`, `is_integrity_constraint_violation()`,
+  `is_serialization_failure()`.
+- `psql_orm::connection_error` when connecting fails or the connection is lost.
+- `std::system_error` with `psql_orm::orm_error_code` for errors of the library: `not_found`,
+  `column_count_mismatch`, `type_mismatch`, `unsupported_server_setting` (a server with
+  `standard_conforming_strings = off` is refused when the connection opens).
 
 ## Requirements
 
@@ -72,8 +100,8 @@ ctest runs four tests:
 | Test | What it checks | Needs |
 | --- | --- | --- |
 | `amalgamation_up_to_date` | `include/psql_orm/psql_orm.h` is what `scripts/amalgamate.py` generates | Python 3 |
-| `header_check` | the amalgamated header compiles alone and its storage works without a connection | — |
-| `unit` | Catch2 tests that need no server | Catch2 3 (fetched if not installed) |
+| `header_check` | the amalgamated header compiles alone and its storage reports a failed connection | — |
+| `unit` | Catch2 tests that need no server, libpq replaced through `libpq_api` by `tests/mocks/LibpqFake` | Catch2 3 (fetched if not installed) |
 | `integration` | Catch2 tests tagged `[integration]`, against a real server | PostgreSQL |
 
 The integration tests connect with the libpq connection string in `PSQL_ORM_TEST_CONNINFO`; when it is not set, libpq
