@@ -26,13 +26,6 @@
 namespace psql_orm {
     namespace internal {
         
-        /**
-         *  `$n`, the placeholder of the n-th parameter.
-         */
-        inline std::string parameter_placeholder(int number) {
-            return "$" + std::to_string(number);
-        }
-        
         template<class ...Ts>
         struct storage_t : storage_base {
             using tables_type = std::tuple<Ts...>;

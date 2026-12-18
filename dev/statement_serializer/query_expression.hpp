@@ -1,0 +1,143 @@
+#pragma once
+
+#include <string>  //  std::string
+#include <type_traits>  //  std::is_same, std::decay_t
+
+#include "../column_traits.hpp"
+#include "../table_traits.hpp"
+#include "../tuple_helper.hpp"
+#include "../executor/parameters.hpp"
+#include "../expressions/expression.hpp"
+#include "../expressions/operators.hpp"
+#include "../expressions/functions.hpp"
+#include "../expressions/assign.hpp"
+#include "../statements/on_conflict.hpp"
+#include "quote_identifier.hpp"
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  An expression of a query (D7): every constant becomes the next parameter of `values`, `$n`; a column is
+         *  qualified with the name of its table, `"users"."email"`, so it is never ambiguous with `excluded` or a
+         *  joined table. Operators nest in parentheses as in serialize_constant_expression.
+         */
+        template<class Tables, class E>
+        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
+                                               bool nested);
+
+        template<class Tables, class E>
+        struct query_expression_serializer;
+
+        template<class Tables, class M>
+        struct query_expression_serializer<Tables, column_pointer_t<M>> {
+            static std::string serialize(const Tables &tables, const column_pointer_t<M> &column, parameters &,
+                                         bool) {
+                std::string result;
+                with_table_column(tables, column.member_pointer, [&result](auto &table, auto &found) {
+                    result = quote_identifier(table.name) + "." + quote_identifier(found.name);
+                });
+                return result;
+            }
+        };
+
+        template<class Tables, class M>
+        struct query_expression_serializer<Tables, excluded_t<M>> {
+            static std::string serialize(const Tables &tables, const excluded_t<M> &column, parameters &, bool) {
+                std::string result;
+                with_table_column(tables, column.member_pointer, [&result](auto &, auto &found) {
+                    result = "excluded." + quote_identifier(found.name);
+                });
+                return result;
+            }
+        };
+
+        template<class Tables, class T>
+        struct query_expression_serializer<Tables, literal_t<T>> {
+            static std::string serialize(const Tables &, const literal_t<T> &literal, parameters &values, bool) {
+                values.add(literal.value);
+                return parameter_placeholder(values.size());
+            }
+        };
+
+        template<class Tables, class L, class R>
+        struct query_expression_serializer<Tables, binary_operator_t<L, R>> {
+            static std::string serialize(const Tables &tables, const binary_operator_t<L, R> &node,
+                                         parameters &values, bool nested) {
+                std::string result = serialize_query_expression(tables, node.lhs, values, true) + " " +
+                                     std::string(node.sign) + " " +
+                                     serialize_query_expression(tables, node.rhs, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, prefix_operator_t<E>> {
+            static std::string serialize(const Tables &tables, const prefix_operator_t<E> &node, parameters &values,
+                                         bool nested) {
+                //  a space after NOT, none after the minus
+                std::string result = std::string(node.sign) + (node.sign == "-" ? "" : " ") +
+                                     serialize_query_expression(tables, node.operand, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, postfix_operator_t<E>> {
+            static std::string serialize(const Tables &tables, const postfix_operator_t<E> &node,
+                                         parameters &values, bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true) + " " +
+                                     std::string(node.sign);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class ...Args>
+        struct query_expression_serializer<Tables, function_call_t<Args...>> {
+            static std::string serialize(const Tables &tables, const function_call_t<Args...> &call,
+                                         parameters &values, bool) {
+                std::string result = std::string(call.name) + "(";
+                bool first = true;
+                iterate_tuple(call.arguments, [&tables, &values, &result, &first](auto &argument) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_query_expression(tables, argument, values, false);
+                });
+                return result + ")";
+            }
+        };
+
+        template<class Tables, class E>
+        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
+                                               bool nested) {
+            return query_expression_serializer<Tables, E>::serialize(tables, expression, values, nested);
+        }
+
+        /**
+         *  `"a" = value, "b" = value` of `SET` for a row of `table`: the column assigned unqualified, as PostgreSQL
+         *  requires, the value as an expression of a query.
+         */
+        template<class Tables, class Table, class ...As>
+        std::string serialize_set(const Tables &tables, const Table &table, const set_t<As...> &assigns,
+                                  parameters &values) {
+            std::string result;
+            iterate_tuple(assigns.assigns, [&tables, &table, &values, &result](auto &assign) {
+                using Assign = std::decay_t<decltype(assign)>;
+                using Left = typename Assign::left_type;
+                static_assert(std::is_same<member_object_type_t<typename Left::member_pointer_t>,
+                                           typename Table::object_type>::value,
+                              "set(...) assigns columns of the table that is written");
+                if (!result.empty()) {
+                    result += ", ";
+                }
+                table.with_column(assign.lhs.member_pointer, [&result](auto &column) {
+                    result += quote_identifier(column.name);
+                });
+                result += " = " + serialize_query_expression(tables, assign.rhs, values, false);
+            });
+            return result;
+        }
+    }
+}

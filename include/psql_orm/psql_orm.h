@@ -676,7 +676,7 @@ namespace psql_orm {
 
 // #include "executor/parameters.hpp"
 
-#include <string>  //  std::string
+#include <string>  //  std::string, std::to_string
 #include <utility>  //  std::move
 #include <vector>  //  std::vector
 
@@ -728,6 +728,13 @@ namespace psql_orm {
 
 namespace psql_orm {
     namespace internal {
+
+        /**
+         *  `$n`, the placeholder of the n-th parameter.
+         */
+        inline std::string parameter_placeholder(int number) {
+            return "$" + std::to_string(number);
+        }
 
         /**
          *  Values of $1, $2, ... in the order they are added, each with the OID of its type and in the binary format
@@ -1370,13 +1377,49 @@ namespace psql_orm {
         struct is_expression : std::is_base_of<expression_tag, T> {};
 
         /**
-         *  A column named by its member pointer: `c(&User::email)`.
+         *  `column = value` of `SET`: `c(&User::name) = excluded(&User::name)`.
+         */
+        template<class L, class R>
+        struct assign_t {
+            using left_type = L;
+            using right_type = R;
+
+            assign_t(L lhs, R rhs) : lhs(std::move(lhs)), rhs(std::move(rhs)) {}
+
+            L lhs;
+            R rhs;
+        };
+
+        template<class T>
+        auto make_operand(T value);
+
+        template<class T>
+        using operand_t = decltype(make_operand(std::declval<std::decay_t<T>>()));
+
+        /**
+         *  A column named by its member pointer: `c(&User::email)`. Assigning to it makes `column = value` of
+         *  `SET`; a column pointer is never assigned itself.
          */
         template<class M>
         struct column_pointer_t : expression_tag {
             using member_pointer_t = M;
 
             explicit column_pointer_t(M memberPointer) : member_pointer(memberPointer) {}
+            column_pointer_t(const column_pointer_t &) = default;
+            column_pointer_t(column_pointer_t &&) = default;
+
+            /**
+             *  Declared so that `c(&User::name) = c(&User::email)`, the same member type on both sides, is an
+             *  assignment of `SET` too and not the copy assignment of the class.
+             */
+            assign_t<column_pointer_t, column_pointer_t> operator=(const column_pointer_t &rhs) const {
+                return {*this, rhs};
+            }
+
+            template<class R>
+            assign_t<column_pointer_t, operand_t<R>> operator=(R rhs) const {
+                return {*this, make_operand(std::move(rhs))};
+            }
 
             M member_pointer;
         };
@@ -1410,8 +1453,6 @@ namespace psql_orm {
             }
         }
 
-        template<class T>
-        using operand_t = decltype(make_operand(std::declval<std::decay_t<T>>()));
     }
 
     /**
@@ -1889,13 +1930,13 @@ namespace psql_orm {
 // #include "schema/table.hpp"
 
 #include <string>   //  std::string
-#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get
+#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get, std::tuple_cat
 #include <initializer_list>  //  std::initializer_list
 #include <cstddef>  //  std::size_t
 #include <system_error>  //  std::system_error
 #include <type_traits>  //  std::integral_constant, std::true_type, std::is_same, std::disjunction,
-                        //  std::decay_t
-#include <utility>  //  std::index_sequence, std::make_index_sequence
+                        //  std::decay_t, std::conditional_t
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval
 
 
 namespace psql_orm {
@@ -1939,6 +1980,26 @@ namespace psql_orm {
         template<class O, class ...Ss, class R>
         struct names_columns_of<O, foreign_key_t<std::tuple<Ss...>, R>> : are_members_of<O, Ss...> {};
     
+        /**
+         *  The C++ types of the primary key columns an element of a table declares, as a std::tuple.
+         */
+        template<class E>
+        struct primary_key_fields_of {
+            using type = std::tuple<>;
+        };
+        
+        template<class M, class ...Opts>
+        struct primary_key_fields_of<column_t<M, Opts...>> {
+            using type = std::conditional_t<column_t<M, Opts...>::has_primary_key,
+                                            std::tuple<member_field_type_t<M>>,
+                                            std::tuple<>>;
+        };
+        
+        template<class ...Ms>
+        struct primary_key_fields_of<primary_key_columns_t<Ms...>> {
+            using type = std::tuple<member_field_type_t<Ms>...>;
+        };
+    
         struct table_base {
             std::string name;
         };
@@ -1969,6 +2030,14 @@ namespace psql_orm {
                                                              table_primary_key_columns_count;
             
             static constexpr bool has_table_primary_key = count_true({is_primary_key_columns<Es>::value...}) > 0;
+            
+            /**
+             *  The C++ types of the primary key columns in the order of the key, as a std::tuple; empty without a
+             *  primary key. A table has its key either on columns or as a table constraint, so the elements in the
+             *  order of declaration give the order of the key.
+             */
+            using primary_key_fields_type =
+                decltype(std::tuple_cat(std::declval<typename primary_key_fields_of<Es>::type>()...));
             
             static_assert(count_true({(is_column<Es>::value || is_table_constraint<Es>::value)...}) ==
                               int(sizeof...(Es)),
@@ -3562,13 +3631,6 @@ namespace psql_orm {
 namespace psql_orm {
     namespace internal {
         
-        /**
-         *  `$n`, the placeholder of the n-th parameter.
-         */
-        inline std::string parameter_placeholder(int number) {
-            return "$" + std::to_string(number);
-        }
-        
         template<class ...Ts>
         struct storage_t : storage_base {
             using tables_type = std::tuple<Ts...>;
@@ -3938,5 +4000,269 @@ namespace psql_orm {
                                                    libpq_api libpqApi,
                                                    Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
+    }
+}
+
+// #include "expressions/assign.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class T>
+        struct is_assign : std::false_type {};
+
+        template<class L, class R>
+        struct is_assign<assign_t<L, R>> : std::true_type {};
+
+        /**
+         *  `SET column = value, ...`: the assignments in the order they are written.
+         */
+        template<class ...As>
+        struct set_t {
+            using assigns_type = std::tuple<As...>;
+
+            explicit set_t(As ...assigns) : assigns(std::move(assigns)...) {}
+
+            assigns_type assigns;
+        };
+
+        template<class T>
+        struct is_set : std::false_type {};
+
+        template<class ...As>
+        struct is_set<set_t<As...>> : std::true_type {};
+    }
+
+    /**
+     *  The assignments of `SET`: `set(c(&User::name) = excluded(&User::name), c(&User::visits) = c(&User::visits) + 1)`.
+     */
+    template<class A, class ...As>
+    internal::set_t<A, As...> set(A assign, As ...assigns) {
+        static_assert(std::conjunction<internal::is_assign<A>, internal::is_assign<As>...>::value,
+                      "set(...) takes assignments: c(&User::name) = value");
+        return internal::set_t<A, As...>(std::move(assign), std::move(assigns)...);
+    }
+}
+
+// #include "statements/on_conflict.hpp"
+
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple, std::make_tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::conjunction,
+                        //  std::is_member_object_pointer, std::enable_if_t
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `excluded."column"`: in `ON CONFLICT DO UPDATE`, the value the conflicting row would have been inserted
+         *  with.
+         */
+        template<class M>
+        struct excluded_t : expression_tag {
+            using member_pointer_t = M;
+
+            explicit excluded_t(M memberPointer) : member_pointer(memberPointer) {}
+
+            M member_pointer;
+        };
+
+        /**
+         *  Targets of `ON CONFLICT`: `("a", "b")`, the columns of a unique index or constraint; `ON CONSTRAINT
+         *  "name"`; or none, which only `DO NOTHING` accepts.
+         */
+        template<class ...Ms>
+        struct conflict_columns_t {
+            using members_type = std::tuple<Ms...>;
+
+            members_type members;
+        };
+
+        struct conflict_constraint_t {
+            std::string name;
+        };
+
+        struct no_conflict_target_t {};
+
+        /**
+         *  Actions of `ON CONFLICT`: `DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`. `no_condition_t` stands for
+         *  the absent `WHERE`.
+         */
+        struct do_nothing_t {};
+
+        struct no_condition_t {};
+
+        template<class S, class W>
+        struct do_update_t {
+            S assigns;
+            W condition;
+        };
+
+        struct no_conflict_action_t {};
+
+        template<class A>
+        struct is_do_update_without_condition : std::false_type {};
+
+        template<class S>
+        struct is_do_update_without_condition<do_update_t<S, no_condition_t>> : std::true_type {};
+
+        /**
+         *  `ON CONFLICT target action`, the argument of upsert.
+         */
+        template<class T, class A>
+        struct on_conflict_t {
+            using target_type = T;
+            using action_type = A;
+
+            T target;
+            A action;
+
+            /**
+             *  `DO NOTHING`: the conflicting row stays as it is and nothing is inserted.
+             */
+            on_conflict_t<T, do_nothing_t> do_nothing() const {
+                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
+                return {this->target, {}};
+            }
+
+            /**
+             *  `DO UPDATE SET ...`: the conflicting row is updated with these assignments instead.
+             */
+            template<class S>
+            on_conflict_t<T, do_update_t<S, no_condition_t>> do_update(S assigns) const {
+                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
+                static_assert(is_set<S>::value, "do_update(...) takes set(...)");
+                static_assert(!std::is_same<T, no_conflict_target_t>::value,
+                              "ON CONFLICT DO UPDATE needs a target: on_conflict(&User::email) or "
+                              "on_conflict(on_constraint(\"name\"))");
+                return {this->target, {std::move(assigns), {}}};
+            }
+
+            /**
+             *  `DO UPDATE SET ... WHERE condition`: only a conflicting row that satisfies it is updated; for the
+             *  others nothing is done.
+             */
+            template<class W>
+            auto where(W condition) const {
+                static_assert(is_do_update_without_condition<A>::value, "where(...) follows do_update(...)");
+                return on_conflict_t<T, do_update_t<decltype(this->action.assigns), operand_t<W>>>{
+                    this->target,
+                    {this->action.assigns, make_operand(std::move(condition))}};
+            }
+        };
+
+        template<class T>
+        struct is_on_conflict : std::false_type {};
+
+        template<class T, class A>
+        struct is_on_conflict<on_conflict_t<T, A>> : std::true_type {};
+    }
+
+    /**
+     *  `ON CONFLICT ON CONSTRAINT "name"`, a target of on_conflict.
+     */
+    inline internal::conflict_constraint_t on_constraint(std::string name) {
+        return {std::move(name)};
+    }
+
+    /**
+     *  `ON CONFLICT`, the argument of upsert, followed by `.do_nothing()` or `.do_update(set(...))`: with the
+     *  columns of a unique index or constraint, `on_conflict(&User::email)`; with a constraint by name,
+     *  `on_conflict(on_constraint("users_email_key"))`; with no target, `on_conflict().do_nothing()` for a conflict
+     *  with any of them.
+     */
+    inline internal::on_conflict_t<internal::no_conflict_target_t, internal::no_conflict_action_t> on_conflict() {
+        return {};
+    }
+
+    inline internal::on_conflict_t<internal::conflict_constraint_t, internal::no_conflict_action_t>
+    on_conflict(internal::conflict_constraint_t constraint) {
+        return {std::move(constraint), {}};
+    }
+
+    template<class M,
+             class ...Ms,
+             std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+    internal::on_conflict_t<internal::conflict_columns_t<M, Ms...>, internal::no_conflict_action_t>
+    on_conflict(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<Ms>...>::value,
+                      "on_conflict(...) takes member pointers of the columns of a unique index or constraint");
+        static_assert(internal::are_members_of<internal::member_object_type_t<M>, Ms...>::value,
+                      "the columns of on_conflict(...) belong to one table");
+        return {{std::make_tuple(member, members...)}, {}};
+    }
+
+    /**
+     *  `excluded."column"` in `do_update(set(...))`: the value the conflicting row would have been inserted with.
+     */
+    template<class M, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+    internal::excluded_t<M> excluded(M memberPointer) {
+        return internal::excluded_t<M>(memberPointer);
+    }
+}
+
+// #include "statements/returning.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction, std::is_member_object_pointer
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `RETURNING "a", "b"`: columns of the written table, by their member pointers.
+         */
+        template<class ...Ms>
+        struct returning_t {
+            using members_type = std::tuple<Ms...>;
+
+            /**
+             *  The C++ types of the returned columns.
+             */
+            using fields_type = std::tuple<member_field_type_t<Ms>...>;
+
+            members_type members;
+        };
+
+        template<class T>
+        struct is_returning : std::false_type {};
+
+        template<class ...Ms>
+        struct is_returning<returning_t<Ms...>> : std::true_type {};
+
+        /**
+         *  A returned row as the caller gets it: the value itself for one column, a std::tuple for several.
+         */
+        template<class Fields>
+        struct row_type {
+            using type = Fields;
+        };
+
+        template<class F>
+        struct row_type<std::tuple<F>> {
+            using type = F;
+        };
+
+        template<class Fields>
+        using row_type_t = typename row_type<Fields>::type;
+    }
+
+    /**
+     *  The columns a write returns: `storage.insert(user, returning(&User::id, &User::createdAt))` gives a
+     *  `std::tuple<int64_t, std::string>`, `returning(&User::id)` the `int64_t` alone.
+     */
+    template<class M, class ...Ms>
+    internal::returning_t<M, Ms...> returning(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
+                      "returning(...) takes member pointers of the columns: returning(&User::id)");
+        return {{member, members...}};
     }
 }

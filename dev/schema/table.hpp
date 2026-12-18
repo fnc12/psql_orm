@@ -1,13 +1,13 @@
 #pragma once
 
 #include <string>   //  std::string
-#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get
+#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get, std::tuple_cat
 #include <initializer_list>  //  std::initializer_list
 #include <cstddef>  //  std::size_t
 #include <system_error>  //  std::system_error
 #include <type_traits>  //  std::integral_constant, std::true_type, std::is_same, std::disjunction,
-                        //  std::decay_t
-#include <utility>  //  std::index_sequence, std::make_index_sequence
+                        //  std::decay_t, std::conditional_t
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval
 
 #include "../errors/orm_error_code.hpp"
 #include "column.hpp"
@@ -55,6 +55,26 @@ namespace psql_orm {
         template<class O, class ...Ss, class R>
         struct names_columns_of<O, foreign_key_t<std::tuple<Ss...>, R>> : are_members_of<O, Ss...> {};
     
+        /**
+         *  The C++ types of the primary key columns an element of a table declares, as a std::tuple.
+         */
+        template<class E>
+        struct primary_key_fields_of {
+            using type = std::tuple<>;
+        };
+        
+        template<class M, class ...Opts>
+        struct primary_key_fields_of<column_t<M, Opts...>> {
+            using type = std::conditional_t<column_t<M, Opts...>::has_primary_key,
+                                            std::tuple<member_field_type_t<M>>,
+                                            std::tuple<>>;
+        };
+        
+        template<class ...Ms>
+        struct primary_key_fields_of<primary_key_columns_t<Ms...>> {
+            using type = std::tuple<member_field_type_t<Ms>...>;
+        };
+    
         struct table_base {
             std::string name;
         };
@@ -85,6 +105,14 @@ namespace psql_orm {
                                                              table_primary_key_columns_count;
             
             static constexpr bool has_table_primary_key = count_true({is_primary_key_columns<Es>::value...}) > 0;
+            
+            /**
+             *  The C++ types of the primary key columns in the order of the key, as a std::tuple; empty without a
+             *  primary key. A table has its key either on columns or as a table constraint, so the elements in the
+             *  order of declaration give the order of the key.
+             */
+            using primary_key_fields_type =
+                decltype(std::tuple_cat(std::declval<typename primary_key_fields_of<Es>::type>()...));
             
             static_assert(count_true({(is_column<Es>::value || is_table_constraint<Es>::value)...}) ==
                               int(sizeof...(Es)),

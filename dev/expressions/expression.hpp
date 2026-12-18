@@ -17,13 +17,49 @@ namespace psql_orm {
         struct is_expression : std::is_base_of<expression_tag, T> {};
 
         /**
-         *  A column named by its member pointer: `c(&User::email)`.
+         *  `column = value` of `SET`: `c(&User::name) = excluded(&User::name)`.
+         */
+        template<class L, class R>
+        struct assign_t {
+            using left_type = L;
+            using right_type = R;
+
+            assign_t(L lhs, R rhs) : lhs(std::move(lhs)), rhs(std::move(rhs)) {}
+
+            L lhs;
+            R rhs;
+        };
+
+        template<class T>
+        auto make_operand(T value);
+
+        template<class T>
+        using operand_t = decltype(make_operand(std::declval<std::decay_t<T>>()));
+
+        /**
+         *  A column named by its member pointer: `c(&User::email)`. Assigning to it makes `column = value` of
+         *  `SET`; a column pointer is never assigned itself.
          */
         template<class M>
         struct column_pointer_t : expression_tag {
             using member_pointer_t = M;
 
             explicit column_pointer_t(M memberPointer) : member_pointer(memberPointer) {}
+            column_pointer_t(const column_pointer_t &) = default;
+            column_pointer_t(column_pointer_t &&) = default;
+
+            /**
+             *  Declared so that `c(&User::name) = c(&User::email)`, the same member type on both sides, is an
+             *  assignment of `SET` too and not the copy assignment of the class.
+             */
+            assign_t<column_pointer_t, column_pointer_t> operator=(const column_pointer_t &rhs) const {
+                return {*this, rhs};
+            }
+
+            template<class R>
+            assign_t<column_pointer_t, operand_t<R>> operator=(R rhs) const {
+                return {*this, make_operand(std::move(rhs))};
+            }
 
             M member_pointer;
         };
@@ -57,8 +93,6 @@ namespace psql_orm {
             }
         }
 
-        template<class T>
-        using operand_t = decltype(make_operand(std::declval<std::decay_t<T>>()));
     }
 
     /**
