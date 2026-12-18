@@ -23,6 +23,8 @@ namespace psql_orm {
         type_mismatch,
         unsupported_server_setting,
         primary_key_out_of_range,
+        nul_in_string_literal,
+        column_not_found,
     };
 
     namespace internal {
@@ -44,6 +46,10 @@ namespace psql_orm {
                         return "Server setting is not supported by psql_orm";
                     case orm_error_code::primary_key_out_of_range:
                         return "Primary key value does not fit the type of its column";
+                    case orm_error_code::nul_in_string_literal:
+                        return "String constant of the schema contains a NUL character";
+                    case orm_error_code::column_not_found:
+                        return "Member pointer is not mapped to a column of any table";
                 }
                 return "Unknown error";
             }

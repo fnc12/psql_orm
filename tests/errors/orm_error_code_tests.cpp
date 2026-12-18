@@ -18,6 +18,10 @@ TEST_CASE("orm_error_code") {
             "Server setting is not supported by psql_orm");
     REQUIRE(std::error_code(orm_error_code::primary_key_out_of_range).message() ==
             "Primary key value does not fit the type of its column");
+    REQUIRE(std::error_code(orm_error_code::nul_in_string_literal).message() ==
+            "String constant of the schema contains a NUL character");
+    REQUIRE(std::error_code(orm_error_code::column_not_found).message() ==
+            "Member pointer is not mapped to a column of any table");
     REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
     REQUIRE(code != sqlstate::unique_violation);
     
