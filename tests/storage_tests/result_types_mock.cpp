@@ -153,16 +153,24 @@ TEST_CASE("parameters: std::optional goes as NULL with the OID of its type") {
     auto storage = makeFakeStorage();
     storage.open();
     LibpqProxy::calls.clear();
-    storage.insert(User{3, "it's \"me\"", std::nullopt});
+    LibpqFake::replies.push_back(rows({23}, {{binary("\0\0\0\3")}}));
+    REQUIRE(storage.insert(User{3, "it's \"me\"", std::nullopt}) == 3);
     storage.update(User{3, "x", 0.5});
-    const std::vector<LibpqProxy::Call> expectedCalls = {
+    std::vector<LibpqProxy::Call> expectedCalls = {
         LibpqProxy::PQexecParamsCall{LibpqFake::connection(),
-                                     "INSERT INTO \"users\" (\"id\", \"name\", \"score\") VALUES ($1, $2, $3)",
+                                     "INSERT INTO \"users\" (\"id\", \"name\", \"score\") VALUES ($1, $2, $3) "
+                                     "RETURNING \"id\"",
                                      {23, 25, 701},
                                      {binary("\0\0\0\3"), "it's \"me\"", std::nullopt},
                                      {1, 1, 1},
                                      1},
         LibpqProxy::PQresultStatusCall{Ignored()},
+        LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQntuplesCall{Ignored()},
+    };
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, {
         LibpqProxy::PQclearCall{Ignored()},
         LibpqProxy::PQexecParamsCall{LibpqFake::connection(),
                                      "UPDATE \"users\" SET \"name\" = $1, \"score\" = $2 WHERE \"id\" = $3",
@@ -172,7 +180,7 @@ TEST_CASE("parameters: std::optional goes as NULL with the OID of its type") {
                                      1},
         LibpqProxy::PQresultStatusCall{Ignored()},
         LibpqProxy::PQclearCall{Ignored()},
-    };
+    });
     REQUIRE(LibpqProxy::calls == expectedCalls);
 }
 
@@ -189,6 +197,7 @@ TEST_CASE("identifiers are quoted everywhere") {
                                                 make_column("Select", &Odd::select)));
     storage.open();
     LibpqProxy::calls.clear();
+    LibpqFake::replies.push_back(rows({20}, {{binary("\0\0\0\0\0\0\0\1")}}));
     storage.insert(Odd{1, "a"});
     storage.update(Odd{1, "b"});
     storage.remove<Odd>(1);
@@ -205,7 +214,7 @@ TEST_CASE("identifiers are quoted everywhere") {
         }
     }
     const std::vector<std::string> expectedCommands = {
-        "INSERT INTO \"my \"\"odd\"\" table\" (\"order\", \"Select\") VALUES ($1, $2)",
+        "INSERT INTO \"my \"\"odd\"\" table\" (\"order\", \"Select\") VALUES ($1, $2) RETURNING \"order\"",
         "UPDATE \"my \"\"odd\"\" table\" SET \"Select\" = $1 WHERE \"order\" = $2",
         "DELETE FROM \"my \"\"odd\"\" table\" WHERE \"order\" = $1",
         "DELETE FROM \"my \"\"odd\"\" table\"",

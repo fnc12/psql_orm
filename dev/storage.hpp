@@ -1,8 +1,11 @@
 #pragma once
 
+#include <functional>  //  std::invoke
+#include <iterator>  //  std::make_move_iterator
 #include <map>  //  std::map
+#include <optional>  //  std::optional, std::nullopt
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
-#include <type_traits>  //  std::decay_t
+#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -14,7 +17,12 @@
 #include "executor/result.hpp"
 #include "table_traits.hpp"
 #include "tuple_helper.hpp"
+#include "column_traits.hpp"
+#include "schema/constraints.hpp"
+#include "statements/on_conflict.hpp"
+#include "statements/returning.hpp"
 #include "statement_serializer/create_table.hpp"
+#include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "sync_schema/declare_table.hpp"
 #include "sync_schema/sync_schema_result.hpp"
@@ -22,9 +30,32 @@
 #include "sync_schema/table_plan.hpp"
 #include "types/field_reader.hpp"
 #include "types/primary_key_value.hpp"
+#include "types/row_reader.hpp"
 
 namespace psql_orm {
     namespace internal {
+        
+        /**
+         *  The projection of insert_range by default: the element is the object.
+         */
+        struct identity_projection {
+            template<class T>
+            const T &operator()(const T &value) const {
+                return value;
+            }
+        };
+        
+        struct no_returning_t {};
+        
+        /**
+         *  The last of the arguments is returning(...).
+         */
+        template<class ...Args>
+        struct last_is_returning : std::false_type {};
+        
+        template<class A, class ...Args>
+        struct last_is_returning<A, Args...>
+            : std::conditional_t<sizeof...(Args) == 0, is_returning<A>, last_is_returning<Args...>> {};
         
         template<class ...Ts>
         struct storage_t : storage_base {
@@ -44,6 +75,22 @@ namespace psql_orm {
                 
                 const std::string sql = "DELETE FROM " + quote_identifier(table.name);
                 this->get_executor().execute(sql, parameters(), PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  Deletes every row and returns the columns of `returned` of each, in the order the server deleted them.
+             */
+            template<class O, class ...Ms>
+            std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            remove_all(const returning_t<Ms...> &returned) {
+                auto &table = find_table_by_object<O>(this->tables);
+                check_returning<O, Ms...>();
+                
+                std::vector<std::string> names;
+                const std::string sql = "DELETE FROM " + quote_identifier(table.name) +
+                                        returning_sql(table, returned, names);
+                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
+                return read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names);
             }
             
             template<class O>
@@ -66,20 +113,33 @@ namespace psql_orm {
              *  Deletes the object with the given primary key: one id per key column, in the order of declaration.
              *  Each id is converted to the C++ type of its key column; an id that type cannot hold exactly throws
              *  std::system_error with orm_error_code::primary_key_out_of_range before the query is sent.
+             *
+             *  With `returning(...)` after the ids, `remove<User>(id, returning(&User::email))`, returns those
+             *  columns of the deleted row, or std::nullopt if there was no row with this key.
              */
-            template<class O, class ...Ids>
-            void remove(const Ids &...ids) {
+            template<class O, class ...Args>
+            auto remove(const Args &...args) {
                 auto &table = find_table_by_object<O>(this->tables);
                 using Table = std::decay_t<decltype(table)>;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
-                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                constexpr bool withReturning = last_is_returning<Args...>::value;
+                static_assert(int(sizeof...(Args)) - (withReturning ? 1 : 0) == Table::primary_key_columns_count,
                               "one id for every primary key column is expected");
                 
+                //  the ids are the first elements of the tuple; returning(...), if any, is the last one
+                const auto arguments = std::forward_as_tuple(args...);
                 parameters values;
-                bind_primary_key(table, std::forward_as_tuple(ids...), values);
-                const std::string sql = "DELETE FROM " + quote_identifier(table.name) + " WHERE " +
-                                        primary_key_condition(table, 1);
-                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                bind_primary_key(table, arguments, values);
+                std::string sql = "DELETE FROM " + quote_identifier(table.name) + " WHERE " +
+                                  primary_key_condition(table, 1);
+                if constexpr (withReturning) {
+                    return this->execute_returning_one<O>(table,
+                                                          std::move(sql),
+                                                          values,
+                                                          std::get<sizeof...(Args) - 1>(arguments));
+                } else {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                }
             }
             
             /**
@@ -114,59 +174,143 @@ namespace psql_orm {
             template<class O>
             void update(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
-                using Table = std::decay_t<decltype(table)>;
-                static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
-                static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
                 
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
                 parameters values;
-                table.for_each_column([&sql, &values, &object, &table](auto &column) {
-                    using Column = std::decay_t<decltype(column)>;
-                    if (Column::is_updatable && !table.is_primary_key_column(column)) {
-                        if (values.size() > 0) {
-                            sql += ", ";
-                        }
-                        values.add(object.*column.member_pointer);
-                        sql += quote_identifier(column.name) + " = " + parameter_placeholder(values.size());
-                    }
-                });
-                if (values.size() == 0) {
+                const std::string sql = update_sql(table, object, values);
+                if (sql.empty()) {
                     return;
                 }
-                sql += " WHERE " + primary_key_condition(table, values.size() + 1);
-                table.for_each_primary_key_column([&values, &object](auto &column) {
-                    values.add(object.*column.member_pointer);
-                });
                 this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
             /**
-             *  Inserts every column except identity and generated ones, which the server fills; with no other
-             *  column, `INSERT ... DEFAULT VALUES`.
+             *  update with `UPDATE ... RETURNING`: the columns of `returned` of the updated row, as the server has
+             *  them after the update, or std::nullopt if there is no row with the object's primary key. With nothing
+             *  to set, the columns are read with `SELECT` instead.
              */
-            template<class O>
-            void insert(const O &object) {
+            template<class O, class ...Ms>
+            std::optional<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            update(const O &object, const returning_t<Ms...> &returned) {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                std::string columns;
-                std::string placeholders;
                 parameters values;
-                table.for_each_column([&columns, &placeholders, &values, &object](auto &column) {
-                    using Column = std::decay_t<decltype(column)>;
-                    if (Column::is_insertable) {
-                        if (values.size() > 0) {
-                            columns += ", ";
-                            placeholders += ", ";
-                        }
+                std::string sql = update_sql(table, object, values);
+                if (sql.empty()) {
+                    std::vector<std::string> names;
+                    sql = "SELECT " + returning_columns(table, returned, names) + " FROM " + quote_identifier(table.name) + " WHERE " +
+                          primary_key_condition(table, 1);
+                    table.for_each_primary_key_column([&values, &object](auto &column) {
                         values.add(object.*column.member_pointer);
-                        columns += quote_identifier(column.name);
-                        placeholders += parameter_placeholder(values.size());
-                    }
-                });
-                const std::string sql = "INSERT INTO " + quote_identifier(table.name) +
-                                        (values.size() > 0 ? " (" + columns + ") VALUES (" + placeholders + ")"
-                                                           : std::string(" DEFAULT VALUES"));
+                    });
+                    auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                    return first_row(read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names));
+                }
+                return this->execute_returning_one<O>(table, std::move(sql), values, returned);
+            }
+            
+            /**
+             *  Inserts every column except identity and generated ones, which the server fills; with no other
+             *  column, `INSERT ... DEFAULT VALUES`. Returns the primary key of the inserted row as the server has it,
+             *  read with `INSERT ... RETURNING` its columns: the value of a one-column key, a std::tuple in the
+             *  order of the key for a composite one; nothing for a table without a primary key. If the server
+             *  inserted no row (a `BEFORE INSERT` trigger skipped it), throws std::system_error with
+             *  orm_error_code::not_found.
+             */
+            template<class O>
+            auto insert(const O &object) {
+                auto &table = find_table_by_object<O>(this->tables);
+                using Table = std::decay_t<decltype(table)>;
+                
+                parameters values;
+                std::string sql = insert_sql(table, object, values);
+                if constexpr (Table::primary_key_columns_count == 0) {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                } else {
+                    std::vector<std::string> names;
+                    table.for_each_primary_key_column([&names](auto &column) {
+                        names.push_back(column.name);
+                    });
+                    sql += " RETURNING " + quoted_list(names);
+                    auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                    return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
+                }
+            }
+            
+            /**
+             *  insert with `INSERT ... RETURNING` the columns of `returned` instead of the primary key:
+             *  `storage.insert(user, returning(&User::id, &User::createdAt))`. Defaults and identity values are
+             *  returned as the server filled them.
+             */
+            template<class O, class ...Ms>
+            row_type_t<std::tuple<member_field_type_t<Ms>...>> insert(const O &object,
+                                                                    const returning_t<Ms...> &returned) {
+                auto &table = find_table_by_object<O>(this->tables);
+                check_returning<O, Ms...>();
+                
+                parameters values;
+                std::vector<std::string> names;
+                const std::string sql = insert_sql(table, object, values) + returning_sql(table, returned, names);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                return only_row(read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names));
+            }
+            
+            /**
+             *  Inserts the objects of [first, last) with one multi-row `INSERT ... VALUES (...), (...)`, the columns
+             *  as insert sends them; an empty range sends nothing. `projection` turns an element into the object,
+             *  `[](const User *user) -> const User & { return *user; }` for a range of pointers.
+             *
+             *  PostgreSQL takes at most 65535 parameters in one statement. A range with more values is inserted with
+             *  as many statements as needed, all in one transaction (in a savepoint of a transaction already open),
+             *  so the range is still inserted whole or not at all.
+             */
+            template<class It, class P = identity_projection, std::enable_if_t<!is_returning<P>::value, bool> = true>
+            void insert_range(It first, It last, P projection = {}) {
+                this->insert_rows(first, last, projection, no_returning_t{});
+            }
+            
+            /**
+             *  insert_range with `RETURNING` the columns of `returned`: one row for each inserted object, in the order
+             *  the server returns them. For `VALUES` PostgreSQL returns them in the order of the rows, but does not
+             *  document it as a guarantee: where it matters, return a key and match the rows by it.
+             */
+            template<class It, class ...Ms>
+            auto insert_range(It first, It last, const returning_t<Ms...> &returned) {
+                return this->insert_rows(first, last, identity_projection{}, returned);
+            }
+            
+            template<class It, class P, class ...Ms>
+            auto insert_range(It first, It last, P projection, const returning_t<Ms...> &returned) {
+                return this->insert_rows(first, last, projection, returned);
+            }
+            
+            /**
+             *  `INSERT ... ON CONFLICT ...`: inserts the object as insert does, and when that conflicts with a
+             *  unique index or constraint, does what `conflict` says instead:
+             *  `upsert(user, on_conflict(&User::email).do_update(set(c(&User::name) = excluded(&User::name))))`.
+             *  Identity and generated columns are left to the server as in insert, so a conflict on an identity
+             *  key cannot happen; upsert by such a key needs the key declared without identity().
+             */
+            template<class O, class T, class A>
+            void upsert(const O &object, const on_conflict_t<T, A> &conflict) {
+                auto &table = find_table_by_object<O>(this->tables);
+                
+                parameters values;
+                const std::string sql = upsert_sql(table, object, conflict, values);
                 this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  upsert with `RETURNING` the columns of `returned` of the inserted or updated row; std::nullopt when
+             *  nothing was written: `do_nothing()`, or a `where(...)` of `do_update` that the row does not satisfy.
+             */
+            template<class O, class T, class A, class ...Ms>
+            std::optional<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            upsert(const O &object, const on_conflict_t<T, A> &conflict, const returning_t<Ms...> &returned) {
+                auto &table = find_table_by_object<O>(this->tables);
+                
+                parameters values;
+                std::string sql = upsert_sql(table, object, conflict, values);
+                return this->execute_returning_one<O>(table, std::move(sql), values, returned);
             }
             
             /**
@@ -232,6 +376,298 @@ namespace psql_orm {
             }
             
         private:
+            /**
+             *  PostgreSQL takes at most this many parameters in one statement (the protocol counts them in 16 bits).
+             */
+            static constexpr int max_parameters = 65535;
+            
+            template<class O, class ...Ms>
+            static void check_returning() {
+                static_assert(are_members_of<O, Ms...>::value, "returning(...) names columns of the written table");
+            }
+            
+            /**
+             *  `INSERT INTO "t" ("a", "b") VALUES ($1, $2)` for the object, its values added to `values`; with no
+             *  insertable column, `INSERT INTO "t" DEFAULT VALUES`.
+             */
+            template<class Table, class O>
+            static std::string insert_sql(const Table &table, const O &object, parameters &values) {
+                std::string columns;
+                std::string placeholders;
+                table.for_each_column([&columns, &placeholders, &values, &object](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (Column::is_insertable) {
+                        if (!columns.empty()) {
+                            columns += ", ";
+                            placeholders += ", ";
+                        }
+                        values.add(object.*column.member_pointer);
+                        columns += quote_identifier(column.name);
+                        placeholders += parameter_placeholder(values.size());
+                    }
+                });
+                return "INSERT INTO " + quote_identifier(table.name) +
+                       (columns.empty() ? std::string(" DEFAULT VALUES")
+                                        : " (" + columns + ") VALUES (" + placeholders + ")");
+            }
+            
+            /**
+             *  `UPDATE "t" SET ... WHERE <key>` for the object, its values added to `values`; empty when there is no
+             *  column to set.
+             */
+            template<class Table, class O>
+            static std::string update_sql(const Table &table, const O &object, parameters &values) {
+                static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
+                static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
+                
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
+                bool anySet = false;
+                table.for_each_column([&sql, &values, &object, &table, &anySet](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (Column::is_updatable && !table.is_primary_key_column(column)) {
+                        if (anySet) {
+                            sql += ", ";
+                        }
+                        anySet = true;
+                        values.add(object.*column.member_pointer);
+                        sql += quote_identifier(column.name) + " = " + parameter_placeholder(values.size());
+                    }
+                });
+                if (!anySet) {
+                    return {};
+                }
+                sql += " WHERE " + primary_key_condition(table, values.size() + 1);
+                table.for_each_primary_key_column([&values, &object](auto &column) {
+                    values.add(object.*column.member_pointer);
+                });
+                return sql;
+            }
+            
+            /**
+             *  insert_sql followed by `ON CONFLICT target action`; the values of `SET` and `WHERE` of the action are
+             *  added to `values` after those of the object.
+             */
+            template<class Table, class O, class T, class A>
+            std::string upsert_sql(const Table &table,
+                                   const O &object,
+                                   const on_conflict_t<T, A> &conflict,
+                                   parameters &values) const {
+                static_assert(!std::is_same<A, no_conflict_action_t>::value,
+                              "upsert needs on_conflict(...).do_nothing() or on_conflict(...).do_update(set(...))");
+                std::string sql = insert_sql(table, object, values) + " ON CONFLICT";
+                if constexpr (std::is_same<T, conflict_constraint_t>::value) {
+                    sql += " ON CONSTRAINT " + quote_identifier(conflict.target.name);
+                } else if constexpr (!std::is_same<T, no_conflict_target_t>::value) {
+                    std::vector<std::string> names;
+                    iterate_tuple(conflict.target.members, [&table, &names](auto member) {
+                        static_assert(std::is_same<member_object_type_t<decltype(member)>, O>::value,
+                                      "on_conflict(...) names columns of the table that is written");
+                        table.with_column(member, [&names](auto &column) {
+                            names.push_back(column.name);
+                        });
+                    });
+                    sql += " (" + quoted_list(names) + ")";
+                }
+                if constexpr (std::is_same<A, do_nothing_t>::value) {
+                    sql += " DO NOTHING";
+                } else {
+                    sql += " DO UPDATE SET " + serialize_set(this->tables, table, conflict.action.assigns, values);
+                    if constexpr (!is_do_update_without_condition<A>::value) {
+                        sql += " WHERE " +
+                               serialize_query_expression(this->tables, conflict.action.condition, values, false);
+                    }
+                }
+                return sql;
+            }
+            
+            /**
+             *  `"a", "b"` for the columns of `returned`; their names, unquoted, are put into `names`.
+             */
+            template<class Table, class ...Ms>
+            static std::string returning_columns(const Table &table,
+                                                 const returning_t<Ms...> &returned,
+                                                 std::vector<std::string> &names) {
+                check_returning<typename Table::object_type, Ms...>();
+                iterate_tuple(returned.members, [&table, &names](auto member) {
+                    table.with_column(member, [&names](auto &column) {
+                        names.push_back(column.name);
+                    });
+                });
+                return quoted_list(names);
+            }
+            
+            template<class Table, class ...Ms>
+            static std::string returning_sql(const Table &table,
+                                             const returning_t<Ms...> &returned,
+                                             std::vector<std::string> &names) {
+                return " RETURNING " + returning_columns(table, returned, names);
+            }
+            
+            /**
+             *  `sql` with ` RETURNING ...` of `returned`, for a statement that writes one row or none.
+             */
+            template<class O, class Table, class ...Ms>
+            std::optional<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            execute_returning_one(const Table &table,
+                                  std::string sql,
+                                  const parameters &values,
+                                  const returning_t<Ms...> &returned) {
+                check_returning<O, Ms...>();
+                std::vector<std::string> names;
+                sql += returning_sql(table, returned, names);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                return first_row(read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names));
+            }
+            
+            template<class It, class P, class R>
+            auto insert_rows(It first, It last, const P &projection, const R &returned) {
+                using O = std::decay_t<decltype(std::invoke(projection, *first))>;
+                auto &table = find_table_by_object<O>(this->tables);
+                
+                std::string columns;
+                int columnsCount = 0;
+                table.for_each_column([&columns, &columnsCount](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (Column::is_insertable) {
+                        if (!columns.empty()) {
+                            columns += ", ";
+                        }
+                        columns += quote_identifier(column.name);
+                        ++columnsCount;
+                    }
+                });
+                //  a row of nothing but defaults still names a column: VALUES (DEFAULT) has no empty form
+                const bool onlyDefaults = columnsCount == 0;
+                if (onlyDefaults) {
+                    table.for_each_column([&columns](auto &column) {
+                        if (columns.empty()) {
+                            columns = quote_identifier(column.name);
+                        }
+                    });
+                }
+                const int rowsPerStatement = onlyDefaults ? max_parameters : max_parameters / columnsCount;
+                std::vector<std::string> names;
+                std::string returningClause;
+                if constexpr (is_returning<R>::value) {
+                    returningClause = returning_sql(table, returned, names);
+                }
+
+                auto returnedRows = this->make_returned_rows(returned);
+                const executor queries = this->get_executor();
+                bool inTransaction = false;
+                bool wrapped = false;
+                try {
+                    while (first != last) {
+                        parameters values;
+                        std::string rows;
+                        for (int row = 0; row < rowsPerStatement && first != last; ++row, ++first) {
+                            const O &object = std::invoke(projection, *first);
+                            if (!rows.empty()) {
+                                rows += ", ";
+                            }
+                            if (onlyDefaults) {
+                                rows += "(DEFAULT)";
+                                continue;
+                            }
+                            rows += "(";
+                            bool firstValue = true;
+                            table.for_each_column([&rows, &values, &object, &firstValue](auto &column) {
+                                using Column = std::decay_t<decltype(column)>;
+                                if (Column::is_insertable) {
+                                    if (!firstValue) {
+                                        rows += ", ";
+                                    }
+                                    firstValue = false;
+                                    values.add(object.*column.member_pointer);
+                                    rows += parameter_placeholder(values.size());
+                                }
+                            });
+                            rows += ")";
+                        }
+                        if (!wrapped && first != last) {
+                            //  more than one statement: the range is inserted whole or not at all
+                            inTransaction = this->transaction_status() != PQTRANS_IDLE;
+                            queries.execute(inTransaction ? "SAVEPOINT psql_orm_insert_range" : "BEGIN",
+                                            PGRES_COMMAND_OK);
+                            wrapped = true;
+                        }
+                        const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + columns +
+                                                ") VALUES " + rows + returningClause;
+                        if constexpr (is_returning<R>::value) {
+                            auto queryResult = queries.execute(sql, values, PGRES_TUPLES_OK);
+                            auto statementRows = read_rows<typename R::fields_type>(queryResult, names);
+                            returnedRows.insert(returnedRows.end(),
+                                                std::make_move_iterator(statementRows.begin()),
+                                                std::make_move_iterator(statementRows.end()));
+                        } else {
+                            queries.execute(sql, values, PGRES_COMMAND_OK);
+                        }
+                    }
+                    if (wrapped) {
+                        queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_insert_range" : "COMMIT",
+                                        PGRES_COMMAND_OK);
+                    }
+                } catch (...) {
+                    if (wrapped) {
+                        try {
+                            if (inTransaction) {
+                                queries.execute("ROLLBACK TO SAVEPOINT psql_orm_insert_range", PGRES_COMMAND_OK);
+                                queries.execute("RELEASE SAVEPOINT psql_orm_insert_range", PGRES_COMMAND_OK);
+                            } else {
+                                queries.execute("ROLLBACK", PGRES_COMMAND_OK);
+                            }
+                        } catch (...) {
+                            //  the connection is lost: the server has rolled back already; the first error is
+                            //  reported
+                        }
+                    }
+                    throw;
+                }
+                if constexpr (is_returning<R>::value) {
+                    return returnedRows;
+                }
+            }
+            
+            static no_returning_t make_returned_rows(no_returning_t) {
+                return {};
+            }
+            
+            template<class ...Ms>
+            static std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            make_returned_rows(const returning_t<Ms...> &) {
+                return {};
+            }
+            
+            template<class Row>
+            static std::optional<Row> first_row(std::vector<Row> rows) {
+                if (rows.empty()) {
+                    return std::nullopt;
+                }
+                return std::move(rows.front());
+            }
+            
+            template<class Row>
+            static Row only_row(std::vector<Row> rows) {
+                if (rows.empty()) {
+                    throw std::system_error(make_error_code(orm_error_code::not_found), "the server inserted no row");
+                }
+                return std::move(rows.front());
+            }
+            
+            /**
+             *  `"a", "b"`: the names quoted, in order.
+             */
+            static std::string quoted_list(const std::vector<std::string> &names) {
+                std::string result;
+                for (const std::string &name : names) {
+                    if (!result.empty()) {
+                        result += ", ";
+                    }
+                    result += quote_identifier(name);
+                }
+                return result;
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;

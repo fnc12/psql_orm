@@ -37,15 +37,21 @@ TEST_CASE("crud", "[integration]") {
     
     //  insert
     Object object{1, "Hello"};
-    storage.insert(object);
+    REQUIRE(storage.insert(object) == 1);
     append(expectedCalls, {
         LibpqProxy::PQexecParamsCall{Ignored(),
-                                     "INSERT INTO \"t\" (\"id\", \"name\") VALUES ($1, $2)",
+                                     "INSERT INTO \"t\" (\"id\", \"name\") VALUES ($1, $2) RETURNING \"id\"",
                                      {23, 25},
                                      {binary("\0\0\0\1"), "Hello"},
                                      {1, 1},
                                      1},
         LibpqProxy::PQresultStatusCall{Ignored()},
+        LibpqProxy::PQnfieldsCall{Ignored()},
+        LibpqProxy::PQftypeCall{Ignored(), 0},
+        LibpqProxy::PQntuplesCall{Ignored()},
+    });
+    append(expectedCalls, LibpqProxy::readValueCalls(0, 0));
+    append(expectedCalls, {
         LibpqProxy::PQclearCall{Ignored()},
     });
     REQUIRE(LibpqProxy::calls == expectedCalls);

@@ -21,6 +21,26 @@ namespace {
     std::vector<LibpqProxy::Call> commandCalls(LibpqProxy::PQexecParamsCall call) {
         return {call, LibpqProxy::PQresultStatusCall{Ignored()}, LibpqProxy::PQclearCall{Ignored()}};
     }
+    
+    //  a statement with RETURNING one column and the reading of its one row
+    std::vector<LibpqProxy::Call> returningOneCalls(LibpqProxy::PQexecParamsCall call) {
+        std::vector<LibpqProxy::Call> result = {call,
+                                                LibpqProxy::PQresultStatusCall{Ignored()},
+                                                LibpqProxy::PQnfieldsCall{Ignored()},
+                                                LibpqProxy::PQftypeCall{Ignored(), 0},
+                                                LibpqProxy::PQntuplesCall{Ignored()}};
+        append(result, LibpqProxy::readValueCalls(0, 0));
+        result.push_back(LibpqProxy::PQclearCall{Ignored()});
+        return result;
+    }
+    
+    LibpqFake::Reply oneValue(Oid type, std::string value) {
+        LibpqFake::Reply reply;
+        reply.status = PGRES_TUPLES_OK;
+        reply.columnTypes = {type};
+        reply.rows = {{std::move(value)}};
+        return reply;
+    }
 }
 
 TEST_CASE("create_table and drop_table: one utility statement each, without parameters") {
@@ -45,36 +65,42 @@ TEST_CASE("insert leaves identity and generated columns to the server") {
     auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
     storage.open();
     LibpqProxy::calls.clear();
-    storage.insert(Department{5, "R&D"});
-    storage.insert(Item{1, 2.5, 3, std::nullopt, 99, "n", true});
-    storage.insert(Ticket{"T-1", 10, 20});
-    storage.insert(Counter{3, 6});
+    LibpqFake::replies.push_back(oneValue(20, binary("\0\0\0\0\0\0\0\x0b")));
+    LibpqFake::replies.push_back(oneValue(23, binary("\0\0\0\1")));
+    LibpqFake::replies.push_back(oneValue(25, "T-1"));
+    LibpqFake::replies.push_back(oneValue(20, binary("\0\0\0\0\0\0\0\x0c")));
+    //  the key as the server has it, not as the object had it
+    REQUIRE(storage.insert(Department{5, "R&D"}) == 11);
+    REQUIRE(storage.insert(Item{1, 2.5, 3, std::nullopt, 99, "n", true}) == 1);
+    REQUIRE(storage.insert(Ticket{"T-1", 10, 20}) == "T-1");
+    REQUIRE(storage.insert(Counter{3, 6}) == 12);
     
     std::vector<LibpqProxy::Call> expectedCalls;
     append(expectedCalls,
-           commandCalls({LibpqFake::connection(),
-                         "INSERT INTO \"departments\" (\"name\") VALUES ($1)",
-                         {25},
-                         {"R&D"},
-                         {1},
-                         1}));
+           returningOneCalls({LibpqFake::connection(),
+                              "INSERT INTO \"departments\" (\"name\") VALUES ($1) RETURNING \"id\"",
+                              {25},
+                              {"R&D"},
+                              {1},
+                              1}));
     append(expectedCalls,
-           commandCalls({LibpqFake::connection(),
-                         "INSERT INTO \"items\" (\"id\", \"price\", \"quantity\", \"discount\", \"note\", \"active\") "
-                         "VALUES ($1, $2, $3, $4, $5, $6)",
-                         {23, 701, 23, 701, 25, 16},
-                         {binary("\0\0\0\1"), binary("\x40\x04\0\0\0\0\0\0"), binary("\0\0\0\3"), std::nullopt, "n",
-                          binary("\1")},
-                         {1, 1, 1, 1, 1, 1},
-                         1}));
+           returningOneCalls({LibpqFake::connection(),
+                              "INSERT INTO \"items\" (\"id\", \"price\", \"quantity\", \"discount\", \"note\", "
+                              "\"active\") VALUES ($1, $2, $3, $4, $5, $6) RETURNING \"id\"",
+                              {23, 701, 23, 701, 25, 16},
+                              {binary("\0\0\0\1"), binary("\x40\x04\0\0\0\0\0\0"), binary("\0\0\0\3"),
+                               std::nullopt, "n", binary("\1")},
+                              {1, 1, 1, 1, 1, 1},
+                              1}));
     append(expectedCalls,
-           commandCalls({LibpqFake::connection(),
-                         "INSERT INTO \"tickets\" (\"code\") VALUES ($1)",
-                         {25},
-                         {"T-1"},
-                         {1},
-                         1}));
-    append(expectedCalls, commandCalls(utilityStatement("INSERT INTO \"counters\" DEFAULT VALUES")));
+           returningOneCalls({LibpqFake::connection(),
+                              "INSERT INTO \"tickets\" (\"code\") VALUES ($1) RETURNING \"code\"",
+                              {25},
+                              {"T-1"},
+                              {1},
+                              1}));
+    append(expectedCalls,
+           returningOneCalls(utilityStatement("INSERT INTO \"counters\" DEFAULT VALUES RETURNING \"id\"")));
     REQUIRE(LibpqProxy::calls == expectedCalls);
 }
 
