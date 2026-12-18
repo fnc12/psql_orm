@@ -1,8 +1,7 @@
 #pragma once
 
-#include <tuple>    //  std::tuple, std::make_tuple
-#include <sstream>  //  std::stringstream
-#include <type_traits>  //  std::decay
+#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
+#include <type_traits>  //  std::decay_t
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -10,13 +9,22 @@
 
 #include "storage_base.hpp"
 #include "errors/orm_error_code.hpp"
+#include "executor/parameters.hpp"
+#include "executor/result.hpp"
 #include "table_traits.hpp"
 #include "tuple_helper.hpp"
-#include "statement_serializer/statement_serializer.hpp"
-#include "row_extractor.hpp"
+#include "statement_serializer/quote_identifier.hpp"
+#include "types/field_reader.hpp"
 
 namespace psql_orm {
     namespace internal {
+        
+        /**
+         *  `$n`, the placeholder of the n-th parameter.
+         */
+        inline std::string parameter_placeholder(int number) {
+            return "$" + std::to_string(number);
+        }
         
         template<class ...Ts>
         struct storage_t : storage_base {
@@ -34,209 +42,183 @@ namespace psql_orm {
             void remove_all() {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                std::stringstream ss;
-                ss << "DELETE FROM \"" << table.name << "\"";
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                const std::string sql = "DELETE FROM " + quote_identifier(table.name);
+                this->get_executor().execute(sql, parameters(), PGRES_COMMAND_OK);
             }
             
             template<class O>
             std::vector<O> get_all() {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                std::stringstream ss;
-                ss << "SELECT ";
-                
-                const int allColumnNamesCount = table.columns_count;
-                int columnIndex = 0;
-                table.for_each_column([&ss, &columnIndex, allColumnNamesCount] (auto &column) {
-                    ss << column.name;
-                    if (columnIndex < allColumnNamesCount - 1) {
-                        ss << ", ";
-                    }
-                    ++columnIndex;
-                });
-                ss << " FROM \"" << table.name << "\"";
-                
-                const auto sql = ss.str();
-                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
-                PGresult *result = queryResult.get();
-                const int resultFieldsCount = this->libpqApi().PQnfields(result);
-                if (resultFieldsCount != allColumnNamesCount) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
-                }
-                const int resultTuplesCount = this->libpqApi().PQntuples(result);
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name);
+                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
+                check_columns(table, queryResult);
+                const int rowsCount = queryResult.rows_count();
                 std::vector<O> objects;
-                for (int tupleIndex = 0; tupleIndex < resultTuplesCount; ++tupleIndex) {
-                    columnIndex = 0;
-                    O object;
-                    table.for_each_column([&columnIndex, this, result, &object, tupleIndex] (auto &column) {
-                        using Column = typename std::decay<decltype(column)>::type;
-                        using FieldType = typename Column::field_type;
-                        
-                        const char* fieldString = this->libpqApi().PQgetvalue(result, tupleIndex, columnIndex);
-                        row_extractor<FieldType> extractor;
-                        auto memberPointer = column.member_pointer;
-                        object.*memberPointer = extractor.extract(fieldString);
-                        ++columnIndex;
-                    });
-                    objects.push_back(std::move(object));
+                objects.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    objects.push_back(read_object<O>(table, queryResult, row));
                 }
                 return objects;
             }
             
-            template<class O, class Id>
-            void remove(Id id) {
+            /**
+             *  Deletes the object with the given primary key: one id per key column, in the order of declaration.
+             *  Each id is converted to the C++ type of its key column.
+             */
+            template<class O, class ...Ids>
+            void remove(const Ids &...ids) {
                 auto &table = find_table_by_object<O>(this->tables);
-                using Table = typename std::decay<decltype(table)>::type;
+                using Table = std::decay_t<decltype(table)>;
                 static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
                 
-                std::stringstream ss;
-                ss << "DELETE FROM \"" << table.name << "\" WHERE ";
-                table.for_each_column([&ss, &id] (auto &column) {
-                    using Column = typename std::decay_t<decltype(column)>;
-                    if (Column::has_primary_key) {
-                        ss << column.name << " = " << serialize(id);
-                    }
-                });
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                parameters values;
+                bind_primary_key(table, std::forward_as_tuple(ids...), values);
+                const std::string sql = "DELETE FROM " + quote_identifier(table.name) + " WHERE " +
+                                        primary_key_condition(table, 1);
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
-            template<class O, class Id>
-            O get(Id id) {
+            /**
+             *  The object with the given primary key: one id per key column, in the order of declaration. Throws
+             *  std::system_error with orm_error_code::not_found if there is none.
+             */
+            template<class O, class ...Ids>
+            O get(const Ids &...ids) {
                 auto &table = find_table_by_object<O>(this->tables);
-                
-                using Table = typename std::decay<decltype(table)>::type;
+                using Table = std::decay_t<decltype(table)>;
                 static_assert(Table::primary_key_columns_count > 0, "can't get object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
                 
-                std::stringstream ss;
-                ss << "SELECT ";
-                
-                const int allColumnNamesCount = table.columns_count;
-                int columnIndex = 0;
-                table.for_each_column([&ss, &columnIndex, allColumnNamesCount] (auto &column) {
-                    ss << column.name;
-                    if (columnIndex < allColumnNamesCount - 1) {
-                        ss << ", ";
-                    }
-                    ++columnIndex;
-                });
-                ss << " FROM \"" << table.name << "\"";
-                ss << " WHERE ";
-                table.for_each_column([&ss, &columnIndex, &id, allColumnNamesCount] (auto &column) {
-                    using Column = typename std::decay_t<decltype(column)>;
-                    if (Column::has_primary_key) {
-                        ss << column.name << " = " << serialize(id);
-                    }
-                });
-                const auto sql = ss.str();
-                auto queryResult = this->get_executor().execute(sql, PGRES_TUPLES_OK);
-                PGresult *result = queryResult.get();
-                const int resultTuplesCount = this->libpqApi().PQntuples(result);
-                if (0 == resultTuplesCount) {
+                parameters values;
+                bind_primary_key(table, std::forward_as_tuple(ids...), values);
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                                        " WHERE " + primary_key_condition(table, 1);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                if (0 == queryResult.rows_count()) {
                     throw std::system_error(make_error_code(orm_error_code::not_found));
                 }
-                const int resultFieldsCount = this->libpqApi().PQnfields(result);
-                if (resultFieldsCount != allColumnNamesCount) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch), std::to_string(resultFieldsCount) + " received, " + std::to_string(allColumnNamesCount) + " expected");
-                }
-                O object;
-                columnIndex = 0;
-                table.for_each_column([&columnIndex, this, result, &object] (auto &column) {
-                    using Column = typename std::decay<decltype(column)>::type;
-                    using FieldType = typename Column::field_type;
-                    
-                    const char* fieldString = this->libpqApi().PQgetvalue(result, 0, columnIndex);
-                    row_extractor<FieldType> extractor;
-                    auto memberPointer = column.member_pointer;
-                    object.*memberPointer = extractor.extract(fieldString);
-                    ++columnIndex;
-                });
-                return object;
+                check_columns(table, queryResult);
+                return read_object<O>(table, queryResult, 0);
             }
             
+            /**
+             *  Sets every column that is not in the primary key, for the row with the object's primary key.
+             */
             template<class O>
             void update(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
+                using Table = std::decay_t<decltype(table)>;
+                static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
+                static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
                 
-                using Table = typename std::decay<decltype(table)>::type;
-                static_assert(Table::primary_key_columns_count == 1, "UPDATE works only with 1 primary key");
-                static_assert(Table::columns_count > 1, "too few columns for UPDATE");
-                
-                auto &tableName = table.name;
-                std::stringstream ss;
-                ss << "UPDATE \"" << tableName << "\" SET ";
-                
-                std::vector<std::string> nonPrimaryKeyAssigns;
-                nonPrimaryKeyAssigns.reserve(Table::columns_count - Table::primary_key_columns_count);
-                
-                std::vector<std::string> primaryKeyComparisons;
-                primaryKeyComparisons.reserve(Table::primary_key_columns_count);
-                
-                table.for_each_column([&nonPrimaryKeyAssigns, &primaryKeyComparisons, &object] (auto &column) {
-                    using Column = typename std::decay<decltype(column)>::type;
-                    auto memberPointer = column.member_pointer;
-                    auto &fieldValue = object.*memberPointer;
-                    std::stringstream ss;
-                    ss << column.name << " = " << serialize(fieldValue);
-                    if (Column::has_primary_key) {
-                        primaryKeyComparisons.push_back(ss.str());
-                    } else {
-                        nonPrimaryKeyAssigns.push_back(ss.str());
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
+                parameters values;
+                table.for_each_column([&sql, &values, &object](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if (!Column::has_primary_key) {
+                        if (values.size() > 0) {
+                            sql += ", ";
+                        }
+                        values.add(object.*column.member_pointer);
+                        sql += quote_identifier(column.name) + " = " + parameter_placeholder(values.size());
                     }
                 });
-                const int nonPrimaryKeyAssignsCount = int(nonPrimaryKeyAssigns.size());
-                for (int stringIndex = 0; stringIndex < nonPrimaryKeyAssignsCount; ++stringIndex) {
-                    ss << nonPrimaryKeyAssigns.at(stringIndex);
-                    if (stringIndex < nonPrimaryKeyAssignsCount - 1) {
-                        ss << ", ";
-                    }
-                }
-                ss << " WHERE ";
-                const int primaryKeyComparisonsCount = int(primaryKeyComparisons.size());
-                for (int stringIndex = 0; stringIndex < primaryKeyComparisonsCount; ++stringIndex) {
-                    ss << primaryKeyComparisons.at(stringIndex);
-                    if (stringIndex < primaryKeyComparisonsCount - 1) {
-                        ss << ", ";
-                    }
-                }
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                sql += " WHERE " + primary_key_condition(table, values.size() + 1);
+                table.for_each_primary_key_column([&values, &object](auto &column) {
+                    values.add(object.*column.member_pointer);
+                });
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
             }
             
             template<class O>
             void insert(const O &object) {
                 auto &table = find_table_by_object<O>(this->tables);
-                auto &tableName = table.name;
-                std::stringstream ss;
-                ss << "INSERT INTO \"" << tableName << "\"(";
-                const int columnsCount = table.columns_count;
-                {
-                    int columnIndex = 0;
-                    iterate_tuple(table.columns, [&ss, &columnIndex, columnsCount] (auto &column) {
-                        ss << column.name;
-                        if (columnIndex < columnsCount - 1) {
-                            ss << ", ";
-                        }
-                        ++columnIndex;
-                    });
+                
+                std::string placeholders;
+                parameters values;
+                table.for_each_column([&placeholders, &values, &object](auto &column) {
+                    if (values.size() > 0) {
+                        placeholders += ", ";
+                    }
+                    values.add(object.*column.member_pointer);
+                    placeholders += parameter_placeholder(values.size());
+                });
+                const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + column_names(table) +
+                                        ") VALUES (" + placeholders + ")";
+                this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+            }
+            
+        private:
+            /**
+             *  `"a", "b", "c"`: every column of the table, in the order of declaration.
+             */
+            template<class Table>
+            static std::string column_names(const Table &table) {
+                std::string result;
+                table.for_each_column([&result](auto &column) {
+                    if (!result.empty()) {
+                        result += ", ";
+                    }
+                    result += quote_identifier(column.name);
+                });
+                return result;
+            }
+            
+            /**
+             *  `"a" = $n AND "b" = $n+1`: the primary key columns compared with parameters from `firstNumber` on.
+             */
+            template<class Table>
+            static std::string primary_key_condition(const Table &table, int firstNumber) {
+                std::string result;
+                int number = firstNumber;
+                table.for_each_primary_key_column([&result, &number](auto &column) {
+                    if (!result.empty()) {
+                        result += " AND ";
+                    }
+                    result += quote_identifier(column.name) + " = " + parameter_placeholder(number++);
+                });
+                return result;
+            }
+            
+            template<class Table, class Ids>
+            static void bind_primary_key(const Table &table, const Ids &ids, parameters &values) {
+                table.for_each_primary_key_value(ids, [&values](auto &column, auto &id) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    values.add(static_cast<field_type>(id));
+                });
+            }
+            
+            /**
+             *  The result has one column per table column, each of a type its C++ field can be read from.
+             */
+            template<class Table>
+            static void check_columns(const Table &table, const result &queryResult) {
+                const int columnsCount = queryResult.columns_count();
+                if (columnsCount != Table::columns_count) {
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
+                                            std::to_string(columnsCount) + " received, " +
+                                                std::to_string(Table::columns_count) + " expected");
                 }
-                ss << ") VALUES (";
-                {
-                    int columnIndex = 0;
-                    iterate_tuple(table.columns, [&ss, &columnIndex, columnsCount, &object] (auto &column) {
-                        auto memberPointer = column.member_pointer;
-                        ss << serialize(object.*memberPointer);
-                        if (columnIndex < columnsCount - 1) {
-                            ss << ", ";
-                        }
-                        ++columnIndex;
-                    });
-                }
-                ss << ")";
-                const auto sql = ss.str();
-                this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                int columnIndex = 0;
+                table.for_each_column([&queryResult, &columnIndex](auto &column) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    check_column_type<field_type>(queryResult, columnIndex++, column.name);
+                });
+            }
+            
+            template<class O, class Table>
+            static O read_object(const Table &table, const result &queryResult, int row) {
+                O object;
+                int columnIndex = 0;
+                table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
+                    using field_type = typename std::decay_t<decltype(column)>::field_type;
+                    object.*column.member_pointer = read_field<field_type>(queryResult, row, columnIndex++, column.name);
+                });
+                return object;
             }
         };
     }
