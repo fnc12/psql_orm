@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>  //  std::map
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
 #include <type_traits>  //  std::decay_t
 #include <vector>   //  std::vector
@@ -15,6 +16,10 @@
 #include "tuple_helper.hpp"
 #include "statement_serializer/create_table.hpp"
 #include "statement_serializer/quote_identifier.hpp"
+#include "sync_schema/declare_table.hpp"
+#include "sync_schema/sync_schema_result.hpp"
+#include "sync_schema/table_description.hpp"
+#include "sync_schema/table_plan.hpp"
 #include "types/field_reader.hpp"
 #include "types/primary_key_value.hpp"
 
@@ -192,7 +197,113 @@ namespace psql_orm {
                                              PGRES_COMMAND_OK);
             }
             
+            /**
+             *  Whether the table of `O` exists, found by the search_path of the session.
+             */
+            template<class O>
+            bool table_exists() {
+                auto &table = find_table_by_object<O>(this->tables);
+                return internal::table_exists(this->get_executor(), quote_identifier(table.name));
+            }
+            
+            /**
+             *  Brings every table of the storage to its declaration, in one transaction: everything is applied or,
+             *  if a statement fails, nothing (D6). A missing table is created; an existing one is altered in place,
+             *  never dropped: columns are added and dropped, types, collations, NOT NULL, defaults and identity are
+             *  changed, a generated column whose expression changed is dropped and added again, constraints that
+             *  differ are dropped and the declared ones added. The current schema is read from pg_catalog and the
+             *  declaration is read back from a temporary table, so expressions are compared as the server normalizes
+             *  them. Tables of the database that the storage does not declare are left alone.
+             *
+             *  A change the data does not allow (a NOT NULL column without a default added to a table with rows, a
+             *  type the values cannot be cast to) fails on the server: the transaction is rolled back and pg_error is
+             *  thrown. In a transaction already open, sync_schema runs in a savepoint of it.
+             *
+             *  `preserve` is accepted for code moved from sqlite_orm and changes nothing: PostgreSQL drops a column
+             *  in place, so the rows and their other columns are always kept.
+             *
+             *  Returns what was done, by table name.
+             */
+            std::map<std::string, sync_schema_result> sync_schema(bool preserve = false) {
+                (void)preserve;
+                return this->sync_tables(true);
+            }
+            
+            /**
+             *  What sync_schema would do, by table name, without changing anything: the same reading of the schema
+             *  in a transaction that is rolled back.
+             */
+            std::map<std::string, sync_schema_result> sync_schema_simulate(bool preserve = false) {
+                (void)preserve;
+                return this->sync_tables(false);
+            }
+            
         private:
+            std::map<std::string, sync_schema_result> sync_tables(bool apply) {
+                const executor queries = this->get_executor();
+                const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
+                queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
+                try {
+                    std::vector<table_plan> plans;
+                    std::map<std::string, sync_schema_result> results;
+                    iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
+                        const declared_table declared = declare_table(this->tables, table);
+                        const std::string quotedName = quote_identifier(table.name);
+                        if (!internal::table_exists(queries, quotedName)) {
+                            plans.push_back(plan_new_table(declared));
+                        } else {
+                            const table_description existing = describe_table(queries, quotedName);
+                            const std::string temporaryName = quote_identifier(sync_schema_temporary_table);
+                            queries.execute(create_temporary_table_sql(this->tables, table),
+                                            parameters(),
+                                            PGRES_COMMAND_OK);
+                            const table_description target = describe_table(queries, temporaryName);
+                            queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
+                            plans.push_back(plan_table_changes(declared, existing, target));
+                        }
+                        results.emplace(table.name, plans.back().result);
+                    });
+                    if (apply) {
+                        for (const table_plan &plan : plans) {
+                            execute_all(queries, plan.drop_foreign_keys);
+                        }
+                        for (const table_plan &plan : plans) {
+                            execute_all(queries, plan.statements);
+                        }
+                        for (const table_plan &plan : plans) {
+                            execute_all(queries, plan.add_foreign_keys);
+                        }
+                        queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
+                                        PGRES_COMMAND_OK);
+                    } else {
+                        rollback_sync(queries, inTransaction);
+                    }
+                    return results;
+                } catch (...) {
+                    try {
+                        rollback_sync(queries, inTransaction);
+                    } catch (...) {
+                        //  the connection is lost: the server has rolled back already; the first error is reported
+                    }
+                    throw;
+                }
+            }
+            
+            static void rollback_sync(const executor &queries, bool inTransaction) {
+                if (inTransaction) {
+                    queries.execute("ROLLBACK TO SAVEPOINT psql_orm_sync_schema", PGRES_COMMAND_OK);
+                    queries.execute("RELEASE SAVEPOINT psql_orm_sync_schema", PGRES_COMMAND_OK);
+                } else {
+                    queries.execute("ROLLBACK", PGRES_COMMAND_OK);
+                }
+            }
+            
+            static void execute_all(const executor &queries, const std::vector<std::string> &statements) {
+                for (const std::string &statement : statements) {
+                    queries.execute(statement, parameters(), PGRES_COMMAND_OK);
+                }
+            }
+            
             /**
              *  `"a", "b", "c"`: every column of the table, in the order of declaration.
              */

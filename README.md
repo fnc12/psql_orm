@@ -152,6 +152,35 @@ storage.drop_table<Line>();          // DROP TABLE "lines"
   `primary_key(&O::a, &O::b)` on the table, in its order; `get` and `remove` take the ids in the order of the key.
 - A member pointer that is not a column of its table is `orm_error_code::column_not_found`.
 
+## sync_schema
+
+`sync_schema()` brings every declared table to its declaration, in one transaction: either everything is applied
+or, if a statement fails, nothing (D6). `sync_schema_simulate()` returns the same answer without changing anything.
+
+```cpp
+std::map<std::string, sync_schema_result> results = storage.sync_schema();
+// {"departments": new_table_created, "users": altered, ...}
+if (storage.table_exists<User>()) { ... }
+```
+
+- A missing table is created; tables are created first and their foreign keys added after, so a table may
+  reference one declared after it.
+- An existing table is altered in place, never dropped: columns that are only in the database are dropped, declared
+  ones are added; types and collations (`ALTER COLUMN ... TYPE ... USING`), `NOT NULL`, defaults and identity are
+  changed; a generated column whose expression changed, or which reads a column whose type or collation changes, is
+  dropped (before the columns it reads) and added again; a constraint that differs is dropped and the declared one
+  added. Constraints are matched by what they constrain, not by name.
+- The schema is read from `pg_catalog`. Defaults, checks and generated columns are compared as the server
+  normalizes them: the declaration is created as a temporary table in the same transaction and read back the same
+  way, then dropped.
+- Per table: `new_table_created`, `already_in_sync`, `new_columns_added`, `old_columns_removed`,
+  `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. There is no
+  `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default added to
+  a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
+- Tables of the database that the storage does not declare are left alone. In a transaction already open,
+  `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
+  are always kept.
+
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
