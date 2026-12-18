@@ -1,5 +1,5 @@
-//  Compiles the amalgamated header alone, without Catch2, so that it is checked on every compiler of the CI matrix,
-//  including those Catch2 does not support. Needs no server: the storage is never connected.
+//  Compiles the amalgamated header alone, without Catch2, so that it is checked on every compiler of the CI matrix.
+//  Needs no server: the storage is never connected.
 #include <psql_orm/psql_orm.h>
 
 #include <cstdio>  //  std::printf
