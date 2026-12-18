@@ -2,6 +2,8 @@
 
 #include <deque>
 #include <map>
+#include <optional>
+#include <vector>
 #include <string>
 
 #include "libpq_api.hpp"
@@ -21,6 +23,10 @@ struct LibpqFake {
         
         //  PQexec returns nullptr
         bool noResult = false;
+        
+        //  a result with rows: the OID of every column and the binary values, std::nullopt for NULL
+        std::vector<Oid> columnTypes;
+        std::vector<std::vector<std::optional<std::string>>> rows;
     };
     
     static libpq_api make();
@@ -59,6 +65,12 @@ struct LibpqFake {
     static ExecStatusType PQresultStatus(const PGresult *res);
     static char* PQresultErrorField(const PGresult *res, int fieldcode);
     static void PQclear(PGresult *res);
+    static int PQnfields(const PGresult *res);
+    static int PQntuples(const PGresult *res);
+    static Oid PQftype(const PGresult *res, int field_num);
+    static int PQgetisnull(const PGresult *res, int tup_num, int field_num);
+    static char* PQgetvalue(const PGresult *res, int tup_num, int field_num);
+    static int PQgetlength(const PGresult *res, int tup_num, int field_num);
     static void PQfinish(PGconn *conn);
     static const char* PQparameterStatus(const PGconn *conn, const char *paramName);
     static int PQserverVersion(const PGconn *conn);

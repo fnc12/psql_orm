@@ -4,6 +4,7 @@
 #include <vector>
 #include <utility>  //  std::pair
 #include <variant>  //  std::variant
+#include <optional>  //  std::optional
 #include <ostream>  //  std::ostream
 
 #include "libpq_api.hpp"
@@ -63,7 +64,8 @@ struct LibpqProxy {
         Ignorable<PGconn *> conn;
         std::string command;
         std::vector<Oid> paramTypes;
-        std::vector<std::string> paramValues;
+        //  std::nullopt for NULL
+        std::vector<std::optional<std::string>> paramValues;
         std::vector<int> paramFormats;
         int resultFormat = 0;
         
@@ -149,6 +151,38 @@ struct LibpqProxy {
     };
     static char* PQgetvalue(const PGresult *res, int tup_num, int field_num);
     
+    struct PQftypeCall {
+        Ignorable<const PGresult*> res;
+        int field_num = 0;
+        
+        bool operator==(const PQftypeCall &other) const {
+            return this->res == other.res && this->field_num == other.field_num;
+        }
+    };
+    static Oid PQftype(const PGresult *res, int field_num);
+    
+    struct PQgetisnullCall {
+        Ignorable<const PGresult*> res;
+        int tup_num = 0;
+        int field_num = 0;
+        
+        bool operator==(const PQgetisnullCall &other) const {
+            return this->res == other.res && this->tup_num == other.tup_num && this->field_num == other.field_num;
+        }
+    };
+    static int PQgetisnull(const PGresult *res, int tup_num, int field_num);
+    
+    struct PQgetlengthCall {
+        Ignorable<const PGresult*> res;
+        int tup_num = 0;
+        int field_num = 0;
+        
+        bool operator==(const PQgetlengthCall &other) const {
+            return this->res == other.res && this->tup_num == other.tup_num && this->field_num == other.field_num;
+        }
+    };
+    static int PQgetlength(const PGresult *res, int tup_num, int field_num);
+    
     struct PQfinishCall {
         Ignorable<PGconn *> conn;
         
@@ -227,6 +261,9 @@ struct LibpqProxy {
     PQfnameCall,
     PQntuplesCall,
     PQgetvalueCall,
+    PQftypeCall,
+    PQgetisnullCall,
+    PQgetlengthCall,
     PQfinishCall,
     PQresultErrorMessageCall,
     PQparameterStatusCall,
@@ -236,6 +273,13 @@ struct LibpqProxy {
     PQresetCall>;
     
     static std::vector<Call> calls;
+    
+    //  the calls that read one value of a result: PQgetisnull, then PQgetvalue and PQgetlength
+    static std::vector<Call> readValueCalls(int tup_num, int field_num) {
+        return {PQgetisnullCall{Ignored(), tup_num, field_num},
+                PQgetvalueCall{Ignored(), tup_num, field_num},
+                PQgetlengthCall{Ignored(), tup_num, field_num}};
+    }
 };
 
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQconnectdbCall &connectdbCall);
@@ -251,6 +295,9 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQnfieldsCall &nfie
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQfnameCall &fnameCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQntuplesCall &ntuplesCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetvalueCall &getvalueCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQftypeCall &ftypeCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetisnullCall &getisnullCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetlengthCall &getlengthCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQfinishCall &finishCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorMessageCall &finishCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQparameterStatusCall &parameterStatusCall);

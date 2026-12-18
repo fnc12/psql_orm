@@ -34,6 +34,12 @@ libpq_api LibpqFake::make() {
     result.PQresultStatus = LibpqFake::PQresultStatus;
     result.PQresultErrorField = LibpqFake::PQresultErrorField;
     result.PQclear = LibpqFake::PQclear;
+    result.PQnfields = LibpqFake::PQnfields;
+    result.PQntuples = LibpqFake::PQntuples;
+    result.PQftype = LibpqFake::PQftype;
+    result.PQgetisnull = LibpqFake::PQgetisnull;
+    result.PQgetvalue = LibpqFake::PQgetvalue;
+    result.PQgetlength = LibpqFake::PQgetlength;
     result.PQfinish = LibpqFake::PQfinish;
     result.PQparameterStatus = LibpqFake::PQparameterStatus;
     result.PQserverVersion = LibpqFake::PQserverVersion;
@@ -123,7 +129,11 @@ PGresult* LibpqFake::PQexecParams(PGconn *conn,
     for (int index = 0; index < nParams; ++index) {
         call.paramTypes.push_back(paramTypes[index]);
         call.paramFormats.push_back(paramFormats[index]);
-        call.paramValues.emplace_back(paramValues[index], std::size_t(paramLengths[index]));
+        if (paramValues[index]) {
+            call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));
+        } else {
+            call.paramValues.emplace_back(std::nullopt);
+        }
     }
     call.resultFormat = resultFormat;
     LibpqProxy::calls.push_back(std::move(call));
@@ -144,6 +154,38 @@ char* LibpqFake::PQresultErrorField(const PGresult *res, int fieldcode) {
 void LibpqFake::PQclear(PGresult *res) {
     LibpqProxy::calls.push_back(LibpqProxy::PQclearCall{res});
     --liveResults;
+}
+
+int LibpqFake::PQnfields(const PGresult *res) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQnfieldsCall{res});
+    return int(currentReply.columnTypes.size());
+}
+
+int LibpqFake::PQntuples(const PGresult *res) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQntuplesCall{res});
+    return int(currentReply.rows.size());
+}
+
+Oid LibpqFake::PQftype(const PGresult *res, int field_num) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQftypeCall{res, field_num});
+    return currentReply.columnTypes.at(std::size_t(field_num));
+}
+
+int LibpqFake::PQgetisnull(const PGresult *res, int tup_num, int field_num) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQgetisnullCall{res, tup_num, field_num});
+    return currentReply.rows.at(std::size_t(tup_num)).at(std::size_t(field_num)) ? 0 : 1;
+}
+
+char* LibpqFake::PQgetvalue(const PGresult *res, int tup_num, int field_num) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQgetvalueCall{res, tup_num, field_num});
+    auto &value = currentReply.rows.at(std::size_t(tup_num)).at(std::size_t(field_num));
+    return value ? const_cast<char *>(value->data()) : const_cast<char *>("");
+}
+
+int LibpqFake::PQgetlength(const PGresult *res, int tup_num, int field_num) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQgetlengthCall{res, tup_num, field_num});
+    auto &value = currentReply.rows.at(std::size_t(tup_num)).at(std::size_t(field_num));
+    return value ? int(value->size()) : 0;
 }
 
 void LibpqFake::PQfinish(PGconn *conn) {
