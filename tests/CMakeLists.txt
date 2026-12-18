@@ -28,6 +28,7 @@ if(PSQL_ORM_BUILD_TESTS)
         errors/pg_error_tests.cpp
         errors/sqlstate_tests.cpp
         framework/ignored.cpp
+        mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp
         schema/table_tests.cpp
         storage_tests/begin_end.cpp
