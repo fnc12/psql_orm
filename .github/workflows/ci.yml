@@ -97,7 +97,9 @@ jobs:
       - name: Build
         run: cmake --build build -j1
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        # from the build directory: CMake 3.16 of Ubuntu 20.04 has no --test-dir and finds no tests without failing
+        working-directory: build
+        run: ctest --output-on-failure
 
   macos:
     name: AppleClang, C++${{ matrix.std }}, PostgreSQL 17
