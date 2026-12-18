@@ -44,6 +44,7 @@ if(PSQL_ORM_BUILD_TESTS)
         table_traits_tests.cpp
         tests_common.cpp
         tuple_helper_tests.cpp
+        types/primary_key_value_tests.cpp
         types/type_traits_tests.cpp)
     target_include_directories(psql_orm_tests PRIVATE mocks)
     target_link_libraries(psql_orm_tests PRIVATE psql_orm::dev Catch2::Catch2WithMain)
