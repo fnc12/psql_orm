@@ -2770,7 +2770,7 @@ namespace psql_orm {
 
 // #include "sync_schema/table_plan.hpp"
 
-#include <algorithm>  //  std::find, std::find_if, std::any_of
+#include <algorithm>  //  std::find, std::find_if, std::any_of, std::stable_partition
 #include <string>  //  std::string
 #include <vector>  //  std::vector
 
@@ -3218,9 +3218,17 @@ namespace psql_orm {
             }
             bool altered = !recreated.empty() || !changed.empty();
             
-            //  constraints on dropped or recreated columns go with them; dropped first, and added again if declared
-            std::vector<std::string> gone = dropped;
-            gone.insert(gone.end(), recreated.begin(), recreated.end());
+            //  constraints on dropped or recreated columns go with them; dropped first, and added again if declared.
+            //  Generated columns of the database go before the others: one may read a column that goes too
+            std::vector<std::string> gone = recreated;
+            gone.insert(gone.end(), dropped.begin(), dropped.end());
+            std::stable_partition(gone.begin(), gone.end(), [&existing](const std::string &name) {
+                return std::any_of(existing.columns.begin(),
+                                   existing.columns.end(),
+                                   [&name](const column_description &column) {
+                                       return column.name == name && !column.generated.empty();
+                                   });
+            });
             std::vector<const constraint_description *> kept;
             std::vector<std::string> dropConstraints;
             for (const constraint_description &constraint : existing.constraints) {
