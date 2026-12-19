@@ -30,6 +30,8 @@ struct libpq_api {
                                 const int *paramLengths,
                                 const int *paramFormats,
                                 int resultFormat);
+    //  libpq 17 (LIBPQ_HAS_CLOSE_PREPARED, D3); nullptr with an older libpq, which closes with `DEALLOCATE`
+    PGresult* (*PQclosePrepared)(PGconn *conn, const char *stmtName);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -58,6 +60,11 @@ PQexec(::PQexec),
 PQexecParams(::PQexecParams),
 PQprepare(::PQprepare),
 PQexecPrepared(::PQexecPrepared),
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+PQclosePrepared(::PQclosePrepared),
+#else
+PQclosePrepared(nullptr),
+#endif
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),

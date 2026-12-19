@@ -526,8 +526,8 @@ namespace psql_orm {
              *  `PQexecPrepared` of a statement of prepare(...) with its values as they are now. A statement prepared
              *  in an earlier session (before reset(), or before the connection was closed and opened again) is
              *  prepared again first; so is one whose SQL changed with its values, a list of `in(std::vector)` of
-             *  another length: `DEALLOCATE` and `PQprepare` under the same name. A statement of another storage
-             *  throws std::system_error(orm_error_code::statement_of_another_storage).
+             *  another length: closed (PQclosePrepared or `DEALLOCATE`) and prepared under the same name. A statement
+             *  of another storage throws std::system_error(orm_error_code::statement_of_another_storage).
              */
             template<class S>
             auto execute(prepared_statement_t<S> &statement) {
@@ -546,9 +546,9 @@ namespace psql_orm {
                 }
                 if (statement.preparedSession != link->session || sql != statement.statementSql) {
                     if (statement.is_prepared_in_session()) {
-                        queries.execute("DEALLOCATE " + quote_identifier(statement.statementName), PGRES_COMMAND_OK);
+                        queries.close_prepared(statement.statementName);
                     }
-                    //  not prepared until PQprepare succeeds: the destructor does not DEALLOCATE a missing statement
+                    //  not prepared until PQprepare succeeds: the destructor does not close a missing statement
                     statement.preparedSession = 0;
                     queries.prepare(statement.statementName, sql, values);
                     statement.statementSql = std::move(sql);

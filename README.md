@@ -417,10 +417,12 @@ OFFSET, whatever the order of the arguments); for `get` and `remove` they are th
 
 - A statement belongs to the connection of its storage: `execute` on another storage throws `std::system_error` with
   `orm_error_code::statement_of_another_storage`. It may outlive the storage and follows it when the storage is moved.
-- It is closed with `DEALLOCATE` when the object is destroyed. After `storage.reset()`, or any new connection, the
-  server has forgotten it, and `execute` prepares it again before running it.
-- A list of `in(std::vector)` given another length changes the SQL: `execute` deallocates the statement and
-  prepares the new text under the same name.
+- It is closed when the object is destroyed: with `PQclosePrepared` when libpq is 17 or newer, with `DEALLOCATE`
+  otherwise. The server refuses `DEALLOCATE` in a transaction aborted by an error, so with an older libpq a statement
+  destroyed there is closed by the next operation of the storage after `ROLLBACK`. After `storage.reset()`, or any
+  new connection, the server has forgotten it, and `execute` prepares it again before running it.
+- A list of `in(std::vector)` given another length changes the SQL: `execute` closes the statement and prepares the
+  new text under the same name.
 - Prepared statements are not transactional: one prepared in a transaction that is rolled back stays prepared.
 
 ## Requirements

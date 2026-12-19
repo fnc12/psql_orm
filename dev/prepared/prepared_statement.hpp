@@ -9,7 +9,6 @@
 
 #include "../libpq_api.hpp"
 #include "../connection/connection_link.hpp"
-#include "../statement_serializer/quote_identifier.hpp"
 #include "bound_values.hpp"
 
 namespace psql_orm {
@@ -18,9 +17,9 @@ namespace psql_orm {
         /**
          *  A statement prepared by storage.prepare(...) on the connection of the storage (D13): the statement `S`
          *  itself, whose values get<N>(statement) changes, and its name in the session, `psql_orm_<n>`. Run it with
-         *  storage.execute(statement). It is closed with `DEALLOCATE` when the object is destroyed; after a
-         *  reconnect of the storage it is prepared again on its next use. Movable, not copyable, like the statement
-         *  of the server it names.
+         *  storage.execute(statement). It is closed (PQclosePrepared or `DEALLOCATE`) when the object is destroyed;
+         *  after a reconnect of the storage it is prepared again on its next use. Movable, not copyable, like the
+         *  statement of the server it names.
          */
         template<class S>
         class prepared_statement_t {
@@ -85,18 +84,30 @@ namespace psql_orm {
             friend struct storage_t;
 
             /**
-             *  `DEALLOCATE` in the session the statement was prepared in, if it is still open; an error is not
-             *  reported, the server drops the statement with the session anyway.
+             *  Closes the statement in the session it was prepared in, if it is still open: PQclosePrepared with
+             *  libpq 17, which the server takes in an aborted transaction too, `DEALLOCATE` with an older libpq. The
+             *  server refuses `DEALLOCATE` in an aborted transaction: there the name is left to the storage, which
+             *  sends it on its next operation after the transaction (connection_link::statements_to_close). An
+             *  error is not reported, the server drops the statement with the session anyway.
              */
             void close() noexcept {
                 if (!this->is_prepared_in_session()) {
                     return;
                 }
-                const libpq_api &api = *this->connectionLink->api;
-                const std::string sql = "DEALLOCATE " + quote_identifier(this->statementName);
-                PGresult *handle = api.PQexec(this->connectionLink->conn, sql.c_str());
-                if (handle) {
-                    api.PQclear(handle);
+                connection_link &link = *this->connectionLink;
+                const libpq_api &api = *link.api;
+                if (api.PQclosePrepared) {
+                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
+                    if (handle) {
+                        api.PQclear(handle);
+                    }
+                } else if (api.PQtransactionStatus(link.conn) == PQTRANS_INERROR) {
+                    try {
+                        link.statements_to_close.push_back(this->statementName);
+                    } catch (...) {
+                    }
+                } else {
+                    deallocate_quietly(api, link.conn, this->statementName);
                 }
                 this->connectionLink.reset();
             }

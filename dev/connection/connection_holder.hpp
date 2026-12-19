@@ -89,6 +89,7 @@ namespace psql_orm {
                 this->conn = handle;
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
+                this->connectionLink->statements_to_close.clear();
                 this->check_server_settings();
                 return true;
             }
@@ -108,6 +109,7 @@ namespace psql_orm {
                 }
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
+                this->connectionLink->statements_to_close.clear();
                 this->check_server_settings();
             }
 
@@ -115,9 +117,27 @@ namespace psql_orm {
                 if (this->conn) {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
+                        this->connectionLink->statements_to_close.clear();
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
+            }
+
+            /**
+             *  `DEALLOCATE` of the statements destroyed in an aborted transaction (connection_link), once the
+             *  transaction is over: after `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`.
+             */
+            void close_pending_statements() noexcept {
+                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty()) {
+                    return;
+                }
+                if (this->libpqApi.PQtransactionStatus(this->conn) == PQTRANS_INERROR) {
+                    return;
+                }
+                for (const std::string &name: this->connectionLink->statements_to_close) {
+                    deallocate_quietly(this->libpqApi, this->conn, name);
+                }
+                this->connectionLink->statements_to_close.clear();
             }
 
             /**

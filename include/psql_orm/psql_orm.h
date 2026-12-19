@@ -395,6 +395,8 @@ struct libpq_api {
                                 const int *paramLengths,
                                 const int *paramFormats,
                                 int resultFormat);
+    //  libpq 17 (LIBPQ_HAS_CLOSE_PREPARED, D3); nullptr with an older libpq, which closes with `DEALLOCATE`
+    PGresult* (*PQclosePrepared)(PGconn *conn, const char *stmtName);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -423,6 +425,11 @@ PQexec(::PQexec),
 PQexecParams(::PQexecParams),
 PQprepare(::PQprepare),
 PQexecPrepared(::PQexecPrepared),
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+PQclosePrepared(::PQclosePrepared),
+#else
+PQclosePrepared(nullptr),
+#endif
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
@@ -846,6 +853,34 @@ namespace psql_orm {
 #include <vector>  //  std::vector
 
 
+// #include "statement_serializer/quote_identifier.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
+         *  identifier psql_orm writes goes through it.
+         */
+        inline std::string quote_identifier(std::string_view identifier) {
+            std::string result;
+            result.reserve(identifier.size() + 2);
+            result.push_back('"');
+            for (const char character : identifier) {
+                if (character == '"') {
+                    result.push_back('"');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
+        }
+    }
+}
+
 // #include "executor/parameters.hpp"
 
 #include <string>  //  std::string, std::to_string
@@ -1088,6 +1123,18 @@ namespace psql_orm {
                 return this->check(handle, expectedStatus);
             }
 
+            /**
+             *  Closes the statement `name` of the session (D13): PQclosePrepared with libpq 17, `DEALLOCATE "name"`
+             *  with an older libpq.
+             */
+            void close_prepared(const std::string &name) const {
+                if (this->libpqApi.PQclosePrepared) {
+                    this->check(this->libpqApi.PQclosePrepared(this->conn, name.c_str()), PGRES_COMMAND_OK);
+                } else {
+                    this->execute("DEALLOCATE " + quote_identifier(name), PGRES_COMMAND_OK);
+                }
+            }
+
         private:
             /**
              *  The arrays libpq takes for the values of parameters: a pointer to each value (nullptr for NULL), its
@@ -1157,6 +1204,8 @@ namespace psql_orm {
 // #include "connection/connection_link.hpp"
 
 #include <cstdint>  //  std::uint64_t
+#include <string>  //  std::string
+#include <vector>  //  std::vector
 
 
 namespace psql_orm {
@@ -1175,7 +1224,25 @@ namespace psql_orm {
 
             //  the statements prepared so far, for the names psql_orm_1, psql_orm_2, ...
             std::uint64_t statements_count = 0;
+
+            //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
+            //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
+            std::vector<std::string> statements_to_close;
         };
+
+        /**
+         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         */
+        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+            try {
+                const std::string sql = "DEALLOCATE " + quote_identifier(name);
+                PGresult *handle = api.PQexec(conn, sql.c_str());
+                if (handle) {
+                    api.PQclear(handle);
+                }
+            } catch (...) {
+            }
+        }
     }
 }
 
@@ -1253,6 +1320,7 @@ namespace psql_orm {
                 this->conn = handle;
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
+                this->connectionLink->statements_to_close.clear();
                 this->check_server_settings();
                 return true;
             }
@@ -1272,6 +1340,7 @@ namespace psql_orm {
                 }
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
+                this->connectionLink->statements_to_close.clear();
                 this->check_server_settings();
             }
 
@@ -1279,9 +1348,27 @@ namespace psql_orm {
                 if (this->conn) {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
+                        this->connectionLink->statements_to_close.clear();
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
+            }
+
+            /**
+             *  `DEALLOCATE` of the statements destroyed in an aborted transaction (connection_link), once the
+             *  transaction is over: after `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`.
+             */
+            void close_pending_statements() noexcept {
+                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty()) {
+                    return;
+                }
+                if (this->libpqApi.PQtransactionStatus(this->conn) == PQTRANS_INERROR) {
+                    return;
+                }
+                for (const std::string &name: this->connectionLink->statements_to_close) {
+                    deallocate_quietly(this->libpqApi, this->conn, name);
+                }
+                this->connectionLink->statements_to_close.clear();
             }
 
             /**
@@ -1340,34 +1427,6 @@ namespace psql_orm {
             PGconn *conn = nullptr;
             std::shared_ptr<connection_link> connectionLink;
         };
-    }
-}
-
-// #include "statement_serializer/quote_identifier.hpp"
-
-#include <string>  //  std::string
-#include <string_view>  //  std::string_view
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
-         *  identifier psql_orm writes goes through it.
-         */
-        inline std::string quote_identifier(std::string_view identifier) {
-            std::string result;
-            result.reserve(identifier.size() + 2);
-            result.push_back('"');
-            for (const char character : identifier) {
-                if (character == '"') {
-                    result.push_back('"');
-                }
-                result.push_back(character);
-            }
-            result.push_back('"');
-            return result;
-        }
     }
 }
 
@@ -1644,7 +1703,8 @@ namespace psql_orm {
             }
             
             /**
-             *  The executor of the connection, connecting first if there is no connection yet.
+             *  The executor of the connection, connecting first if there is no connection yet and closing the
+             *  statements left to close by an aborted transaction once it is over.
              */
             executor get_executor();
             
@@ -1739,6 +1799,7 @@ namespace psql_orm {
 
         inline executor storage_base::get_executor() {
             this->open_connection();
+            this->connection.close_pending_statements();
             return this->connection.get_executor();
         }
 
@@ -4348,9 +4409,9 @@ namespace psql_orm {
         /**
          *  A statement prepared by storage.prepare(...) on the connection of the storage (D13): the statement `S`
          *  itself, whose values get<N>(statement) changes, and its name in the session, `psql_orm_<n>`. Run it with
-         *  storage.execute(statement). It is closed with `DEALLOCATE` when the object is destroyed; after a
-         *  reconnect of the storage it is prepared again on its next use. Movable, not copyable, like the statement
-         *  of the server it names.
+         *  storage.execute(statement). It is closed (PQclosePrepared or `DEALLOCATE`) when the object is destroyed;
+         *  after a reconnect of the storage it is prepared again on its next use. Movable, not copyable, like the
+         *  statement of the server it names.
          */
         template<class S>
         class prepared_statement_t {
@@ -4415,18 +4476,30 @@ namespace psql_orm {
             friend struct storage_t;
 
             /**
-             *  `DEALLOCATE` in the session the statement was prepared in, if it is still open; an error is not
-             *  reported, the server drops the statement with the session anyway.
+             *  Closes the statement in the session it was prepared in, if it is still open: PQclosePrepared with
+             *  libpq 17, which the server takes in an aborted transaction too, `DEALLOCATE` with an older libpq. The
+             *  server refuses `DEALLOCATE` in an aborted transaction: there the name is left to the storage, which
+             *  sends it on its next operation after the transaction (connection_link::statements_to_close). An
+             *  error is not reported, the server drops the statement with the session anyway.
              */
             void close() noexcept {
                 if (!this->is_prepared_in_session()) {
                     return;
                 }
-                const libpq_api &api = *this->connectionLink->api;
-                const std::string sql = "DEALLOCATE " + quote_identifier(this->statementName);
-                PGresult *handle = api.PQexec(this->connectionLink->conn, sql.c_str());
-                if (handle) {
-                    api.PQclear(handle);
+                connection_link &link = *this->connectionLink;
+                const libpq_api &api = *link.api;
+                if (api.PQclosePrepared) {
+                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
+                    if (handle) {
+                        api.PQclear(handle);
+                    }
+                } else if (api.PQtransactionStatus(link.conn) == PQTRANS_INERROR) {
+                    try {
+                        link.statements_to_close.push_back(this->statementName);
+                    } catch (...) {
+                    }
+                } else {
+                    deallocate_quietly(api, link.conn, this->statementName);
                 }
                 this->connectionLink.reset();
             }
@@ -7553,8 +7626,8 @@ namespace psql_orm {
              *  `PQexecPrepared` of a statement of prepare(...) with its values as they are now. A statement prepared
              *  in an earlier session (before reset(), or before the connection was closed and opened again) is
              *  prepared again first; so is one whose SQL changed with its values, a list of `in(std::vector)` of
-             *  another length: `DEALLOCATE` and `PQprepare` under the same name. A statement of another storage
-             *  throws std::system_error(orm_error_code::statement_of_another_storage).
+             *  another length: closed (PQclosePrepared or `DEALLOCATE`) and prepared under the same name. A statement
+             *  of another storage throws std::system_error(orm_error_code::statement_of_another_storage).
              */
             template<class S>
             auto execute(prepared_statement_t<S> &statement) {
@@ -7573,9 +7646,9 @@ namespace psql_orm {
                 }
                 if (statement.preparedSession != link->session || sql != statement.statementSql) {
                     if (statement.is_prepared_in_session()) {
-                        queries.execute("DEALLOCATE " + quote_identifier(statement.statementName), PGRES_COMMAND_OK);
+                        queries.close_prepared(statement.statementName);
                     }
-                    //  not prepared until PQprepare succeeds: the destructor does not DEALLOCATE a missing statement
+                    //  not prepared until PQprepare succeeds: the destructor does not close a missing statement
                     statement.preparedSession = 0;
                     queries.prepare(statement.statementName, sql, values);
                     statement.statementSql = std::move(sql);

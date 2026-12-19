@@ -144,7 +144,8 @@ namespace psql_orm {
             }
             
             /**
-             *  The executor of the connection, connecting first if there is no connection yet.
+             *  The executor of the connection, connecting first if there is no connection yet and closing the
+             *  statements left to close by an aborted transaction once it is over.
              */
             executor get_executor();
             
@@ -239,6 +240,7 @@ namespace psql_orm {
 
         inline executor storage_base::get_executor() {
             this->open_connection();
+            this->connection.close_pending_statements();
             return this->connection.get_executor();
         }
 

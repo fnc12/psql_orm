@@ -7,6 +7,7 @@
 #include "../libpq_api.hpp"
 #include "../errors/connection_error.hpp"
 #include "../errors/pg_error.hpp"
+#include "../statement_serializer/quote_identifier.hpp"
 #include "parameters.hpp"
 #include "result.hpp"
 
@@ -80,6 +81,18 @@ namespace psql_orm {
                                                                  bound.formats.data(),
                                                                  1);
                 return this->check(handle, expectedStatus);
+            }
+
+            /**
+             *  Closes the statement `name` of the session (D13): PQclosePrepared with libpq 17, `DEALLOCATE "name"`
+             *  with an older libpq.
+             */
+            void close_prepared(const std::string &name) const {
+                if (this->libpqApi.PQclosePrepared) {
+                    this->check(this->libpqApi.PQclosePrepared(this->conn, name.c_str()), PGRES_COMMAND_OK);
+                } else {
+                    this->execute("DEALLOCATE " + quote_identifier(name), PGRES_COMMAND_OK);
+                }
             }
 
         private:
