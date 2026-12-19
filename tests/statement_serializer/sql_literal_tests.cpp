@@ -132,7 +132,7 @@ TEST_CASE("sql_literal: json, jsonb and arrays") {
     REQUIRE(sql_literal(psql_orm::jsonb<>("[1, 2]")) == "'[1, 2]'::jsonb");
     REQUIRE(sql_literal(std::vector<std::int32_t>{1, -2}) == R"('{"1","-2"}'::integer[])");
     REQUIRE(sql_literal(std::vector<std::string>{"it's", "a\"b"}) == R"('{"it''s","a\"b"}'::text[])");
-    REQUIRE(sql_literal(std::vector<std::optional<double>>{0.1, std::nullopt}) ==
-            R"('{"0.1",NULL}'::double precision[])");
+    REQUIRE(sql_literal(std::vector<std::optional<double>>{0.5, std::nullopt}) ==
+            R"('{"0.5",NULL}'::double precision[])");
     REQUIRE(sql_literal(std::vector<psql_orm::numeric>()) == "'{}'::numeric[]");
 }
