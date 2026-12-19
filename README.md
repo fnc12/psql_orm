@@ -498,11 +498,12 @@ cmake --build build -j1
 ctest --test-dir build --output-on-failure
 ```
 
-ctest runs four tests:
+The tests ctest runs:
 
 | Test | What it checks | Needs |
 | --- | --- | --- |
 | `amalgamation_up_to_date` | `include/psql_orm/psql_orm.h` is what `scripts/amalgamate.py` generates | Python 3 |
+| `api_map` | every public name of the header has its row in `docs/api-map.md`; the tests of `scripts/check_api_map.py` | Python 3 |
 | `header_check` | the amalgamated header compiles alone and its storage reports a failed connection | — |
 | `unit` | Catch2 tests that need no server, libpq replaced through `libpq_api` by `tests/mocks/LibpqFake` | Catch2 3 (fetched if not installed) |
 | `integration` | Catch2 tests tagged `[integration]`, against a real server | PostgreSQL |
@@ -517,6 +518,15 @@ export PSQL_ORM_TEST_CONNINFO="host=localhost user=postgres password=psql_orm db
 ```
 
 Without a server, run `ctest --test-dir build -LE integration`.
+
+psql_orm repeats the contract of sqlite_orm: every public name has a row in `docs/api-map.md` with the name and the
+file of sqlite_orm `dev`, or is a new name with the date and the approval of the owner. A new public name comes with
+its row; the check against a checkout of sqlite_orm:
+
+```sh
+git clone --branch dev https://github.com/fnc12/sqlite_orm ../sqlite_orm
+python3 scripts/check_api_map.py --sqlite-orm ../sqlite_orm
+```
 
 CI (`.github/workflows/ci.yml`) builds every pull request with the compilers of D1 (the minimums, the minimums of the
 asynchronous part and current versions) on Linux, macOS and Windows, and runs the integration tests against the oldest

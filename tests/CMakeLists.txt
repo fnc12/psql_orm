@@ -2,6 +2,9 @@ find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     add_test(NAME amalgamation_up_to_date
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/amalgamate.py --check)
+    # the script of docs/api-map.md and the names of the map; the files of sqlite_orm are checked by CI
+    add_test(NAME api_map
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_check_api_map.py)
 endif()
 
 if(PSQL_ORM_BUILD_HEADER_CHECK)
