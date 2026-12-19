@@ -13,7 +13,7 @@ namespace psql_orm {
          *  `name(arguments...)`, a call of a function of the server.
          */
         template<class ...Args>
-        struct function_call_t : expression_tag {
+        struct function_call_t : expression_tag, condition_methods<function_call_t<Args...>> {
             using arguments_type = std::tuple<Args...>;
 
             explicit function_call_t(std::string_view name, Args ...arguments) :

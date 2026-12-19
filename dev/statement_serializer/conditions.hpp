@@ -1,0 +1,99 @@
+#pragma once
+
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::decay_t, std::is_same
+
+#include "../executor/parameters.hpp"
+#include "../statements/conditions.hpp"
+#include "../tuple_helper.hpp"
+#include "query_expression.hpp"
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class Tables, class E>
+        std::string serialize_order_by_term(const Tables &tables, const order_by_t<E> &term, parameters &values) {
+            std::string result = serialize_query_expression(tables, term.expression, values, false);
+            if (!term.direction.empty()) {
+                result += " " + std::string(term.direction);
+            }
+            if (!term.nulls.empty()) {
+                result += " " + std::string(term.nulls);
+            }
+            return result;
+        }
+
+        template<class Tables, class E>
+        std::string serialize_order_by(const Tables &tables, const order_by_t<E> &term, parameters &values) {
+            return serialize_order_by_term(tables, term, values);
+        }
+
+        template<class Tables, class ...Os>
+        std::string serialize_order_by(const Tables &tables, const multi_order_by_t<Os...> &terms,
+                                       parameters &values) {
+            std::string result;
+            iterate_tuple(terms.terms, [&tables, &values, &result](auto &term) {
+                if (!result.empty()) {
+                    result += ", ";
+                }
+                result += serialize_order_by_term(tables, term, values);
+            });
+            return result;
+        }
+
+        template<class Tuple>
+        struct tuple_conditions_check;
+
+        template<class ...Cs>
+        struct tuple_conditions_check<std::tuple<Cs...>> : conditions_check<std::decay_t<Cs>...> {};
+
+        /**
+         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m` of a tuple of conditions, in this order whatever the order
+         *  of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
+         */
+        template<class Tables, class Conditions>
+        std::string serialize_conditions(const Tables &tables, const Conditions &conditions, parameters &values) {
+            using check = tuple_conditions_check<Conditions>;
+            static_assert(check::all_conditions,
+                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...) or "
+                          "offset(...)");
+            static_assert(check::wheres <= 1, "one where(...): join the conditions with && or ||");
+            static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
+            static_assert(check::limits <= 1, "one limit(...)");
+            static_assert(check::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+
+            std::string result;
+            iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::wheres > 0) {
+                    result += " WHERE " + serialize_query_expression(tables, condition.expression, values, false);
+                }
+            });
+            iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::orders > 0) {
+                    result += " ORDER BY " + serialize_order_by(tables, condition, values);
+                }
+            });
+            iterate_tuple(conditions, [&values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::limits > 0) {
+                    values.add(condition.count);
+                    result += " LIMIT " + parameter_placeholder(values.size());
+                }
+            });
+            iterate_tuple(conditions, [&values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (std::is_same<C, limit_offset_t>::value) {
+                    values.add(condition.offset);
+                    result += " OFFSET " + parameter_placeholder(values.size());
+                } else if constexpr (std::is_same<C, offset_t>::value) {
+                    values.add(condition.count);
+                    result += " OFFSET " + parameter_placeholder(values.size());
+                }
+            });
+            return result;
+        }
+    }
+}

@@ -1,7 +1,9 @@
 #include <catch2/catch_all.hpp>
 
+#include <cstdint>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include "LibpqFake.hpp"
 #include "psql_orm.hpp"
@@ -129,4 +131,31 @@ TEST_CASE("create_table: a member pointer that is not a column throws column_not
                                columnNotFound("no table of its class: "
                                               "Member pointer is not mapped to a column of any table"));
     }
+}
+
+TEST_CASE("create_table: IN, BETWEEN and LIKE in checks, their constants literals") {
+    struct Task {
+        int32_t id = 0;
+        std::string state;
+        int32_t priority = 0;
+    };
+    auto storage = make_storage("dbname=app",
+                                LibpqFake::make(),
+                                make_table<Task>("tasks",
+                                                 make_column("id", &Task::id, primary_key()),
+                                                 make_column("state",
+                                                             &Task::state,
+                                                             check(c(&Task::state).in({"new", "it's done"}))),
+                                                 make_column("priority",
+                                                             &Task::priority,
+                                                             check(c(&Task::priority).between(1, 5))),
+                                                 check(not_like(&Task::state, "%\\%") &&
+                                                       not_in(&Task::id, -1, c(&Task::priority)) &&
+                                                       in(&Task::id, std::vector<int32_t>{}))));
+    REQUIRE(createTableSql<Task>(storage) ==
+            "CREATE TABLE \"tasks\" ("
+            "\"id\" integer NOT NULL PRIMARY KEY, "
+            "\"state\" text NOT NULL CHECK (\"state\" IN ('new', 'it''s done')), "
+            "\"priority\" integer NOT NULL CHECK (\"priority\" BETWEEN 1 AND 5), "
+            "CHECK (((\"state\" NOT LIKE '%\\%') AND (\"id\" NOT IN ((-1), \"priority\"))) AND FALSE))");
 }

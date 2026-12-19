@@ -4,12 +4,13 @@
 #include <iterator>  //  std::make_move_iterator
 #include <map>  //  std::map
 #include <optional>  //  std::optional, std::nullopt
-#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
+#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
 #include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
+#include <utility>  //  std::index_sequence, std::make_index_sequence
 
 #include "storage_base.hpp"
 #include "errors/orm_error_code.hpp"
@@ -21,6 +22,8 @@
 #include "schema/constraints.hpp"
 #include "statements/on_conflict.hpp"
 #include "statements/returning.hpp"
+#include "statements/conditions.hpp"
+#include "statement_serializer/conditions.hpp"
 #include "statement_serializer/create_table.hpp"
 #include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
@@ -69,36 +72,46 @@ namespace psql_orm {
             storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
             storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
-            template<class O>
-            void remove_all() {
+            /**
+             *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
+             *  `remove_all<User>(where(c(&User::visits) == 0), returning(&User::email))`, returns those columns of
+             *  each deleted row, in the order the server deleted them.
+             */
+            template<class O, class ...Args>
+            auto remove_all(const Args &...args) {
                 auto &table = find_table_by_object<O>(this->tables);
+                constexpr bool withReturning = last_is_returning<Args...>::value;
+                const auto arguments = std::forward_as_tuple(args...);
+                const auto conditions =
+                    first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
+                static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
+                              "remove_all takes where(...), then returning(...): DELETE of PostgreSQL has no ORDER BY, "
+                              "LIMIT or OFFSET");
                 
-                const std::string sql = "DELETE FROM " + quote_identifier(table.name);
-                this->get_executor().execute(sql, parameters(), PGRES_COMMAND_OK);
+                parameters values;
+                std::string sql = "DELETE FROM " + quote_identifier(table.name) +
+                                  serialize_conditions(this->tables, conditions, values);
+                if constexpr (withReturning) {
+                    return this->execute_returning_all(table, std::move(sql), values,
+                                                       std::get<sizeof...(Args) - 1>(arguments));
+                } else {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                }
             }
             
             /**
-             *  Deletes every row and returns the columns of `returned` of each, in the order the server deleted them.
+             *  The objects of the rows that match the conditions: `where(...)`, `order_by(...)` or
+             *  `multi_order_by(...)`, `limit(...)`, `offset(...)`, each at most once, in any order; every row
+             *  without them.
              */
-            template<class O, class ...Ms>
-            std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
-            remove_all(const returning_t<Ms...> &returned) {
-                auto &table = find_table_by_object<O>(this->tables);
-                check_returning<O, Ms...>();
-                
-                std::vector<std::string> names;
-                const std::string sql = "DELETE FROM " + quote_identifier(table.name) +
-                                        returning_sql(table, returned, names);
-                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
-                return read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names);
-            }
-            
-            template<class O>
-            std::vector<O> get_all() {
+            template<class O, class ...Conditions>
+            std::vector<O> get_all(const Conditions &...conditions) {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name);
-                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
+                parameters values;
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                                        serialize_conditions(this->tables, std::forward_as_tuple(conditions...), values);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
                 check_columns(table, queryResult);
                 const int rowsCount = queryResult.rows_count();
                 std::vector<O> objects;
@@ -107,6 +120,37 @@ namespace psql_orm {
                     objects.push_back(read_object<O>(table, queryResult, row));
                 }
                 return objects;
+            }
+            
+            /**
+             *  Sets the columns of `set(...)` in the rows that match `where(...)`, in every row without it:
+             *  `update_all(set(c(&User::visits) = c(&User::visits) + 1), where(c(&User::id) == id))`. The table is
+             *  the one of the assigned columns. With `returning(...)` last, returns those columns of each updated
+             *  row, as they are after the update.
+             */
+            template<class ...As, class ...Args>
+            auto update_all(const set_t<As...> &assigns, const Args &...args) {
+                using First = std::tuple_element_t<0, std::tuple<As...>>;
+                using O = member_object_type_t<typename First::left_type::member_pointer_t>;
+                auto &table = find_table_by_object<O>(this->tables);
+                constexpr bool withReturning = last_is_returning<Args...>::value;
+                const auto arguments = std::forward_as_tuple(args...);
+                const auto conditions =
+                    first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
+                static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
+                              "update_all takes set(...), where(...), then returning(...): UPDATE of PostgreSQL has no "
+                              "ORDER BY, LIMIT or OFFSET");
+                
+                parameters values;
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
+                                  serialize_set(this->tables, table, assigns, values);
+                sql += serialize_conditions(this->tables, conditions, values);
+                if constexpr (withReturning) {
+                    return this->execute_returning_all(table, std::move(sql), values,
+                                                       std::get<sizeof...(Args) - 1>(arguments));
+                } else {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                }
             }
             
             /**
@@ -636,6 +680,29 @@ namespace psql_orm {
             static std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
             make_returned_rows(const returning_t<Ms...> &) {
                 return {};
+            }
+            
+            /**
+             *  `sql` with ` RETURNING ...` of `returned`, for a statement that writes any number of rows.
+             */
+            template<class Table, class ...Ms>
+            std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            execute_returning_all(const Table &table,
+                                  std::string sql,
+                                  const parameters &values,
+                                  const returning_t<Ms...> &returned) {
+                std::vector<std::string> names;
+                sql += returning_sql(table, returned, names);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                return read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names);
+            }
+            
+            /**
+             *  References to the first elements of `arguments`, those before returning(...).
+             */
+            template<class Tuple, std::size_t ...Is>
+            static auto first_arguments(const Tuple &arguments, std::index_sequence<Is...>) {
+                return std::forward_as_tuple(std::get<Is>(arguments)...);
             }
             
             template<class Row>

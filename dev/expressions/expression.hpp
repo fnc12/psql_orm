@@ -1,9 +1,12 @@
 #pragma once
 
+#include <initializer_list>  //  std::initializer_list
 #include <string>  //  std::string
 #include <string_view>  //  std::string_view
-#include <type_traits>  //  std::is_base_of, std::is_member_object_pointer, std::is_convertible, std::decay_t
+#include <type_traits>  //  std::is_base_of, std::is_member_object_pointer, std::is_convertible, std::decay_t,
+                        //  std::conditional_t
 #include <utility>  //  std::move, std::declval
+#include <vector>  //  std::vector
 
 namespace psql_orm {
     namespace internal {
@@ -36,12 +39,138 @@ namespace psql_orm {
         template<class T>
         using operand_t = decltype(make_operand(std::declval<std::decay_t<T>>()));
 
+        template<class L, class R>
+        struct binary_operator_t;
+
+        template<class E>
+        struct postfix_operator_t;
+
+        template<class E, class ...Vs>
+        struct in_t;
+
+        template<class E, class T>
+        struct in_values_t;
+
+        template<class E, class Low, class High>
+        struct between_t;
+
+        /**
+         *  The type a constant of a list is kept as: a string as std::string, anything else as it is.
+         */
+        template<class T>
+        using list_value_t = std::conditional_t<std::is_convertible<const T &, std::string_view>::value, std::string, T>;
+
+        template<class T>
+        std::vector<list_value_t<T>> make_list_values(const std::vector<T> &values) {
+            return std::vector<list_value_t<T>>(values.begin(), values.end());
+        }
+
+        /**
+         *  The conditions written after an operand: `c(&User::email).ilike("%@example.com")`,
+         *  `lower(c(&User::name)).in("ann", "bob")`. Each makes the same node as the function of the same name.
+         */
+        template<class Self>
+        struct condition_methods {
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> like(R pattern) const {
+                return {this->self(), "LIKE", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> not_like(R pattern) const {
+                return {this->self(), "NOT LIKE", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> ilike(R pattern) const {
+                return {this->self(), "ILIKE", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> not_ilike(R pattern) const {
+                return {this->self(), "NOT ILIKE", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> regex_match(R pattern) const {
+                return {this->self(), "~", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> iregex_match(R pattern) const {
+                return {this->self(), "~*", make_operand(std::move(pattern))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> is_distinct_from(R rhs) const {
+                return {this->self(), "IS DISTINCT FROM", make_operand(std::move(rhs))};
+            }
+
+            template<class R>
+            binary_operator_t<Self, operand_t<R>> is_not_distinct_from(R rhs) const {
+                return {this->self(), "IS NOT DISTINCT FROM", make_operand(std::move(rhs))};
+            }
+
+            postfix_operator_t<Self> is_null() const {
+                return {this->self(), "IS NULL"};
+            }
+
+            postfix_operator_t<Self> is_not_null() const {
+                return {this->self(), "IS NOT NULL"};
+            }
+
+            template<class T>
+            in_values_t<Self, list_value_t<T>> in(const std::vector<T> &values) const {
+                return {this->self(), make_list_values(values), false};
+            }
+
+            template<class T>
+            in_values_t<Self, list_value_t<T>> in(std::initializer_list<T> values) const {
+                return {this->self(), make_list_values(std::vector<T>(values)), false};
+            }
+
+            template<class V, class ...Vs>
+            in_t<Self, operand_t<V>, operand_t<Vs>...> in(V value, Vs ...values) const {
+                return {this->self(), false, make_operand(std::move(value)), make_operand(std::move(values))...};
+            }
+
+            template<class T>
+            in_values_t<Self, list_value_t<T>> not_in(const std::vector<T> &values) const {
+                return {this->self(), make_list_values(values), true};
+            }
+
+            template<class T>
+            in_values_t<Self, list_value_t<T>> not_in(std::initializer_list<T> values) const {
+                return {this->self(), make_list_values(std::vector<T>(values)), true};
+            }
+
+            template<class V, class ...Vs>
+            in_t<Self, operand_t<V>, operand_t<Vs>...> not_in(V value, Vs ...values) const {
+                return {this->self(), true, make_operand(std::move(value)), make_operand(std::move(values))...};
+            }
+
+            template<class Low, class High>
+            between_t<Self, operand_t<Low>, operand_t<High>> between(Low low, High high) const {
+                return {this->self(), false, make_operand(std::move(low)), make_operand(std::move(high))};
+            }
+
+            template<class Low, class High>
+            between_t<Self, operand_t<Low>, operand_t<High>> not_between(Low low, High high) const {
+                return {this->self(), true, make_operand(std::move(low)), make_operand(std::move(high))};
+            }
+
+          private:
+            const Self &self() const {
+                return static_cast<const Self &>(*this);
+            }
+        };
+
         /**
          *  A column named by its member pointer: `c(&User::email)`. Assigning to it makes `column = value` of
          *  `SET`; a column pointer is never assigned itself.
          */
         template<class M>
-        struct column_pointer_t : expression_tag {
+        struct column_pointer_t : expression_tag, condition_methods<column_pointer_t<M>> {
             using member_pointer_t = M;
 
             explicit column_pointer_t(M memberPointer) : member_pointer(memberPointer) {}
