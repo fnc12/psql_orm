@@ -8,7 +8,8 @@ structs. It talks to the server through libpq. Site: [psqlorm.org](https://psqlo
 one feature at a time in the order of its section 11. What works today is the 2023 core: `make_storage`,
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
 `end`, with the connection and errors of item 2, the parameters and types of item 3, the schema of item 4,
-`sync_schema` of item 5 and the writes of item 6: `insert ... RETURNING`, `insert_range`, `upsert` and `returning(...)`
+`sync_schema` of item 5, the writes of item 6: `insert ... RETURNING`, `insert_range`, `upsert` and `returning(...)`,
+and the conditions of item 7: `get_all`, `remove_all` and `update_all` with `where`, `order_by`, `limit` and `offset`
 (below).
 
 ```cpp
@@ -203,7 +204,8 @@ std::tuple<int64_t, std::string> row = storage.insert(user, returning(&User::id,
 | `insert_range(first, last, returning(...))` | `std::vector` of rows |
 | `update(object, returning(...))` | `std::optional`: `std::nullopt` if no row has the key |
 | `remove<O>(ids..., returning(...))` | `std::optional`: `std::nullopt` if no row has the key |
-| `remove_all<O>(returning(...))` | `std::vector` of the deleted rows |
+| `remove_all<O>([where(...),] returning(...))` | `std::vector` of the deleted rows |
+| `update_all(set(...), [where(...),] returning(...))` | `std::vector` of the updated rows, as they are after it |
 | `upsert(object, conflict, returning(...))` | `std::optional`: `std::nullopt` if nothing was written |
 
 `insert_range(first, last)` inserts a range with one multi-row `INSERT ... VALUES (...), (...)`; an empty range sends
@@ -229,6 +231,47 @@ The target is the columns of a unique index or constraint, a constraint by name,
 In `set(...)` and `where(...)` a column such as `c(&Tag::uses)` is the existing row, qualified with its table, and
 `excluded(&Tag::uses)` the row proposed for insertion; constants go as parameters. As in `insert`, identity and
 generated columns are not sent, so a conflict on an identity key cannot happen.
+
+## Conditions
+
+`get_all` takes `where(...)`, `order_by(...)` or `multi_order_by(...)`, `limit(...)` and `offset(...)`, each at most
+once and in any order; the SQL always has them in the order `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`. `remove_all` and
+`update_all` take `where(...)` only, as `DELETE` and `UPDATE` of PostgreSQL have no `ORDER BY` or `LIMIT`; without it
+they write every row. Every constant is a parameter, the limit and the offset included.
+
+```cpp
+auto page = storage.get_all<User>(where(c(&User::email).ilike("%@example.com") && c(&User::visits) > 0),
+                                  order_by(&User::id).desc(), limit(20, offset(40)));
+// SELECT ... FROM "users" WHERE ("users"."email" ILIKE $1) AND ("users"."visits" > $2)
+//     ORDER BY "users"."id" DESC LIMIT $3 OFFSET $4
+storage.get_all<User>(multi_order_by(order_by(&User::name).nulls_last(), order_by(&User::id)), offset(10));
+storage.update_all(set(c(&User::visits) = c(&User::visits) + 1), where(in(&User::id, ids)));
+storage.remove_all<User>(where(c(&User::lastSeen).is_null()));
+```
+
+| Expression | SQL |
+| --- | --- |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | `=`, `<>`, `<`, `<=`, `>`, `>=` |
+| `&&`, `\|\|`, `!` | `AND`, `OR`, `NOT` |
+| `+`, `-`, `*`, `/`, `%`, unary `-` | the same |
+| `conc(a, b)` | `a \|\| b` (the `\|\|` of C++ is `OR`) |
+| `is_null(a)`, `is_not_null(a)` | `IS NULL`, `IS NOT NULL` |
+| `is_distinct_from(a, b)`, `is_not_distinct_from(a, b)` | `IS [NOT] DISTINCT FROM`: NULL compared as a value |
+| `in(a, std::vector<T>)`, `in(a, {1, 2})`, `not_in(...)` | `[NOT] IN ($1, $2)`: a parameter per element; an empty list is `FALSE` (`TRUE` for `not_in`) |
+| `in(a, x, c(&T::b))` | `IN ($1, "t"."b")`: operands as written |
+| `between(a, low, high)`, `not_between(...)` | `[NOT] BETWEEN low AND high` |
+| `like(a, p)`, `not_like`, `ilike`, `not_ilike` | `[NOT] LIKE`, `[NOT] ILIKE` |
+| `regex_match(a, p)`, `iregex_match(a, p)` | `~`, `~*` (POSIX regular expressions) |
+
+Each function of two or more arguments is a method of a column and of an expression as well:
+`c(&User::email).ilike("%@example.com")`, `lower(c(&User::name)).in("ann", "bob")`, `(c(&User::visits) * 2).between(1,
+10)`, `c(&User::name).is_null()`. A column is qualified with its table, `"users"."email"`; operators nest in
+parentheses, so the precedence of the server never regroups them. The same expressions in `check(...)` of the schema
+write their constants as literals (D7): `check(c(&Task::state).in({"new", "done"}))` is `CHECK ("state" IN ('new',
+'done'))`.
+
+`order_by(expression)` sorts ascending; `.asc()`, `.desc()`, `.nulls_first()` and `.nulls_last()` make it explicit
+(by default PostgreSQL puts NULL after every value when ascending and before when descending).
 
 ## Requirements
 
