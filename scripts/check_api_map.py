@@ -8,9 +8,11 @@ map. It fails when
 
   * a public name has no row in the map;
   * a row names something that is not in the public API (the map does not keep names that are gone);
-  * the file of sqlite_orm in a row does not exist, or the name of sqlite_orm is not written in that file;
+  * the file of sqlite_orm in a row does not exist, or it does not declare the name of sqlite_orm (a mention in a
+    comment, a string, a call or a qualifier is not a declaration);
   * a new name has no date or no reference to the approval;
-  * a row waits for the owner (`pending`) with a date after the day the map was made;
+  * a row waits for the owner (`pending`) and its name is not one of WAITING_NAMES, the names of the day the map was
+    made, or its date is after that day: the list only shrinks;
   * a name has two rows.
 The rows that wait for the owner and the classes named differently from sqlite_orm are printed on every run.
 
@@ -22,6 +24,7 @@ The public API is
     prepared statement, the methods of a column pointer and so on) and their public member functions. Such a class is
     listed in the section "Classes of internal the user works with" of the map; then it and every public member
     function of it need their own rows. Their member types are details of the implementation and are not listed.
+Data members of classes are not names of the API, and so neither are their static constexpr data members.
 Constructors, destructors, operators, friends and specializations of std:: are not names of their own and are not
 listed. Overloads share one row: the map is about names, the signatures are in the code.
 
@@ -383,6 +386,38 @@ NEW = re.compile(r"^new, (\d{4}-\d{2}-\d{2}), (\S.*)$")
 PENDING = re.compile(r"^pending, (\d{4}-\d{2}-\d{2}), (\S.*)$")
 # the day the map was made: the names of the code of that day that wait for the owner; no later ones
 GATE_DATE = "2026-12-19"
+# the names of that day that wait for the owner: a name leaves the list when the owner approves it (the row becomes
+# `new`) or it leaves the code; no name joins it, whatever date its row carries
+WAITING_NAMES = frozenset({
+    "get_sqlstate_category",
+    "internal::condition_methods::between",
+    "internal::condition_methods::iregex_match",
+    "internal::condition_methods::is_distinct_from",
+    "internal::condition_methods::is_not_distinct_from",
+    "internal::condition_methods::is_not_null",
+    "internal::condition_methods::is_null",
+    "internal::condition_methods::like",
+    "internal::condition_methods::not_between",
+    "internal::condition_methods::not_ilike",
+    "internal::condition_methods::not_like",
+    "internal::condition_methods::regex_match",
+    "internal::on_conflict_t::where",
+    "internal::prepared_statement_t::name",
+    "internal::transaction_guard_t::is_active",
+    "iregex_match",
+    "not_between",
+    "not_ilike",
+    "not_like",
+    "numeric::is_infinite",
+    "numeric::is_nan",
+    "numeric::str",
+    "on_constraint",
+    "pg_error_fields",
+    "regex_match",
+    "uuid::bytes",
+    "uuid::bytes_type",
+    "uuid::str",
+})
 CLASS_ITEM = re.compile(r"^- `([^`]+)`")
 CLASSES_HEADING = "## Classes of internal the user works with"
 
@@ -456,9 +491,73 @@ def public_api(declarations, classes):
     return api
 
 
-def word_in(name, text):
+# the words after which a name followed by ( or = is used, not declared: return f(x); throw e(x); a = new b(x)
+NOT_TYPES = {"return", "co_return", "co_yield", "throw", "new", "delete", "else", "case", "do", "sizeof", "alignof",
+             "decltype", "noexcept", "typeid", "and", "or", "not", "if", "while", "for", "switch", "using", "typedef"}
+
+
+def enumerators(tokens):
+    """The indices of the tokens that name the enumerators: enum class e : int { a = 1, b };"""
+    found = set()
+    for i, (t, _) in enumerate(tokens):
+        if t != "enum":
+            continue
+        j = i + 1
+        while j < len(tokens) and tokens[j][0] not in ("{", ";"):
+            j += 1
+        if j >= len(tokens) or tokens[j][0] != "{":
+            continue
+        end = skip_balanced(tokens, j, "{", "}")
+        k = j + 1
+        while k < end - 1:
+            if IDENTIFIER.fullmatch(tokens[k][0]):
+                found.add(k)
+            # the rest of the enumerator up to the next comma of this level
+            while k < end - 1 and tokens[k][0] != ",":
+                if tokens[k][0] in "([{":
+                    k = skip_balanced(tokens, k, tokens[k][0], {"(": ")", "[": "]", "{": "}"}[tokens[k][0]])
+                else:
+                    k += 1
+            k += 1
+    return found
+
+
+def declared_in(name, text):
+    """Whether `text` declares the last word of `name`; a mention in a comment, a string or a call is not enough.
+
+    A declaration is the word after struct/class/union/enum or using (using x = ..., using base::x;), the word of a
+    function or of a variable after its type (auto x(...), std::string x(...), constexpr int x = 1, a::b x{}), an
+    out-of-class definition (void a::x(...)) or an enumerator. The word is the last one of the name, so a member
+    or a local variable of the same name in that file also counts: the check catches a name the file only mentions,
+    calls or qualifies (a::x, using a::y), not a declaration of the same word in a wrong class.
+    """
     word = bare_name(name).split("::")[-1]
-    return re.search(r"(?<![\w])" + re.escape(word) + r"(?![\w])", text) is not None
+    tokens = tokenize(text)
+    listed = enumerators(tokens)
+    for k, (t, _) in enumerate(tokens):
+        if t != word:
+            continue
+        if k in listed:
+            return True
+        following = tokens[k + 1][0] if k + 1 < len(tokens) else ""
+        if following == "::":
+            continue  # x::y names something in x
+        prev = tokens[k - 1][0] if k > 0 else ""
+        if prev in CLASS_KEYS or prev == "enum":
+            return True
+        # the start of the qualified name: a::b::x -> the token before a
+        start = k
+        while start >= 2 and tokens[start - 1][0] == "::" and IDENTIFIER.fullmatch(tokens[start - 2][0]):
+            start -= 2
+        before = tokens[start - 1][0] if start > 0 else ""
+        if before == "using":
+            return True
+        if following == "=" and k + 2 < len(tokens) and tokens[k + 2][0] == "=":
+            continue  # x == y
+        if following in ("(", "=", "{"):
+            if before in (">", "&", "&&", "*") or (IDENTIFIER.fullmatch(before) and before not in NOT_TYPES):
+                return True
+    return False
 
 
 def check(declarations, map_text, sqlite_orm, pending=None, renamed=None):
@@ -490,8 +589,9 @@ def check(declarations, map_text, sqlite_orm, pending=None, renamed=None):
         if row.status:
             waiting = PENDING.match(row.status)
             if waiting:
-                if waiting.group(1) > GATE_DATE:
-                    errors.append(f"{where}: `pending` is only for the names of {GATE_DATE}; a new name is"
+                if key not in WAITING_NAMES or waiting.group(1) > GATE_DATE:
+                    errors.append(f"{where}: `pending` is only for the names of {GATE_DATE} listed in"
+                                  " WAITING_NAMES of scripts/check_api_map.py; a new name is"
                                   " `new, YYYY-MM-DD, <where the owner approved it>`")
                 else:
                     pending.append(row)
@@ -511,9 +611,9 @@ def check(declarations, map_text, sqlite_orm, pending=None, renamed=None):
         path = sqlite_orm / row.sqlite_file
         if not path.is_file():
             errors.append(f"{where}: {row.sqlite_file} does not exist in sqlite_orm")
-        elif not word_in(row.sqlite_name, path.read_text(encoding="utf-8", errors="replace")):
-            errors.append(f"{where}: {bare_name(row.sqlite_name).split('::')[-1]} is not in {row.sqlite_file}"
-                          " of sqlite_orm")
+        elif not declared_in(row.sqlite_name, path.read_text(encoding="utf-8", errors="replace")):
+            errors.append(f"{where}: {bare_name(row.sqlite_name).split('::')[-1]} is not declared in"
+                          f" {row.sqlite_file} of sqlite_orm")
     for name, d in sorted(api.items()):
         if name not in seen:
             errors.append(f"{HEADER.relative_to(ROOT).as_posix()}:{d.line}: {name} ({d.kind}) has no row in"

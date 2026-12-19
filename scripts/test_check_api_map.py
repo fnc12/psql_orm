@@ -122,7 +122,7 @@ class Check(unittest.TestCase):
 
     def test_a_row_of_a_name_that_is_not_in_the_api(self):
         errors, _ = run_check(FULL + [STORAGE, f"| `internal::storage_t::create_table` |  |  | {NEW} |  |\n"],
-                              files={"dev/storage.h": "make_storage"})
+                              files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(len(errors), 1)
         self.assertIn("internal::storage_t::create_table: not in the public API", errors[0])
 
@@ -134,36 +134,82 @@ class Check(unittest.TestCase):
     def test_a_name_that_is_not_in_the_file_of_sqlite_orm(self):
         errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": "auto make_storages();"})
         self.assertEqual(len(errors), 1)
-        self.assertIn("make_storage is not in dev/storage.h of sqlite_orm", errors[0])
+        self.assertIn("make_storage is not declared in dev/storage.h of sqlite_orm", errors[0])
+
+    def test_a_name_the_file_of_sqlite_orm_only_mentions(self):
+        for text in ("// auto make_storage();",
+                     "/* struct make_storage {}; */",
+                     'const char *s = "auto make_storage();";',
+                     "auto storage = make_storage(\"db\");",
+                     "void f() { return internal::make_storage(1, make_storage(2)); }",
+                     "using make_storage_t = decltype(make_storage());",
+                     "using make_storage::type;",
+                     "if (make_storage == other) {}"):
+            with self.subTest(text=text):
+                errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
+                self.assertEqual(len(errors), 1)
+                self.assertIn("make_storage is not declared in dev/storage.h of sqlite_orm", errors[0])
+
+    def test_the_declarations_of_a_name(self):
+        for text in ("struct make_storage {};",
+                     "template<class T> class make_storage;",
+                     "enum class make_storage : int { a };",
+                     "enum class e { a, make_storage = 2, b };",
+                     "enum e { make_storage };",
+                     "using make_storage = int;",
+                     "using base::make_storage;",
+                     "template<class... T> auto make_storage(std::string f, T... t) -> storage_t<T...>;",
+                     "template<class O, std::enable_if_t<(sizeof(O) > 2), bool> = true>\n"
+                     "internal::storage_t<O> make_storage(O o) { return {o}; }",
+                     "const std::string &make_storage() const;",
+                     "void storage_t::make_storage() {}",
+                     "SQLITE_ORM_INLINE_VAR constexpr int make_storage = 1;",
+                     "inline constexpr internal::make_storage_t make_storage{};"):
+            with self.subTest(text=text):
+                errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
+                self.assertEqual(errors, [])
 
     def test_a_new_name_needs_a_date_and_an_approval(self):
         rows = FULL[1:] + [STORAGE, "| `libpq_api` |  |  | new |  |\n"]
-        errors, _ = run_check(rows, files={"dev/storage.h": "make_storage"})
+        errors, _ = run_check(rows, files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(len(errors), 1)
         self.assertIn("a new name is `new, YYYY-MM-DD, <where the owner approved it>`", errors[0])
 
     def test_a_row_is_either_sqlite_orm_or_new(self):
         rows = FULL[1:] + [STORAGE, f"| `libpq_api` | `libpq_api` | `dev/storage.h` | {NEW} |  |\n"]
-        errors, _ = run_check(rows, files={"dev/storage.h": "make_storage libpq_api"})
+        errors, _ = run_check(rows, files={"dev/storage.h": "auto make_storage(); struct libpq_api;"})
         self.assertEqual(len(errors), 1)
         self.assertIn("either the name and the file of sqlite_orm or the status", errors[0])
 
     def test_pending_rows_are_listed_and_only_of_the_day_of_the_map(self):
-        errors, pending = run_check(FULL[1:] + [STORAGE, "| `libpq_api` |  |  | pending, 2026-12-19, ask |  |\n"],
-                                    files={"dev/storage.h": "make_storage"})
-        self.assertEqual((errors, [row.name for row in pending]), ([], ["libpq_api"]))
-        errors, _ = run_check(FULL[1:] + [STORAGE, "| `libpq_api` |  |  | pending, 2026-12-20, ask |  |\n"],
-                              files={"dev/storage.h": "make_storage"})
+        rows = [row for row in FULL if not row.startswith("| `uuid::str`")] + [STORAGE]
+        errors, pending = run_check(rows + ["| `uuid::str` |  |  | pending, 2026-12-19, ask |  |\n"],
+                                    files={"dev/storage.h": "auto make_storage();"})
+        self.assertEqual((errors, [row.name for row in pending]), ([], ["uuid::str"]))
+        errors, _ = run_check(rows + ["| `uuid::str` |  |  | pending, 2026-12-20, ask |  |\n"],
+                              files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(len(errors), 1)
-        self.assertIn("`pending` is only for the names of 2026-12-19", errors[0])
+        self.assertIn("`pending` is only for the names of 2026-12-19 listed in WAITING_NAMES", errors[0])
+
+    def test_pending_is_closed_to_a_new_name_whatever_its_date(self):
+        errors, pending = run_check(FULL[1:] + [STORAGE, "| `libpq_api` |  |  | pending, 2026-12-01, ask |  |\n"],
+                                    files={"dev/storage.h": "auto make_storage();"})
+        self.assertEqual(pending, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("libpq_api: `pending` is only for the names of 2026-12-19 listed in WAITING_NAMES", errors[0])
+
+    def test_the_waiting_names_are_the_pending_rows_of_the_map(self):
+        rows, _, _ = check_api_map.read_map(check_api_map.MAP.read_text(encoding="utf-8"))
+        waiting = {check_api_map.bare_name(row.name) for row in rows if row.status.startswith("pending")}
+        self.assertEqual(waiting, check_api_map.WAITING_NAMES)
 
     def test_a_second_row_of_a_name(self):
-        errors, _ = run_check(FULL + [STORAGE, STORAGE], files={"dev/storage.h": "make_storage"})
+        errors, _ = run_check(FULL + [STORAGE, STORAGE], files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(len(errors), 1)
         self.assertIn("a second row of the name", errors[0])
 
     def test_a_class_of_internal_needs_rows_of_its_own_and_of_its_members(self):
-        errors, _ = run_check(FULL + [STORAGE], CLASSES, files={"dev/storage.h": "make_storage"})
+        errors, _ = run_check(FULL + [STORAGE], CLASSES, files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(sorted(e.split(": ", 1)[1] for e in errors), [
             "internal::storage_t (class) has no row in docs/api-map.md",
             "internal::storage_t::drop_table (using) has no row in docs/api-map.md",
@@ -172,7 +218,7 @@ class Check(unittest.TestCase):
 
     def test_a_listed_class_that_is_not_in_the_header(self):
         errors, _ = run_check(FULL + [STORAGE], "\n## Classes of internal the user works with\n\n- `internal::nope`\n",
-                              files={"dev/storage.h": "make_storage"})
+                              files={"dev/storage.h": "auto make_storage();"})
         self.assertEqual(len(errors), 1)
         self.assertIn("internal::nope is not a class of the header", errors[0])
 
