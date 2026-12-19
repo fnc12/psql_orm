@@ -194,9 +194,9 @@ storage.get_all<Member>(where(c(&Member::role) == Role::admin));
   it. A type of that name that is not an enum (the row type of a table, say) is `orm_error_code::type_mismatch`, and
   nothing is changed.
 - The OID of an enum is different in every database, so the storage looks up the OIDs of its enums (and of every
-  type without a fixed OID, below) when it connects, after `on_open`, and again after `sync_schema`; a type that is
-  still missing is looked up again when it is first used. A parameter of a type that is not in the database, or a
-  result column of it, is `orm_error_code::type_mismatch`.
+  type without a fixed OID, below) when it connects, after `on_open`, and again after `sync_schema`; a type still
+  missing then is looked up again when a parameter of it is sent. A parameter of a type that is not in the database,
+  or a result column of it, is `orm_error_code::type_mismatch`.
 - A value without a label, or a label from the server that the declaration does not have, is
   `orm_error_code::type_mismatch`. The labels belong to the C++ type: declaring `E` again with the same name and
   labels (a storage made again) is fine, another name or other labels are `orm_error_code::type_mismatch`, as are a
