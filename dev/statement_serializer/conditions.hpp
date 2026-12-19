@@ -42,27 +42,11 @@ namespace psql_orm {
             return result;
         }
 
-        template<class Tuple>
-        struct tuple_conditions_check;
-
-        template<class ...Cs>
-        struct tuple_conditions_check<std::tuple<Cs...>> : conditions_check<std::decay_t<Cs>...> {};
-
         /**
-         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m` of a tuple of conditions, in this order whatever the order
-         *  of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
+         *  ` WHERE ...` of the where(...) among `conditions`, empty without it; other elements are skipped.
          */
         template<class Tables, class Conditions>
-        std::string serialize_conditions(const Tables &tables, const Conditions &conditions, parameters &values) {
-            using check = tuple_conditions_check<Conditions>;
-            static_assert(check::all_conditions,
-                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...) or "
-                          "offset(...)");
-            static_assert(check::wheres <= 1, "one where(...): join the conditions with && or ||");
-            static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
-            static_assert(check::limits <= 1, "one limit(...)");
-            static_assert(check::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
-
+        std::string serialize_where(const Tables &tables, const Conditions &conditions, parameters &values) {
             std::string result;
             iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
                 using C = std::decay_t<decltype(condition)>;
@@ -70,6 +54,16 @@ namespace psql_orm {
                     result += " WHERE " + serialize_query_expression(tables, condition.expression, values, false);
                 }
             });
+            return result;
+        }
+
+        /**
+         *  ` ORDER BY ... LIMIT $n OFFSET $m` of the elements of `conditions` that are those clauses, in this order.
+         */
+        template<class Tables, class Conditions>
+        std::string serialize_order_by_limit_offset(const Tables &tables, const Conditions &conditions,
+                                                    parameters &values) {
+            std::string result;
             iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
                 using C = std::decay_t<decltype(condition)>;
                 if constexpr (condition_traits<C>::orders > 0) {
@@ -93,6 +87,33 @@ namespace psql_orm {
                     result += " OFFSET " + parameter_placeholder(values.size());
                 }
             });
+            return result;
+        }
+
+        template<class Tuple>
+        struct tuple_conditions_check;
+
+        template<class ...Cs>
+        struct tuple_conditions_check<std::tuple<Cs...>> : conditions_check<std::decay_t<Cs>...> {};
+
+        /**
+         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m` of a tuple of conditions, in this order whatever the order
+         *  of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
+         */
+        template<class Tables, class Conditions>
+        std::string serialize_conditions(const Tables &tables, const Conditions &conditions, parameters &values) {
+            using check = tuple_conditions_check<Conditions>;
+            static_assert(check::all_conditions,
+                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...) or "
+                          "offset(...)");
+            static_assert(check::wheres <= 1, "one where(...): join the conditions with && or ||");
+            static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
+            static_assert(check::limits <= 1, "one limit(...)");
+            static_assert(check::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+
+            //  one statement each: the parameters are numbered in the order of the text
+            std::string result = serialize_where(tables, conditions, values);
+            result += serialize_order_by_limit_offset(tables, conditions, values);
             return result;
         }
     }
