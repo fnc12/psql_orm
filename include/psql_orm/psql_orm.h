@@ -357,6 +357,82 @@ namespace psql_orm {
     };
 }
 
+// #include "types/json.hpp"
+
+#include <string>  //  std::string
+#include <utility>  //  std::move
+
+namespace psql_orm {
+
+    /**
+     *  A value of PostgreSQL json: the JSON text as the server keeps it, spaces, key order and duplicate keys
+     *  included. With the default `T`, std::string, the text travels as it is; for another `T` (a JSON library's
+     *  document type) specialize `psql_orm::type_traits<psql_orm::json<T>>` with the conversion to and from text.
+     *  Two values are equal when their `T` are.
+     */
+    template<class T = std::string>
+    class json {
+    public:
+        using value_type = T;
+
+        json() = default;
+
+        explicit json(T value) : content(std::move(value)) {}
+
+        const T &value() const noexcept {
+            return this->content;
+        }
+
+        T &value() noexcept {
+            return this->content;
+        }
+
+        friend bool operator==(const json &lhs, const json &rhs) {
+            return lhs.content == rhs.content;
+        }
+
+        friend bool operator!=(const json &lhs, const json &rhs) {
+            return !(lhs == rhs);
+        }
+
+    private:
+        T content{};
+    };
+
+    /**
+     *  A value of PostgreSQL jsonb: the server parses it, so what comes back is its normalized text (no duplicate
+     *  keys, keys ordered by length and then bytes, one space after `:` and `,`). `T` as in json.
+     */
+    template<class T = std::string>
+    class jsonb {
+    public:
+        using value_type = T;
+
+        jsonb() = default;
+
+        explicit jsonb(T value) : content(std::move(value)) {}
+
+        const T &value() const noexcept {
+            return this->content;
+        }
+
+        T &value() noexcept {
+            return this->content;
+        }
+
+        friend bool operator==(const jsonb &lhs, const jsonb &rhs) {
+            return lhs.content == rhs.content;
+        }
+
+        friend bool operator!=(const jsonb &lhs, const jsonb &rhs) {
+            return !(lhs == rhs);
+        }
+
+    private:
+        T content{};
+    };
+}
+
 // #include "types/numeric.hpp"
 
 #include <cstddef>  //  std::size_t
@@ -672,12 +748,16 @@ namespace std {
 
 #include <cstddef>  //  std::size_t
 #include <cstdint>  //  std::uint8_t, std::uint16_t, std::uint32_t, std::uint64_t
+#include <cmath>  //  std::isnan, std::isinf
 #include <cstring>  //  std::memcpy
 #include <limits>  //  std::numeric_limits
+#include <optional>  //  std::optional, std::nullopt
 #include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
-#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same
+#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same,
+                        //  std::is_enum, std::is_base_of, std::conjunction, std::void_t, std::false_type
+#include <utility>  //  std::declval
 #include <vector>  //  std::vector
 
 
@@ -766,6 +846,19 @@ PQbackendPID(::PQbackendPID),
 PQtransactionStatus(::PQtransactionStatus),
 PQreset(::PQreset){}
 
+// #include "types/array_binary.hpp"
+
+#include <array>  //  std::array
+#include <cstddef>  //  std::size_t
+#include <cstdint>  //  std::int32_t, std::uint32_t
+#include <optional>  //  std::optional, std::nullopt
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::index_sequence, std::make_index_sequence
+#include <vector>  //  std::vector
+
+
 // #include "types/big_endian.hpp"
 
 #include <cstddef>  //  std::size_t
@@ -804,6 +897,442 @@ namespace psql_orm {
 
 namespace psql_orm {
     namespace internal {
+
+        struct array_type_oids {
+            Oid element;
+            Oid array;
+        };
+
+        /**
+         *  `typarray` of pg_type for the built-in element types; an array of any other type is resolved by name when
+         *  the storage connects, as the type itself is.
+         */
+        constexpr array_type_oids built_in_array_types[] = {
+            {16, 1000},  //  boolean
+            {17, 1001},  //  bytea
+            {19, 1003},  //  name
+            {20, 1016},  //  bigint
+            {21, 1005},  //  smallint
+            {23, 1007},  //  integer
+            {25, 1009},  //  text
+            {114, 199},  //  json
+            {700, 1021},  //  real
+            {701, 1022},  //  double precision
+            {1042, 1014},  //  character
+            {1043, 1015},  //  character varying
+            {1082, 1182},  //  date
+            {1083, 1183},  //  time without time zone
+            {1114, 1115},  //  timestamp without time zone
+            {1184, 1185},  //  timestamp with time zone
+            {1186, 1187},  //  interval
+            {1700, 1231},  //  numeric
+            {2950, 2951},  //  uuid
+            {3802, 3807},  //  jsonb
+        };
+
+        /**
+         *  The array type of a built-in element type, 0 for any other.
+         */
+        constexpr Oid array_oid_of(Oid elementOid) {
+            for (const array_type_oids &types: built_in_array_types) {
+                if (types.element == elementOid) {
+                    return types.array;
+                }
+            }
+            return 0;
+        }
+
+        /**
+         *  The element type of a built-in array type, 0 for any other.
+         */
+        constexpr Oid element_oid_of(Oid arrayOid) {
+            for (const array_type_oids &types: built_in_array_types) {
+                if (types.array == arrayOid) {
+                    return types.element;
+                }
+            }
+            return 0;
+        }
+
+        template<std::size_t ...Is>
+        constexpr std::array<char, sizeof...(Is) + 2> with_brackets(std::string_view name, std::index_sequence<Is...>) {
+            return {{name[Is]..., '[', ']'}};
+        }
+
+        /**
+         *  `name[]`, the name of the array type as format_type prints it, made at compile time from the
+         *  `sql_type_name` of the traits of the element type.
+         */
+        template<class Traits>
+        struct array_type_name {
+            static constexpr std::string_view element = Traits::sql_type_name;
+            static constexpr std::array<char, element.size() + 2> chars =
+                with_brackets(element, std::make_index_sequence<element.size()>{});
+            static constexpr std::string_view value{chars.data(), chars.size()};
+        };
+
+        /**
+         *  The byte offset of the element type in the binary form of an array: after the number of dimensions and
+         *  the flags.
+         */
+        constexpr std::size_t array_element_oid_offset = 8;
+
+        /**
+         *  The binary form of a one-dimensional array (array_send): the number of dimensions (0 for an empty
+         *  array, which has no dimension), the flag of NULL elements, the element type, then the length and the
+         *  lower bound (1) of the dimension, and every element as its length and its bytes, -1 and no bytes for a
+         *  NULL. `elements` are the binary forms of the elements, std::nullopt for NULL.
+         */
+        inline std::string array_to_binary(const std::vector<std::optional<std::string>> &elements, Oid elementOid) {
+            bool hasNull = false;
+            for (const std::optional<std::string> &element: elements) {
+                hasNull = hasNull || !element;
+            }
+            std::string out;
+            append_big_endian(std::uint32_t(elements.empty() ? 0 : 1), out);
+            append_big_endian(std::uint32_t(hasNull ? 1 : 0), out);
+            append_big_endian(std::uint32_t(elementOid), out);
+            if (elements.empty()) {
+                return out;
+            }
+            append_big_endian(std::uint32_t(elements.size()), out);
+            append_big_endian(std::uint32_t(1), out);
+            for (const std::optional<std::string> &element: elements) {
+                if (element) {
+                    append_big_endian(std::uint32_t(element->size()), out);
+                    out += *element;
+                } else {
+                    append_big_endian(std::uint32_t(std::int32_t(-1)), out);
+                }
+            }
+            return out;
+        }
+
+        /**
+         *  An array as array_send gives it: its element type and its elements, std::nullopt for NULL, as views
+         *  into `data`. An array of more than one dimension and anything that is not the binary form of an array
+         *  throw type_mismatch; the lower bound is not kept.
+         */
+        struct array_view {
+            Oid element_oid = 0;
+            std::vector<std::optional<std::string_view>> elements;
+        };
+
+        inline array_view array_from_binary(std::string_view data, std::string_view sqlType) {
+            const auto mismatch = [sqlType](std::string detail) {
+                return std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                         std::string(sqlType) + ": " + detail);
+            };
+            const auto readInt = [&data, &mismatch](std::size_t offset) {
+                if (offset + 4 > data.size()) {
+                    throw mismatch(std::to_string(data.size()) + " bytes received, more expected");
+                }
+                return std::int32_t(read_big_endian<std::uint32_t>(data.substr(offset, 4)));
+            };
+            array_view result;
+            const std::int32_t dimensions = readInt(0);
+            const std::int32_t flags = readInt(4);
+            result.element_oid = Oid(std::uint32_t(readInt(array_element_oid_offset)));
+            if (flags != 0 && flags != 1) {
+                throw mismatch("flags " + std::to_string(flags) + " are not known");
+            }
+            if (dimensions == 0) {
+                if (data.size() != 12) {
+                    throw mismatch(std::to_string(data.size()) + " bytes received, 12 expected");
+                }
+                return result;
+            }
+            if (dimensions != 1) {
+                throw mismatch(std::to_string(dimensions) + " dimensions received, one expected");
+            }
+            const std::int32_t length = readInt(12);
+            readInt(16);  //  the lower bound
+            if (length < 0) {
+                throw mismatch("length " + std::to_string(length) + " received");
+            }
+            std::size_t offset = 20;
+            result.elements.reserve(std::size_t(length));
+            for (std::int32_t index = 0; index < length; ++index) {
+                const std::int32_t size = readInt(offset);
+                offset += 4;
+                if (size == -1) {
+                    result.elements.emplace_back(std::nullopt);
+                    continue;
+                }
+                if (size < 0 || offset + std::size_t(size) > data.size()) {
+                    throw mismatch("element " + std::to_string(index + 1) + " of " + std::to_string(size) +
+                                   " bytes does not fit in " + std::to_string(data.size()) + " bytes");
+                }
+                result.elements.emplace_back(data.substr(offset, std::size_t(size)));
+                offset += std::size_t(size);
+            }
+            if (offset != data.size()) {
+                throw mismatch(std::to_string(data.size()) + " bytes received, " + std::to_string(offset) +
+                               " expected");
+            }
+            return result;
+        }
+
+        /**
+         *  An element in the text form of an array (array_in), always in double quotes, `"` and `\` escaped with a
+         *  backslash; NULL unquoted.
+         */
+        inline std::string array_text_element(const std::optional<std::string> &text) {
+            if (!text) {
+                return "NULL";
+            }
+            std::string result = "\"";
+            for (const char character: *text) {
+                if (character == '"' || character == '\\') {
+                    result.push_back('\\');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
+        }
+    }
+}
+
+// #include "types/enum_declaration.hpp"
+
+#include <mutex>  //  std::mutex, std::lock_guard
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::pair, std::move
+#include <vector>  //  std::vector
+
+
+// #include "statement_serializer/quote_identifier.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
+         *  identifier psql_orm writes goes through it.
+         */
+        inline std::string quote_identifier(std::string_view identifier) {
+            std::string result;
+            result.reserve(identifier.size() + 2);
+            result.push_back('"');
+            for (const char character : identifier) {
+                if (character == '"') {
+                    result.push_back('"');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  What make_enum<E> declared for the C++ enum E: the name of the PostgreSQL type, quoted, as the type of
+         *  columns and casts, the name of its array type, and the label of every value, in the order of the type.
+         *  The labels of a value belong to the C++ type, so the declaration is kept with it, not with a storage:
+         *  type_traits<E> has no storage to ask.
+         */
+        template<class E>
+        struct enum_declaration {
+            bool declared = false;
+            std::string name;
+            std::string sql_type_name;
+            std::string array_type_name;
+            std::vector<std::pair<E, std::string>> labels;
+        };
+
+        /**
+         *  The declaration of E, empty until make_enum<E>. A function-local static, so it is there before any
+         *  storage of a namespace-scope variable uses it.
+         */
+        template<class E>
+        enum_declaration<E> &declared_enum() {
+            static enum_declaration<E> declaration;
+            return declaration;
+        }
+
+        inline std::mutex &enum_declarations_mutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
+
+        /**
+         *  Keeps the first declaration of E. Another make_enum<E> with the same name and labels changes nothing (a
+         *  storage made again); one with a different name or labels throws type_mismatch, since every storage
+         *  that has E would then read and write it differently.
+         */
+        template<class E>
+        void declare_enum(const std::string &name, const std::vector<std::pair<E, std::string>> &labels) {
+            for (auto first = labels.begin(); first != labels.end(); ++first) {
+                for (auto second = first + 1; second != labels.end(); ++second) {
+                    if (first->first == second->first || first->second == second->second) {
+                        throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                                "enum \"" + name + "\": label \"" + second->second +
+                                                    "\" repeats a value or a label of \"" + first->second + "\"");
+                    }
+                }
+            }
+            const std::lock_guard<std::mutex> lock(enum_declarations_mutex());
+            enum_declaration<E> &declaration = declared_enum<E>();
+            if (declaration.declared) {
+                if (declaration.name != name || declaration.labels != labels) {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            "enum \"" + name + "\": the C++ enum is declared already as \"" +
+                                                declaration.name + "\" with other labels or another name");
+                }
+                return;
+            }
+            declaration.name = name;
+            declaration.sql_type_name = quote_identifier(name);
+            declaration.array_type_name = declaration.sql_type_name + "[]";
+            declaration.labels = labels;
+            declaration.declared = true;
+        }
+
+        /**
+         *  The label of `value`; a value without one, or an enum not declared with make_enum, throws type_mismatch.
+         */
+        template<class E>
+        const std::string &enum_label(E value) {
+            const enum_declaration<E> &declaration = declared_enum<E>();
+            for (const auto &label: declaration.labels) {
+                if (label.first == value) {
+                    return label.second;
+                }
+            }
+            throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                    declaration.declared
+                                        ? "enum \"" + declaration.name + "\": the value has no label"
+                                        : std::string("the enum is not declared with make_enum"));
+        }
+
+        /**
+         *  The value of `label`; a label the declaration does not have throws type_mismatch.
+         */
+        template<class E>
+        E enum_value(std::string_view label) {
+            const enum_declaration<E> &declaration = declared_enum<E>();
+            for (const auto &entry: declaration.labels) {
+                if (entry.second == label) {
+                    return entry.first;
+                }
+            }
+            throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                    declaration.declared
+                                        ? "enum \"" + declaration.name + "\": label \"" + std::string(label) +
+                                              "\" received, it is not declared"
+                                        : std::string("the enum is not declared with make_enum"));
+        }
+
+        /**
+         *  The sql_type_name of type_traits<E>: a constant like the names of the other types, the text of the
+         *  declaration when it is read.
+         */
+        template<class E>
+        struct enum_type_name {
+            operator std::string_view() const {
+                return declared_enum<E>().sql_type_name;
+            }
+        };
+
+        template<class E>
+        struct enum_array_type_name {
+            operator std::string_view() const {
+                return declared_enum<E>().array_type_name;
+            }
+        };
+    }
+}
+
+// #include "types/floating_point_text.hpp"
+
+#include <charconv>  //  std::to_chars, __cpp_lib_to_chars
+#include <iomanip>  //  std::setprecision
+#include <limits>  //  std::numeric_limits
+#include <locale>  //  std::locale
+#include <sstream>  //  std::ostringstream
+#include <string>  //  std::string
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  A round-trip form of a finite `float` or `double`: the shortest one through std::to_chars where the
+         *  standard library has it for floating point, otherwise max_digits10 significant digits (17 for double, 9
+         *  for float) in the classic locale, so the user's locale never puts a comma in.
+         */
+        template<class F>
+        std::string round_trip_digits(F value) {
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+            char buffer[64];
+            const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            return std::string(buffer, converted.ptr);
+#else
+            std::ostringstream stream;
+            stream.imbue(std::locale::classic());
+            stream << std::setprecision(std::numeric_limits<F>::max_digits10) << value;
+            return stream.str();
+#endif
+        }
+    }
+}
+
+// #include "types/nullable.hpp"
+
+#include <optional>  //  std::optional, std::nullopt
+#include <utility>  //  std::move
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  A NULL travels around type_traits: std::optional<T> is T or NULL; every other type is never NULL.
+         */
+        template<class T>
+        struct nullable_traits {
+            using value_type = T;
+            static constexpr bool is_nullable = false;
+
+            static const value_type *value(const T &field) {
+                return &field;
+            }
+
+            static T make(value_type value) {
+                return value;
+            }
+        };
+
+        template<class T>
+        struct nullable_traits<std::optional<T>> {
+            using value_type = T;
+            static constexpr bool is_nullable = true;
+
+            static const value_type *value(const std::optional<T> &field) {
+                return field ? &*field : nullptr;
+            }
+
+            static std::optional<T> make_null() {
+                return std::nullopt;
+            }
+
+            static std::optional<T> make(value_type value) {
+                return std::optional<T>(std::move(value));
+            }
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
         template<class T>
         struct always_false : std::false_type {};
 
@@ -817,6 +1346,12 @@ namespace psql_orm {
                                             " bytes received, " + std::to_string(expected) + " expected");
             }
         }
+
+        template<class Traits, class SFINAE = void>
+        struct has_accepts : std::false_type {};
+
+        template<class Traits>
+        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
 
         template<class T, std::size_t Size>
         struct signed_integer_type_traits;
@@ -1010,12 +1545,27 @@ namespace psql_orm {
     }
 
     /**
-     *  How a C++ type travels to and from PostgreSQL, in the binary format (D8): the SQL type name, its OID,
-     *  `to_binary` for parameters and `from_binary` for result values. Optionally `accepts(Oid)`, when the C++ type
-     *  is also read from result columns of other types (std::string from varchar, char and name); without it only
-     *  `oid` is accepted. A NULL is never passed to these functions: std::optional<T> handles it around them.
+     *  How a C++ type travels to and from PostgreSQL, in the binary format (D8). The one extension point of psql_orm
+     *  for types: it does what type_printer, statement_binder and row_extractor do in sqlite_orm, since in PostgreSQL
+     *  the three always change together. A specialization has
      *
-     *  Specialize it for your own types.
+     *  - `sql_type_name`: the type of columns (CREATE TABLE) and casts, as format_type prints it (`text`,
+     *    `double precision`), a constexpr std::string_view;
+     *  - `oid`: the OID of the type in pg_type, sent with every parameter and checked against every result column;
+     *    0 for a type whose OID differs between databases (an extension type such as citext, an enum of make_enum):
+     *    its OID is looked up by `sql_type_name` when the storage connects;
+     *  - `static std::string to_binary(const T &)`: the binary form of a parameter, as the send function of the
+     *    type makes it;
+     *  - `static T from_binary(std::string_view)`: the value of a binary result, as the receive function of the type
+     *    reads it; bytes that are not that form throw std::system_error with orm_error_code::type_mismatch;
+     *  - optionally `static bool accepts(Oid)`, when T is also read from result columns of other types (std::string
+     *    from varchar, char and name); without it only `oid` is accepted;
+     *  - optionally `static std::string to_literal(const T &)`, the text form for constants of the schema
+     *    (default_value, check), written as `'<text>'::<sql_type_name>` (D7); without it T is not a constant of the
+     *    schema.
+     *
+     *  A NULL is never passed to these functions: std::optional<T> handles it around them. std::vector<T> of a type
+     *  with traits is an array of it with nothing more to declare.
      */
     template<class T, class SFINAE = void>
     struct type_traits {
@@ -1204,6 +1754,249 @@ namespace psql_orm {
             return value.str();
         }
     };
+    /**
+     *  json: the text as it is, in both directions. Constants of the schema are `'<text>'::json`.
+     */
+    template<>
+    struct type_traits<json<std::string>, void> {
+        static constexpr std::string_view sql_type_name = "json";
+        static constexpr Oid oid = 114;
+
+        static std::string to_binary(const json<std::string> &value) {
+            return value.value();
+        }
+
+        static json<std::string> from_binary(std::string_view data) {
+            return json<std::string>(std::string(data));
+        }
+
+        static std::string to_literal(const json<std::string> &value) {
+            return value.value();
+        }
+    };
+
+    /**
+     *  jsonb: the version of the format, 1, then the text (jsonb_send). The server parses the text and sends back
+     *  its own form of it.
+     */
+    template<>
+    struct type_traits<jsonb<std::string>, void> {
+        static constexpr std::string_view sql_type_name = "jsonb";
+        static constexpr Oid oid = 3802;
+
+        static std::string to_binary(const jsonb<std::string> &value) {
+            return '\1' + value.value();
+        }
+
+        static jsonb<std::string> from_binary(std::string_view data) {
+            if (data.empty() || data[0] != '\1') {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        data.empty() ? std::string("jsonb: 0 bytes received, at least 1 expected")
+                                                     : "jsonb: version " +
+                                                           std::to_string(static_cast<unsigned char>(data[0])) +
+                                                           " received, 1 expected");
+            }
+            return jsonb<std::string>(std::string(data.substr(1)));
+        }
+
+        static std::string to_literal(const jsonb<std::string> &value) {
+            return value.value();
+        }
+    };
+
+    namespace internal {
+        struct enum_type_traits_tag {};
+
+        /**
+         *  E is an enum whose traits are those of make_enum (not a specialization of the user's own).
+         */
+        template<class T>
+        struct is_declared_enum
+            : std::conjunction<std::is_enum<T>, std::is_base_of<enum_type_traits_tag, type_traits<T>>> {};
+    }
+
+    /**
+     *  An enum declared with make_enum<E>(name, labels): the PostgreSQL enum type `name`, its value the label,
+     *  in both directions (enum_send is the label as text). Its OID is looked up when the storage connects. A value
+     *  without a label, or a label the declaration does not have, throws type_mismatch. Specialize
+     *  type_traits<E> to store an enum differently, for example as an integer.
+     */
+    template<class E>
+    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value>> : internal::enum_type_traits_tag {
+        static constexpr internal::enum_type_name<E> sql_type_name{};
+        static constexpr Oid oid = 0;
+
+        static std::string to_binary(E value) {
+            return internal::enum_label(value);
+        }
+
+        static E from_binary(std::string_view data) {
+            return internal::enum_value<E>(data);
+        }
+
+        static std::string to_literal(E value) {
+            return internal::enum_label(value);
+        }
+    };
+
+    namespace internal {
+        /**
+         *  A result value of type `oid` can be read as T: `oid` is the OID of T, or one its traits accept.
+         */
+        template<class T>
+        bool accepts_oid(Oid oid) {
+            using traits = type_traits<T>;
+            if constexpr (has_accepts<traits>::value) {
+                return traits::accepts(oid);
+            } else {
+                return oid == traits::oid;
+            }
+        }
+
+        template<class T>
+        struct is_std_vector : std::false_type {};
+
+        template<class T, class A>
+        struct is_std_vector<std::vector<T, A>> : std::true_type {};
+
+        /**
+         *  The name of the array type of T: `integer[]` made at compile time, `"role"[]` from the declaration of an
+         *  enum.
+         */
+        template<class T, class SFINAE = void>
+        struct array_type_name_of {
+            static constexpr std::string_view value = array_type_name<type_traits<T>>::value;
+        };
+
+        template<class E>
+        struct array_type_name_of<E, std::enable_if_t<is_declared_enum<E>::value>> {
+            static constexpr enum_array_type_name<E> value{};
+        };
+
+        template<class T, class SFINAE = void>
+        struct has_type_literal : std::false_type {};
+
+        template<class T>
+        struct has_type_literal<T, std::void_t<decltype(type_traits<T>::to_literal(std::declval<const T &>()))>>
+            : std::true_type {};
+
+        /**
+         *  T has a text form for an element of an array constant: bool, integers, floating point, text, and every
+         *  type with to_literal.
+         */
+        template<class T>
+        struct has_array_text_form
+            : std::integral_constant<bool,
+                                     std::is_same<T, bool>::value || std::is_integral<T>::value ||
+                                         std::is_floating_point<T>::value || std::is_same<T, std::string>::value ||
+                                         has_type_literal<T>::value> {};
+
+        template<class T>
+        std::string array_element_text(const T &value) {
+            if constexpr (std::is_same<T, bool>::value) {
+                return value ? "t" : "f";
+            } else if constexpr (std::is_integral<T>::value) {
+                return std::to_string(value);
+            } else if constexpr (std::is_floating_point<T>::value) {
+                if (std::isnan(value)) {
+                    return "NaN";
+                }
+                if (std::isinf(value)) {
+                    return value > 0 ? "Infinity" : "-Infinity";
+                }
+                return round_trip_digits(value);
+            } else if constexpr (std::is_same<T, std::string>::value) {
+                return value;
+            } else {
+                return type_traits<T>::to_literal(value);
+            }
+        }
+    }
+
+    /**
+     *  std::vector<T> is the one-dimensional array of T, `T[]`, for every T with traits but std::byte
+     *  (std::vector<std::byte> is bytea); std::vector<std::optional<T>> has NULL elements. A result array of more
+     *  than one dimension throws type_mismatch, its lower bound is not kept. Constants of the schema are
+     *  `'{"1","2"}'::integer[]`.
+     */
+    template<class T>
+    struct type_traits<std::vector<T>, std::enable_if_t<!std::is_same<T, std::byte>::value>> {
+        using element_nullable = internal::nullable_traits<T>;
+        using element_type = typename element_nullable::value_type;
+        using element_traits = type_traits<element_type>;
+
+        static_assert(!internal::is_std_vector<element_type>::value || std::is_same<element_type,
+                                                                                     std::vector<std::byte>>::value,
+                      "arrays of arrays are not supported: a std::vector of std::vector is no PostgreSQL type");
+
+        static constexpr auto sql_type_name = internal::array_type_name_of<element_type>::value;
+        static constexpr Oid oid = internal::array_oid_of(element_traits::oid);
+
+        /**
+         *  The arrays of the types the element is read from: text[] also from varchar[], char[] and name[].
+         */
+        static bool accepts(Oid resultOid) {
+            const Oid elementOid = internal::element_oid_of(resultOid);
+            return elementOid != 0 && internal::accepts_oid<element_type>(elementOid);
+        }
+
+        static std::string to_binary(const std::vector<T> &value) {
+            std::vector<std::optional<std::string>> elements;
+            elements.reserve(value.size());
+            for (const auto &element: value) {
+                //  a reference to a bool, as std::vector<bool> has only proxies
+                const T &field = element;
+                if (const auto *nonNull = element_nullable::value(field)) {
+                    elements.emplace_back(element_traits::to_binary(*nonNull));
+                } else {
+                    elements.emplace_back(std::nullopt);
+                }
+            }
+            return internal::array_to_binary(elements, element_traits::oid);
+        }
+
+        static std::vector<T> from_binary(std::string_view data) {
+            const internal::array_view array = internal::array_from_binary(data, sql_type_name);
+            if constexpr (element_traits::oid != 0) {
+                if (!internal::accepts_oid<element_type>(array.element_oid)) {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            std::string(std::string_view(sql_type_name)) + ": element type OID " +
+                                                std::to_string(array.element_oid) + " received, " +
+                                                std::to_string(element_traits::oid) + " expected");
+                }
+            }
+            std::vector<T> value;
+            value.reserve(array.elements.size());
+            for (const std::optional<std::string_view> &element: array.elements) {
+                if (element) {
+                    value.push_back(element_nullable::make(element_traits::from_binary(*element)));
+                } else if constexpr (element_nullable::is_nullable) {
+                    value.push_back(element_nullable::make_null());
+                } else {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            std::string(std::string_view(sql_type_name)) +
+                                                ": NULL element received, the C++ element type is not nullable "
+                                                "(use std::optional)");
+                }
+            }
+            return value;
+        }
+
+        template<class U = element_type, std::enable_if_t<internal::has_array_text_form<U>::value, int> = 0>
+        static std::string to_literal(const std::vector<T> &value) {
+            std::string result = "{";
+            for (const auto &element: value) {
+                const T &field = element;
+                if (result.size() > 1) {
+                    result += ",";
+                }
+                const auto *nonNull = element_nullable::value(field);
+                result += internal::array_text_element(
+                    nonNull ? std::optional<std::string>(internal::array_element_text(*nonNull)) : std::nullopt);
+            }
+            return result + "}";
+        }
+    };
 }
 
 // #include "transactions/transaction_options.hpp"
@@ -1379,90 +2172,94 @@ namespace psql_orm {
 
 // #include "executor/executor.hpp"
 
+#include <cstdint>  //  std::int64_t
+#include <optional>  //  std::optional
 #include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
 #include <utility>  //  std::move
 #include <vector>  //  std::vector
 
 
-// #include "statement_serializer/quote_identifier.hpp"
+// #include "connection/connection_link.hpp"
 
+#include <cstdint>  //  std::uint64_t
 #include <string>  //  std::string
-#include <string_view>  //  std::string_view
+#include <vector>  //  std::vector
+
+
+// #include "executor/type_oids.hpp"
+
+#include <functional>  //  std::less
+#include <map>  //  std::map
+#include <string>  //  std::string
+
 
 namespace psql_orm {
     namespace internal {
 
         /**
-         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
-         *  identifier psql_orm writes goes through it.
+         *  The OIDs that types without a fixed one (type_traits with oid 0: enums of make_enum, extension types,
+         *  arrays of them) have on one connection, by their sql_type_name. Filled when the storage connects.
          */
-        inline std::string quote_identifier(std::string_view identifier) {
-            std::string result;
-            result.reserve(identifier.size() + 2);
-            result.push_back('"');
-            for (const char character : identifier) {
-                if (character == '"') {
-                    result.push_back('"');
+        using type_oids = std::map<std::string, Oid, std::less<>>;
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  What a prepared statement knows of the connection of its storage (D13), shared with it so that it
+         *  outlives a move of the storage: the PGconn and the libpq of the storage, nullptr while there is no
+         *  connection, and the number of the session. The number changes with every new session (a connect,
+         *  a reset) and the statements prepared in an earlier one are prepared again on their next use. The OIDs of
+         *  types without a fixed one are kept here too, as the executors of the storage and of its statements need
+         *  them.
+         */
+        struct connection_link {
+            const libpq_api *api = nullptr;
+            PGconn *conn = nullptr;
+            std::uint64_t session = 0;
+
+            //  the statements prepared so far, for the names psql_orm_1, psql_orm_2, ...
+            std::uint64_t statements_count = 0;
+
+            //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
+            //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
+            std::vector<std::string> statements_to_close;
+
+            //  the types without a fixed OID that the storage declares (enums, types of its columns), looked up
+            //  when it connects, and the OIDs found for them and for those looked up since
+            std::vector<std::string> type_names;
+            type_oids types;
+        };
+
+        /**
+         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         */
+        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+            try {
+                const std::string sql = "DEALLOCATE " + quote_identifier(name);
+                PGresult *handle = api.PQexec(conn, sql.c_str());
+                if (handle) {
+                    api.PQclear(handle);
                 }
-                result.push_back(character);
+            } catch (...) {
             }
-            result.push_back('"');
-            return result;
         }
     }
 }
 
 // #include "executor/parameters.hpp"
 
+#include <cstdint>  //  std::uint32_t
 #include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <type_traits>  //  std::void_t, std::false_type, std::true_type
 #include <utility>  //  std::move
 #include <vector>  //  std::vector
 
-
-// #include "types/nullable.hpp"
-
-#include <optional>  //  std::optional, std::nullopt
-#include <utility>  //  std::move
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  A NULL travels around type_traits: std::optional<T> is T or NULL; every other type is never NULL.
-         */
-        template<class T>
-        struct nullable_traits {
-            using value_type = T;
-            static constexpr bool is_nullable = false;
-
-            static const value_type *value(const T &field) {
-                return &field;
-            }
-
-            static T make(value_type value) {
-                return value;
-            }
-        };
-
-        template<class T>
-        struct nullable_traits<std::optional<T>> {
-            using value_type = T;
-            static constexpr bool is_nullable = true;
-
-            static const value_type *value(const std::optional<T> &field) {
-                return field ? &*field : nullptr;
-            }
-
-            static std::optional<T> make_null() {
-                return std::nullopt;
-            }
-
-            static std::optional<T> make(value_type value) {
-                return std::optional<T>(std::move(value));
-            }
-        };
-    }
-}
 
 namespace psql_orm {
     namespace internal {
@@ -1475,6 +2272,30 @@ namespace psql_orm {
         }
 
         /**
+         *  The traits of the elements of an array type, void for any other type.
+         */
+        template<class Traits, class SFINAE = void>
+        struct element_traits_of {
+            using type = void;
+        };
+
+        template<class Traits>
+        struct element_traits_of<Traits, std::void_t<typename Traits::element_traits>> {
+            using type = typename Traits::element_traits;
+        };
+
+        /**
+         *  A parameter whose type has no fixed OID (type_traits with oid 0): its OID, or for an array of such a type
+         *  the OID of the element written into the array, is the one `name` has on the connection, filled in by the
+         *  executor before the parameters are sent.
+         */
+        struct named_type_parameter {
+            int index = 0;
+            std::string name;
+            bool element = false;
+        };
+
+        /**
          *  Values of $1, $2, ... in the order they are added, each with the OID of its type and in the binary format
          *  (D7, D8). A NULL keeps the OID of the C++ type, so the server never has to guess it.
          */
@@ -1484,13 +2305,47 @@ namespace psql_orm {
             void add(const T &value) {
                 using nullable = nullable_traits<T>;
                 using traits = type_traits<typename nullable::value_type>;
+                using element_traits = typename element_traits_of<traits>::type;
+                const int index = this->size();
                 this->types.push_back(traits::oid);
+                if constexpr (traits::oid == 0) {
+                    this->named.push_back({index, std::string(std::string_view(traits::sql_type_name)), false});
+                }
                 if (const auto *nonNull = nullable::value(value)) {
                     this->values.push_back(traits::to_binary(*nonNull));
                     this->nulls.push_back(false);
+                    if constexpr (!std::is_void<element_traits>::value) {
+                        if constexpr (element_traits::oid == 0) {
+                            this->named.push_back(
+                                {index, std::string(std::string_view(element_traits::sql_type_name)), true});
+                        }
+                    }
                 } else {
                     this->values.emplace_back();
                     this->nulls.push_back(true);
+                }
+            }
+
+            const std::vector<named_type_parameter> &named_types() const {
+                return this->named;
+            }
+
+            void clear_named_types() {
+                this->named.clear();
+            }
+
+            /**
+             *  Fills in the OID of a parameter added with oid 0 (named_types).
+             */
+            void set_type(const named_type_parameter &parameter, Oid oid) {
+                const std::size_t index = std::size_t(parameter.index);
+                if (!parameter.element) {
+                    this->types[index] = oid;
+                    return;
+                }
+                std::string &value = this->values[index];
+                for (std::size_t byte = 0; byte < 4; ++byte) {
+                    value[array_element_oid_offset + byte] = char((std::uint32_t(oid) >> ((3 - byte) * 8)) & 0xFF);
                 }
             }
 
@@ -1514,6 +2369,7 @@ namespace psql_orm {
             std::vector<Oid> types;
             std::vector<std::string> values;
             std::vector<bool> nulls;
+            std::vector<named_type_parameter> named;
         };
     }
 }
@@ -1528,13 +2384,16 @@ namespace psql_orm {
     namespace internal {
 
         /**
-         *  Owns one PGresult: PQclear in the destructor, on every path, exceptions included.
+         *  Owns one PGresult: PQclear in the destructor, on every path, exceptions included. `types` are the OIDs of
+         *  the types without a fixed one on the connection of the result, nullptr when there are none.
          */
         class result {
         public:
-            result(const libpq_api &libpqApi, PGresult *handle) : libpqApi(&libpqApi), handle(handle) {}
+            result(const libpq_api &libpqApi, PGresult *handle, const type_oids *types = nullptr) :
+                libpqApi(&libpqApi), handle(handle), types(types) {}
 
-            result(result &&other) noexcept : libpqApi(other.libpqApi), handle(std::exchange(other.handle, nullptr)) {}
+            result(result &&other) noexcept :
+                libpqApi(other.libpqApi), handle(std::exchange(other.handle, nullptr)), types(other.types) {}
 
             result(const result &) = delete;
             result &operator=(const result &) = delete;
@@ -1562,6 +2421,17 @@ namespace psql_orm {
                 return this->libpqApi->PQftype(this->handle, column);
             }
 
+            /**
+             *  The OID of the type `sqlTypeName` on the connection of the result, 0 if it has none.
+             */
+            Oid type_oid(std::string_view sqlTypeName) const {
+                if (!this->types) {
+                    return 0;
+                }
+                const auto found = this->types->find(sqlTypeName);
+                return found != this->types->end() ? found->second : 0;
+            }
+
             bool is_null(int row, int column) const {
                 return this->libpqApi->PQgetisnull(this->handle, row, column) != 0;
             }
@@ -1578,6 +2448,7 @@ namespace psql_orm {
         private:
             const libpq_api *libpqApi = nullptr;
             PGresult *handle = nullptr;
+            const type_oids *types = nullptr;
         };
     }
 }
@@ -1603,7 +2474,11 @@ namespace psql_orm {
          */
         class executor {
         public:
-            executor(const libpq_api &libpqApi, PGconn *conn) : libpqApi(libpqApi), conn(conn) {}
+            /**
+             *  `link` keeps the OIDs of the types without a fixed one; without it such a type cannot be sent.
+             */
+            executor(const libpq_api &libpqApi, PGconn *conn, connection_link *link = nullptr) :
+                libpqApi(libpqApi), conn(conn), link(link) {}
 
             result execute(const std::string &sql, ExecStatusType expectedStatus) const {
                 return this->check(this->libpqApi.PQexec(this->conn, sql.c_str()), expectedStatus);
@@ -1613,6 +2488,9 @@ namespace psql_orm {
              *  A query with parameters $1, $2, ... (D7); parameters and the result are in the binary format (D8).
              */
             result execute(const std::string &sql, const parameters &values, ExecStatusType expectedStatus) const {
+                if (!values.named_types().empty()) {
+                    return this->execute(sql, this->with_type_oids(values), expectedStatus);
+                }
                 const bound_parameters bound(values);
                 PGresult *handle = this->libpqApi.PQexecParams(this->conn,
                                                                sql.c_str(),
@@ -1630,6 +2508,10 @@ namespace psql_orm {
              *  `values` (D13).
              */
             void prepare(const std::string &name, const std::string &sql, const parameters &values) const {
+                if (!values.named_types().empty()) {
+                    this->prepare(name, sql, this->with_type_oids(values));
+                    return;
+                }
                 this->check(this->libpqApi.PQprepare(this->conn,
                                                      name.c_str(),
                                                      sql.c_str(),
@@ -1643,6 +2525,9 @@ namespace psql_orm {
              */
             result execute_prepared(const std::string &name, const parameters &values,
                                     ExecStatusType expectedStatus) const {
+                if (!values.named_types().empty()) {
+                    return this->execute_prepared(name, this->with_type_oids(values), expectedStatus);
+                }
                 const bound_parameters bound(values);
                 PGresult *handle = this->libpqApi.PQexecPrepared(this->conn,
                                                                  name.c_str(),
@@ -1666,7 +2551,73 @@ namespace psql_orm {
                 }
             }
 
+            /**
+             *  Looks up the OIDs of `names` on the server (to_regtype, so a name is read as in a cast and resolved
+             *  through search_path) and keeps those found in the connection_link; a name not in the database is
+             *  left out.
+             */
+            void look_up_types(const std::vector<std::string> &names) const {
+                if (!this->link || names.empty()) {
+                    return;
+                }
+                parameters values;
+                values.add(names);
+                const result found = this->execute(look_up_types_sql, values, PGRES_TUPLES_OK);
+                const int rowsCount = found.rows_count();
+                for (int row = 0; row < rowsCount && std::size_t(row) < names.size(); ++row) {
+                    if (found.is_null(row, 0)) {
+                        continue;
+                    }
+                    const std::string_view value = found.value(row, 0);
+                    if (value.size() != 8) {
+                        throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                                "the OID of type " + names[std::size_t(row)] + ": " +
+                                                    std::to_string(value.size()) + " bytes received, 8 expected");
+                    }
+                    this->link->types[names[std::size_t(row)]] = Oid(read_big_endian<std::uint64_t>(value));
+                }
+            }
+
+            /**
+             *  The OIDs of types without a fixed one, one row per name in the order of $1, NULL for a name that is
+             *  not a type of the database.
+             */
+            static constexpr const char *look_up_types_sql =
+                "SELECT to_regtype(\"name\")::oid::bigint FROM unnest($1) WITH ORDINALITY AS \"names\"(\"name\", "
+                "\"position\") ORDER BY \"position\"";
+
         private:
+            /**
+             *  `values` with the OIDs of its types without a fixed one filled in, looked up first if the connection
+             *  does not know them yet. A type not in the database throws type_mismatch.
+             */
+            parameters with_type_oids(const parameters &values) const {
+                const auto notInDatabase = [](const std::string &name) {
+                    return std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                             "type " + name + " is not in the database");
+                };
+                if (!this->link) {
+                    throw notInDatabase(values.named_types().front().name);
+                }
+                std::vector<std::string> unknown;
+                for (const named_type_parameter &parameter: values.named_types()) {
+                    if (this->link->types.find(parameter.name) == this->link->types.end()) {
+                        unknown.push_back(parameter.name);
+                    }
+                }
+                this->look_up_types(unknown);
+                parameters resolved = values;
+                for (const named_type_parameter &parameter: values.named_types()) {
+                    const auto found = this->link->types.find(parameter.name);
+                    if (found == this->link->types.end()) {
+                        throw notInDatabase(parameter.name);
+                    }
+                    resolved.set_type(parameter, found->second);
+                }
+                resolved.clear_named_types();
+                return resolved;
+            }
+
             /**
              *  The arrays libpq takes for the values of parameters: a pointer to each value (nullptr for NULL), its
              *  length and the binary format.
@@ -1690,7 +2641,7 @@ namespace psql_orm {
             };
 
             result check(PGresult *handle, ExecStatusType expectedStatus) const {
-                result owner(this->libpqApi, handle);
+                result owner(this->libpqApi, handle, this->link ? &this->link->types : nullptr);
                 if (!handle) {
                     throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
                 }
@@ -1728,52 +2679,8 @@ namespace psql_orm {
 
             const libpq_api &libpqApi;
             PGconn *conn = nullptr;
+            connection_link *link = nullptr;
         };
-    }
-}
-
-// #include "connection/connection_link.hpp"
-
-#include <cstdint>  //  std::uint64_t
-#include <string>  //  std::string
-#include <vector>  //  std::vector
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  What a prepared statement knows of the connection of its storage (D13), shared with it so that it
-         *  outlives a move of the storage: the PGconn and the libpq of the storage, nullptr while there is no
-         *  connection, and the number of the session. The number changes with every new session (a connect,
-         *  a reset) and the statements prepared in an earlier one are prepared again on their next use.
-         */
-        struct connection_link {
-            const libpq_api *api = nullptr;
-            PGconn *conn = nullptr;
-            std::uint64_t session = 0;
-
-            //  the statements prepared so far, for the names psql_orm_1, psql_orm_2, ...
-            std::uint64_t statements_count = 0;
-
-            //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
-            //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
-            std::vector<std::string> statements_to_close;
-        };
-
-        /**
-         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
-         */
-        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
-            try {
-                const std::string sql = "DEALLOCATE " + quote_identifier(name);
-                PGresult *handle = api.PQexec(conn, sql.c_str());
-                if (handle) {
-                    api.PQclear(handle);
-                }
-            } catch (...) {
-            }
-        }
     }
 }
 
@@ -1875,11 +2782,22 @@ namespace psql_orm {
                 this->check_server_settings();
             }
 
+            /**
+             *  Looks up the OIDs of the types without a fixed one that the storage declares (connection_link), anew:
+             *  when the storage connects, after on_open (which may set search_path), and after sync_schema, which may
+             *  have created them.
+             */
+            void look_up_types() {
+                this->connectionLink->types.clear();
+                this->get_executor().look_up_types(this->connectionLink->type_names);
+            }
+
             void close() noexcept {
                 if (this->conn) {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->types.clear();
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
@@ -1918,7 +2836,7 @@ namespace psql_orm {
             }
 
             executor get_executor() const {
-                return {this->libpqApi, this->conn};
+                return {this->libpqApi, this->conn, this->connectionLink.get()};
             }
 
             const std::shared_ptr<connection_link> &link() const noexcept {
@@ -2080,6 +2998,8 @@ namespace psql_orm {
 
 // #include "storage.hpp"
 
+#include <algorithm>  //  std::find
+#include <cstddef>  //  std::byte, std::size_t
 #include <cstdint>  //  std::int64_t
 #include <functional>  //  std::invoke
 #include <iterator>  //  std::make_move_iterator
@@ -2242,7 +3162,8 @@ namespace psql_orm {
             void open_connection();
             
             /**
-             *  Calls on_open; if it throws, the connection is closed, so the next use connects and calls it again.
+             *  Calls on_open, then looks up the OIDs of the types without a fixed one that the storage declares; if
+             *  either throws, the connection is closed, so the next use connects and does both again.
              */
             void notify_open();
             
@@ -2341,11 +3262,11 @@ namespace psql_orm {
         }
 
         inline void storage_base::notify_open() {
-            if (!this->on_open) {
-                return;
-            }
             try {
-                this->on_open(this->connection.get());
+                if (this->on_open) {
+                    this->on_open(this->connection.get());
+                }
+                this->connection.look_up_types();
             } catch (...) {
                 this->connection.close();
                 throw;
@@ -2914,6 +3835,56 @@ namespace psql_orm {
     template<class E>
     internal::generated_always_as_t<internal::operand_t<E>> generated_always_as(E expression) {
         return {internal::make_operand(std::move(expression))};
+    }
+}
+
+// #include "schema/enum.hpp"
+
+#include <string>  //  std::string
+#include <type_traits>  //  std::false_type, std::true_type, std::is_enum
+#include <utility>  //  std::pair, std::move
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  An enum of the storage: the PostgreSQL type `name` and its labels in their order, each with the value of
+         *  the C++ enum E it stands for.
+         */
+        template<class E>
+        struct enum_t {
+            using enum_type = E;
+
+            std::string name;
+            std::vector<std::pair<E, std::string>> labels;
+        };
+
+        template<class T>
+        struct is_enum_declaration : std::false_type {};
+
+        template<class E>
+        struct is_enum_declaration<enum_t<E>> : std::true_type {};
+    }
+
+    /**
+     *  The PostgreSQL enum type `name` for the C++ enum E, passed to make_storage with the tables:
+     *
+     *      make_enum<Role>("role", {{Role::admin, "admin"}, {Role::member, "member"}})
+     *
+     *  sync_schema creates the type (`CREATE TYPE "role" AS ENUM ('admin', 'member')`) before the tables, and adds
+     *  the labels it is missing (`ALTER TYPE ... ADD VALUE`, in the declared order); a label of the database that the
+     *  declaration does not have is kept, as PostgreSQL cannot drop one. Columns and parameters of type E travel as
+     *  the label. The labels belong to the C++ type: every storage that has E declares it the same way, and a
+     *  value or a label given twice, or another declaration of E, throws std::system_error with
+     *  orm_error_code::type_mismatch.
+     */
+    template<class E>
+    internal::enum_t<E> make_enum(std::string name, std::vector<std::pair<E, std::string>> labels) {
+        static_assert(std::is_enum<E>::value, "make_enum takes an enum type");
+        internal::declare_enum(name, labels);
+        return {std::move(name), std::move(labels)};
     }
 }
 
@@ -6356,39 +7327,6 @@ namespace psql_orm {
                         //  std::is_signed, std::void_t
 
 
-// #include "types/floating_point_text.hpp"
-
-#include <charconv>  //  std::to_chars, __cpp_lib_to_chars
-#include <iomanip>  //  std::setprecision
-#include <limits>  //  std::numeric_limits
-#include <locale>  //  std::locale
-#include <sstream>  //  std::ostringstream
-#include <string>  //  std::string
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  A round-trip form of a finite `float` or `double`: the shortest one through std::to_chars where the
-         *  standard library has it for floating point, otherwise max_digits10 significant digits (17 for double, 9
-         *  for float) in the classic locale, so the user's locale never puts a comma in.
-         */
-        template<class F>
-        std::string round_trip_digits(F value) {
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-            char buffer[64];
-            const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), value);
-            return std::string(buffer, converted.ptr);
-#else
-            std::ostringstream stream;
-            stream.imbue(std::locale::classic());
-            stream << std::setprecision(std::numeric_limits<F>::max_digits10) << value;
-            return stream.str();
-#endif
-        }
-    }
-}
-
 namespace psql_orm {
     namespace internal {
 
@@ -6908,42 +7846,37 @@ namespace psql_orm {
 #include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
-#include <type_traits>  //  std::void_t, std::false_type, std::true_type
-#include <utility>  //  std::declval
 
 
 namespace psql_orm {
     namespace internal {
-        template<class Traits, class SFINAE = void>
-        struct has_accepts : std::false_type {};
-
-        template<class Traits>
-        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
-
-        template<class T>
-        bool accepts_oid(Oid oid) {
-            using traits = type_traits<T>;
-            if constexpr (has_accepts<traits>::value) {
-                return traits::accepts(oid);
-            } else {
-                return oid == traits::oid;
-            }
-        }
-
         /**
          *  Throws type_mismatch if result column `column` cannot be read into a field of type T. Checked once per
-         *  result, before the rows.
+         *  result, before the rows. A type without a fixed OID (oid 0: an enum, an extension type) is compared with
+         *  the OID its name has on the connection of the result.
          */
         template<class T>
         void check_column_type(const result &queryResult, int column, std::string_view columnName) {
             using value_type = typename nullable_traits<T>::value_type;
+            using traits = type_traits<value_type>;
             const Oid oid = queryResult.column_type(column);
-            if (!accepts_oid<value_type>(oid)) {
+            const std::string_view typeName = traits::sql_type_name;
+            Oid expected = traits::oid;
+            bool accepted = false;
+            if constexpr (traits::oid == 0) {
+                expected = queryResult.type_oid(typeName);
+                accepted = expected != 0 && oid == expected;
+            } else {
+                accepted = accepts_oid<value_type>(oid);
+            }
+            if (!accepted) {
                 throw std::system_error(make_error_code(orm_error_code::type_mismatch),
                                         "column \"" + std::string(columnName) + "\": type OID " +
                                             std::to_string(oid) + " received, " +
-                                            std::to_string(type_traits<value_type>::oid) + " (" +
-                                            std::string(type_traits<value_type>::sql_type_name) + ") expected");
+                                            (expected != 0 ? std::to_string(expected) + " (" + std::string(typeName) +
+                                                                 ") expected"
+                                                           : "type " + std::string(typeName) +
+                                                                 " expected, it is not in the database"));
             }
         }
 
@@ -7536,6 +8469,100 @@ namespace psql_orm {
     }
 }
 
+// #include "sync_schema/enum_plan.hpp"
+
+#include <algorithm>  //  std::find
+#include <string>  //  std::string
+#include <system_error>  //  std::system_error
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  A type of the database by the name of an enum of the storage: whether it exists, whether it is an enum,
+         *  and its labels in their order.
+         */
+        struct enum_description {
+            bool exists = false;
+            bool is_enum = false;
+            std::vector<std::string> labels;
+        };
+
+        /**
+         *  The type `quotedName`, found by the search_path of the session as a cast would find it.
+         */
+        inline enum_description describe_enum(const executor &queries, const std::string &quotedName) {
+            parameters values;
+            values.add(quotedName);
+            enum_description description;
+            const result type =
+                queries.execute("SELECT typtype::text FROM pg_type WHERE oid = to_regtype($1)", values, PGRES_TUPLES_OK);
+            if (type.rows_count() == 0) {
+                return description;
+            }
+            description.exists = true;
+            description.is_enum = read_field<std::string>(type, 0, 0, "typtype") == "e";
+            const result labels = queries.execute(
+                "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = to_regtype($1) ORDER BY enumsortorder",
+                values,
+                PGRES_TUPLES_OK);
+            for (int row = 0; row < labels.rows_count(); ++row) {
+                description.labels.push_back(read_field<std::string>(labels, row, 0, "enumlabel"));
+            }
+            return description;
+        }
+
+        /**
+         *  What turns `existing` into the enum `quotedName` with the labels `declared`: CREATE TYPE if there is no
+         *  such type, otherwise ALTER TYPE ... ADD VALUE for each missing label, placed after the label declared
+         *  before it (before the first label of the type for the first one), so the order of the type follows the
+         *  declaration. Labels only in the database stay, PostgreSQL cannot drop one. A type of that name that is not
+         *  an enum throws type_mismatch.
+         */
+        inline std::vector<std::string> plan_enum(const std::string &quotedName,
+                                                  const std::vector<std::string> &declared,
+                                                  const enum_description &existing) {
+            if (!existing.exists) {
+                std::string labels;
+                for (const std::string &label: declared) {
+                    if (!labels.empty()) {
+                        labels += ", ";
+                    }
+                    labels += string_literal(label);
+                }
+                return {"CREATE TYPE " + quotedName + " AS ENUM (" + labels + ")"};
+            }
+            if (!existing.is_enum) {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        "type " + quotedName + " exists and is not an enum");
+            }
+            const std::string addValue = "ALTER TYPE " + quotedName + " ADD VALUE ";
+            std::vector<std::string> labels = existing.labels;
+            std::vector<std::string> statements;
+            for (std::size_t index = 0; index < declared.size(); ++index) {
+                const std::string &label = declared[index];
+                if (std::find(labels.begin(), labels.end(), label) != labels.end()) {
+                    continue;
+                }
+                if (index > 0) {
+                    const std::string &previous = declared[index - 1];
+                    statements.push_back(addValue + string_literal(label) + " AFTER " + string_literal(previous));
+                    labels.insert(std::find(labels.begin(), labels.end(), previous) + 1, label);
+                } else if (!labels.empty()) {
+                    statements.push_back(addValue + string_literal(label) + " BEFORE " + string_literal(labels.front()));
+                    labels.insert(labels.begin(), label);
+                } else {
+                    statements.push_back(addValue + string_literal(label));
+                    labels.push_back(label);
+                }
+            }
+            return statements;
+        }
+    }
+}
+
 // #include "types/primary_key_value.hpp"
 
 #include <cmath>  //  std::ldexp, std::isnan, std::isinf, std::fabs
@@ -7727,17 +8754,118 @@ namespace psql_orm {
         struct last_is_returning<A, Args...>
             : std::conditional_t<sizeof...(Args) == 0, is_returning<A>, last_is_returning<Args...>> {};
         
+        template<class T>
+        struct is_storage_table : std::negation<is_enum_declaration<T>> {};
+        
+        template<template<class> class Predicate, class T>
+        auto select_element(T &element) {
+            if constexpr (Predicate<T>::value) {
+                return std::make_tuple(std::move(element));
+            } else {
+                return std::tuple<>();
+            }
+        }
+        
+        /**
+         *  The elements of make_storage for which Predicate holds, in their order, moved out of `elements`.
+         */
+        template<template<class> class Predicate, class ...Ts, std::size_t ...Is>
+        auto select_elements(std::tuple<Ts...> &elements, std::index_sequence<Is...>) {
+            return std::tuple_cat(select_element<Predicate>(std::get<Is>(elements))...);
+        }
+        
+        template<template<class> class Predicate, class ...Ts>
+        auto select_elements(std::tuple<Ts...> &elements) {
+            return select_elements<Predicate>(elements, std::make_index_sequence<sizeof...(Ts)>{});
+        }
+        
+        /**
+         *  A column of type V (or of arrays of V) is allowed by the enums of the storage: V is not an enum of
+         *  make_enum, or the storage declares it.
+         */
+        template<class V, class Enums, class SFINAE = void>
+        struct enum_declared_in : std::true_type {};
+        
+        template<class E, class Enums>
+        struct enum_declared_in<E, Enums, std::enable_if_t<is_declared_enum<E>::value>>
+            : tuple_contains<enum_t<E>, Enums> {};
+        
+        template<class T, class Enums>
+        struct enum_declared_in<std::vector<T>, Enums, std::enable_if_t<!std::is_same<T, std::byte>::value>>
+            : enum_declared_in<typename nullable_traits<T>::value_type, Enums> {};
+        
+        template<class Enums, class Element>
+        struct element_enums_declared : std::true_type {};
+        
+        template<class Enums, class M, class ...Opts>
+        struct element_enums_declared<Enums, column_t<M, Opts...>>
+            : enum_declared_in<typename nullable_traits<typename column_t<M, Opts...>::field_type>::value_type,
+                               Enums> {};
+        
+        template<class Enums, class Table>
+        struct table_enums_declared : std::true_type {};
+        
+        template<class Enums, class O, class ...Es>
+        struct table_enums_declared<Enums, table_t<O, Es...>>
+            : std::conjunction<element_enums_declared<Enums, Es>...> {};
+        
+        template<class Enums, class Tables>
+        struct tables_enums_declared;
+        
+        template<class Enums, class ...Tables>
+        struct tables_enums_declared<Enums, std::tuple<Tables...>>
+            : std::conjunction<table_enums_declared<Enums, Tables>...> {};
+        
+        inline void add_type_name(std::vector<std::string> &names, std::string name) {
+            if (std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(std::move(name));
+            }
+        }
+        
+        /**
+         *  The names of the types without a fixed OID that a value of V needs: V itself, the element of an array.
+         */
+        template<class V>
+        void add_type_names(std::vector<std::string> &names) {
+            using traits = type_traits<V>;
+            using element_traits = typename element_traits_of<traits>::type;
+            if constexpr (traits::oid == 0) {
+                add_type_name(names, std::string(std::string_view(traits::sql_type_name)));
+            }
+            if constexpr (!std::is_void<element_traits>::value) {
+                if constexpr (element_traits::oid == 0) {
+                    add_type_name(names, std::string(std::string_view(element_traits::sql_type_name)));
+                }
+            }
+        }
+        
+        /**
+         *  The tables and the enums (make_enum) of a storage, in any order among the arguments of make_storage.
+         */
         template<class ...Ts>
         struct storage_t : storage_base {
-            using tables_type = std::tuple<Ts...>;
+            using elements_type = std::tuple<Ts...>;
+            using tables_type = decltype(select_elements<is_storage_table>(std::declval<elements_type &>()));
+            using enums_type = decltype(select_elements<is_enum_declaration>(std::declval<elements_type &>()));
+            
+            static_assert(tables_enums_declared<enums_type, tables_type>::value,
+                          "a column of an enum type needs make_enum<E>(name, labels) among the arguments of "
+                          "make_storage");
             
             tables_type tables;
+            enums_type enums;
             
-            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionString), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), enums(select_elements<is_enum_declaration>(elements)) {
+                this->declare_type_names();
+            }
             
-            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(connection_params connectionParams, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), enums(select_elements<is_enum_declaration>(elements)) {
+                this->declare_type_names();
+            }
             
             /**
              *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
@@ -8545,11 +9673,47 @@ namespace psql_orm {
                 return result;
             }
             
+            /**
+             *  The types without a fixed OID that the storage needs, for the connection to look up when it opens:
+             *  those of the columns and the enums with their arrays.
+             */
+            void declare_type_names() {
+                std::vector<std::string> names;
+                iterate_tuple(this->tables, [&names](auto &table) {
+                    table.for_each_column([&names](auto &column) {
+                        using field_type = typename std::decay_t<decltype(column)>::field_type;
+                        add_type_names<typename nullable_traits<field_type>::value_type>(names);
+                    });
+                });
+                iterate_tuple(this->enums, [&names](auto &declaration) {
+                    using E = typename std::decay_t<decltype(declaration)>::enum_type;
+                    add_type_names<E>(names);
+                    add_type_names<std::vector<E>>(names);
+                });
+                this->connection.link()->type_names = std::move(names);
+            }
+            
+            /**
+             *  Creates the enums of the storage that the database does not have and adds the labels they miss,
+             *  before the tables, which may use them.
+             */
+            void sync_enums(const executor &queries) {
+                iterate_tuple(this->enums, [&queries](auto &declaration) {
+                    const std::string quotedName = quote_identifier(declaration.name);
+                    std::vector<std::string> labels;
+                    for (const auto &label: declaration.labels) {
+                        labels.push_back(label.second);
+                    }
+                    execute_all(queries, plan_enum(quotedName, labels, describe_enum(queries, quotedName)));
+                });
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
                 try {
+                    this->sync_enums(queries);
                     std::vector<table_plan> plans;
                     std::map<std::string, sync_schema_result> results;
                     iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
@@ -8581,6 +9745,10 @@ namespace psql_orm {
                         }
                         queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
                                         PGRES_COMMAND_OK);
+                        //  the enums created have OIDs now
+                        if (!this->enums_empty()) {
+                            this->connection.look_up_types();
+                        }
                     } else {
                         rollback_sync(queries, inTransaction);
                     }
@@ -8593,6 +9761,10 @@ namespace psql_orm {
                     }
                     throw;
                 }
+            }
+            
+            static constexpr bool enums_empty() {
+                return std::tuple_size<enums_type>::value == 0;
             }
             
             static void rollback_sync(const executor &queries, bool inTransaction) {

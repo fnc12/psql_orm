@@ -113,11 +113,22 @@ namespace psql_orm {
                 this->check_server_settings();
             }
 
+            /**
+             *  Looks up the OIDs of the types without a fixed one that the storage declares (connection_link), anew:
+             *  when the storage connects, after on_open (which may set search_path), and after sync_schema, which may
+             *  have created them.
+             */
+            void look_up_types() {
+                this->connectionLink->types.clear();
+                this->get_executor().look_up_types(this->connectionLink->type_names);
+            }
+
             void close() noexcept {
                 if (this->conn) {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->types.clear();
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
@@ -156,7 +167,7 @@ namespace psql_orm {
             }
 
             executor get_executor() const {
-                return {this->libpqApi, this->conn};
+                return {this->libpqApi, this->conn, this->connectionLink.get()};
             }
 
             const std::shared_ptr<connection_link> &link() const noexcept {

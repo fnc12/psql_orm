@@ -3,8 +3,6 @@
 #include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
-#include <type_traits>  //  std::void_t, std::false_type, std::true_type
-#include <utility>  //  std::declval
 
 #include "../libpq_api.hpp"
 #include "../errors/orm_error_code.hpp"
@@ -14,36 +12,33 @@
 
 namespace psql_orm {
     namespace internal {
-        template<class Traits, class SFINAE = void>
-        struct has_accepts : std::false_type {};
-
-        template<class Traits>
-        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
-
-        template<class T>
-        bool accepts_oid(Oid oid) {
-            using traits = type_traits<T>;
-            if constexpr (has_accepts<traits>::value) {
-                return traits::accepts(oid);
-            } else {
-                return oid == traits::oid;
-            }
-        }
-
         /**
          *  Throws type_mismatch if result column `column` cannot be read into a field of type T. Checked once per
-         *  result, before the rows.
+         *  result, before the rows. A type without a fixed OID (oid 0: an enum, an extension type) is compared with
+         *  the OID its name has on the connection of the result.
          */
         template<class T>
         void check_column_type(const result &queryResult, int column, std::string_view columnName) {
             using value_type = typename nullable_traits<T>::value_type;
+            using traits = type_traits<value_type>;
             const Oid oid = queryResult.column_type(column);
-            if (!accepts_oid<value_type>(oid)) {
+            const std::string_view typeName = traits::sql_type_name;
+            Oid expected = traits::oid;
+            bool accepted = false;
+            if constexpr (traits::oid == 0) {
+                expected = queryResult.type_oid(typeName);
+                accepted = expected != 0 && oid == expected;
+            } else {
+                accepted = accepts_oid<value_type>(oid);
+            }
+            if (!accepted) {
                 throw std::system_error(make_error_code(orm_error_code::type_mismatch),
                                         "column \"" + std::string(columnName) + "\": type OID " +
                                             std::to_string(oid) + " received, " +
-                                            std::to_string(type_traits<value_type>::oid) + " (" +
-                                            std::string(type_traits<value_type>::sql_type_name) + ") expected");
+                                            (expected != 0 ? std::to_string(expected) + " (" + std::string(typeName) +
+                                                                 ") expected"
+                                                           : "type " + std::string(typeName) +
+                                                                 " expected, it is not in the database"));
             }
         }
 
