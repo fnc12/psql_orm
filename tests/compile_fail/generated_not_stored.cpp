@@ -17,5 +17,5 @@ int main() {
                                                  make_column("twice",
                                                              &Item::twice,
                                                              generated_always_as(c(&Item::price) * 2))));
-    storage.create_table<Item>();
+    storage.sync_schema();
 }

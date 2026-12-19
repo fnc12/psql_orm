@@ -43,18 +43,14 @@ namespace {
     }
 }
 
-TEST_CASE("create_table and drop_table: one utility statement each, without parameters") {
+TEST_CASE("drop_table: one utility statement, without parameters") {
     LibpqFake::reset();
     auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
     storage.open();
     LibpqProxy::calls.clear();
-    storage.create_table<Shop>();
     storage.drop_table<OrderLine>();
     
     std::vector<LibpqProxy::Call> expectedCalls;
-    append(expectedCalls,
-           commandCalls(utilityStatement("CREATE TABLE \"shops\" (\"id\" integer NOT NULL PRIMARY KEY, "
-                                         "\"name\" text NOT NULL, UNIQUE (\"name\"))")));
     append(expectedCalls, commandCalls(utilityStatement("DROP TABLE \"order lines\"")));
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE(LibpqFake::liveResults == 0);

@@ -160,9 +160,9 @@ auto storage = make_storage("host=localhost dbname=app",
         make_column("quantity", &Line::quantity, default_value(1)),
         make_column("total", &Line::total, generated_always_as(c(&Line::price) * &Line::quantity).stored()),
         primary_key(&Line::orderId, &Line::position)));
-storage.create_table<Department>();  // CREATE TABLE "departments" ("id" bigint NOT NULL PRIMARY KEY
-                                     //   GENERATED ALWAYS AS IDENTITY, "name" text NOT NULL)
-storage.drop_table<Line>();          // DROP TABLE "lines"
+storage.sync_schema();       // CREATE TABLE "departments" ("id" bigint NOT NULL PRIMARY KEY
+                             //   GENERATED ALWAYS AS IDENTITY, "name" text NOT NULL), and the other tables
+storage.drop_table<Line>();  // DROP TABLE "lines"
 ```
 
 - `NOT NULL` follows the C++ type: every column is `NOT NULL` except `std::optional` ones.

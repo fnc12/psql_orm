@@ -8077,16 +8077,6 @@ namespace psql_orm {
             }
             
             /**
-             *  `CREATE TABLE` for the table of `O` as declared: columns, their constraints and the table constraints
-             *  (D5); constants are written as literals (D7). Tables referenced by foreign keys must exist first.
-             */
-            template<class O>
-            void create_table() {
-                auto &table = find_table_by_object<O>(this->tables);
-                this->get_executor().execute(create_table_sql(this->tables, table), parameters(), PGRES_COMMAND_OK);
-            }
-            
-            /**
              *  `DROP TABLE` for the table of `O`; fails if there is none or another table references it.
              */
             template<class O>

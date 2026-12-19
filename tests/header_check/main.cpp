@@ -46,7 +46,7 @@ namespace {
         expectConnectionError("count", [&storage] { storage.template count<User>(); });
         expectConnectionError("remove", [&storage] { storage.template remove<User>(1); });
         expectConnectionError("remove_all", [&storage] { storage.template remove_all<User>(); });
-        expectConnectionError("create_table", [&storage] { storage.template create_table<User>(); });
+        expectConnectionError("sync_schema", [&storage] { storage.sync_schema(); });
         expectConnectionError("drop_table", [&storage] { storage.template drop_table<User>(); });
         expectConnectionError("set_config", [&storage] { storage.set_config("search_path", "app"); });
         expectConnectionError("server_version", [&storage] { storage.server_version(); });

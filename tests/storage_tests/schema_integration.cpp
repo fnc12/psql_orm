@@ -24,23 +24,11 @@ namespace {
     }
 }
 
-TEST_CASE("create_table and drop_table on a real server: constraints work as declared", "[integration]") {
+TEST_CASE("tables made by sync_schema and dropped by drop_table: constraints work as declared", "[integration]") {
     const std::string connectionString = testConnectionString();
     dropSchemaTables(connectionString);
     auto storage = makeSchemaStorage(connectionString);
-    storage.create_table<Department>();
-    storage.create_table<User>();
-    storage.create_table<Item>();
-    storage.create_table<Shop>();
-    storage.create_table<Product>();
-    storage.create_table<OrderLine>();
-    storage.create_table<Ticket>();
-    storage.create_table<Counter>();
-    REQUIRE_THROWS_MATCHES(storage.create_table<Shop>(),
-                           pg_error,
-                           Catch::Matchers::Predicate<pg_error>([](const pg_error &error) {
-                               return error.code() == sqlstate::duplicate_table;
-                           }));
+    storage.sync_schema();
     
     //  identity always: the id of the object is not sent, the server numbers the rows
     storage.insert(Department{100, "R&D"});

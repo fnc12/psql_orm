@@ -32,7 +32,7 @@ namespace {
     template<class S>
     void fillPeople(const std::string &connectionString, S &storage) {
         execTestSql(connectionString, "DROP TABLE IF EXISTS people");
-        storage.template create_table<Person>();
+        storage.sync_schema();
         storage.insert(Person{0, "ann@example.com", std::string("Ann"), 3});
         storage.insert(Person{0, "bob@EXAMPLE.org", std::nullopt, 0});
         storage.insert(Person{0, "cy@example.com", std::string("Cy"), 10});
