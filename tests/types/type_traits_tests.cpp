@@ -1,5 +1,6 @@
 #include <catch2/catch_all.hpp>
 
+#include <chrono>
 #include <cmath>  //  std::isnan, std::signbit
 #include <cstddef>  //  std::byte, std::size_t
 #include <cstdint>
@@ -69,6 +70,16 @@ TEST_CASE("type_traits: names and OIDs of D8") {
     REQUIRE(type_traits<psql_orm::numeric>::oid == 1700);
     REQUIRE(type_traits<psql_orm::uuid>::sql_type_name == "uuid");
     REQUIRE(type_traits<psql_orm::uuid>::oid == 2950);
+    REQUIRE(type_traits<psql_orm::date>::sql_type_name == "date");
+    REQUIRE(type_traits<psql_orm::date>::oid == 1082);
+    REQUIRE(type_traits<psql_orm::time>::sql_type_name == "time without time zone");
+    REQUIRE(type_traits<psql_orm::time>::oid == 1083);
+    REQUIRE(type_traits<psql_orm::timestamp>::sql_type_name == "timestamp without time zone");
+    REQUIRE(type_traits<psql_orm::timestamp>::oid == 1114);
+    REQUIRE(type_traits<psql_orm::timestamptz>::sql_type_name == "timestamp with time zone");
+    REQUIRE(type_traits<psql_orm::timestamptz>::oid == 1184);
+    REQUIRE(type_traits<psql_orm::interval>::sql_type_name == "interval");
+    REQUIRE(type_traits<psql_orm::interval>::oid == 1186);
 }
 
 TEST_CASE("type_traits: binary form of bool") {
@@ -248,5 +259,106 @@ TEST_CASE("type_traits: binary form of uuid is its 16 bytes") {
     REQUIRE_THROWS_MATCHES(type_traits<uuid>::from_binary(fromHex("a0eebc99")),
                            std::system_error,
                            isTypeMismatch("uuid: 4 bytes received, 16 expected: "
+                                          "Type of a result column does not match the C++ type"));
+}
+
+TEST_CASE("type_traits: binary forms of date, time and timestamp are what the server sends") {
+    using psql_orm::date;
+    using psql_orm::timestamp;
+    //  encode(date_send(...), 'hex'), time_send and timestamp_send on PostgreSQL 17
+    REQUIRE(hexOf(type_traits<date>::to_binary(date(2026, 12, 19))) == "00002679");
+    REQUIRE(hexOf(type_traits<date>::to_binary(date(1970, 1, 1))) == "ffffd533");
+    REQUIRE(hexOf(type_traits<date>::to_binary(date(-43, 3, 15))) == "fff49d7b");
+    REQUIRE(hexOf(type_traits<date>::to_binary(date::infinity())) == "7fffffff");
+    REQUIRE(hexOf(type_traits<date>::to_binary(date::minus_infinity())) == "80000000");
+    REQUIRE(type_traits<date>::from_binary(fromHex("7fda970c")) == date(5874897, 12, 31));
+    REQUIRE(type_traits<date>::from_binary(fromHex("ffffffff")) == date(1999, 12, 31));
+    REQUIRE(type_traits<date>::from_binary(fromHex("80000000")) == date::minus_infinity());
+
+    REQUIRE(hexOf(type_traits<psql_orm::time>::to_binary(psql_orm::time(12, 34, 56, 500000))) ==
+            "0000000a8be1bd20");
+    REQUIRE(hexOf(type_traits<psql_orm::time>::to_binary(psql_orm::time(24, 0, 0))) == "000000141dd76000");
+    REQUIRE(type_traits<psql_orm::time>::from_binary(fromHex("000000141dd75fff")) ==
+            psql_orm::time(23, 59, 59, 999999));
+    REQUIRE(type_traits<psql_orm::time>::from_binary(fromHex("0000000000000000")) == psql_orm::time());
+
+    REQUIRE(hexOf(type_traits<timestamp>::to_binary(
+                timestamp(date(2026, 12, 19), psql_orm::time(10, 11, 12, 345678)))) == "000305f89ce3f64e");
+    REQUIRE(hexOf(type_traits<timestamp>::to_binary(timestamp())) == "fffca2fec4c82000");
+    REQUIRE(hexOf(type_traits<timestamp>::to_binary(timestamp::infinity())) == "7fffffffffffffff");
+    REQUIRE(type_traits<timestamp>::from_binary(fromHex("ff1af9e8fb46d000")) ==
+            timestamp(date(-43, 3, 15), psql_orm::time(12, 0, 0)));
+    REQUIRE(type_traits<timestamp>::from_binary(fromHex("8000000000000000")) == timestamp::minus_infinity());
+
+    REQUIRE_THROWS_MATCHES(type_traits<date>::from_binary(fromHex("00002679ff")),
+                           std::system_error,
+                           isTypeMismatch("date: 5 bytes received, 4 expected: "
+                                          "Type of a result column does not match the C++ type"));
+    REQUIRE_THROWS_MATCHES(type_traits<psql_orm::time>::from_binary(fromHex("00002679")),
+                           std::system_error,
+                           isTypeMismatch("time without time zone: 4 bytes received, 8 expected: "
+                                          "Type of a result column does not match the C++ type"));
+    REQUIRE_THROWS_MATCHES(type_traits<timestamp>::from_binary(fromHex("00")),
+                           std::system_error,
+                           isTypeMismatch("timestamp without time zone: 1 bytes received, 8 expected: "
+                                          "Type of a result column does not match the C++ type"));
+}
+
+TEST_CASE("type_traits: binary form of timestamptz is UTC since 2000, its infinities max() and min()") {
+    using psql_orm::timestamptz;
+    using std::chrono::microseconds;
+    //  timestamptz_send on PostgreSQL 17 of '2026-12-19 10:11:12.345678+05'
+    const timestamptz moment(microseconds(1797657072345678));
+    REQUIRE(hexOf(type_traits<timestamptz>::to_binary(moment)) == "000305f46c01c24e");
+    REQUIRE(type_traits<timestamptz>::from_binary(fromHex("000305f46c01c24e")) == moment);
+    REQUIRE(hexOf(type_traits<timestamptz>::to_binary(timestamptz())) == "fffca2fec4c82000");
+    REQUIRE(type_traits<timestamptz>::from_binary(fromHex("0000000000000000")) ==
+            timestamptz(microseconds(946684800000000)));
+    REQUIRE(hexOf(type_traits<timestamptz>::to_binary(timestamptz::max())) == "7fffffffffffffff");
+    REQUIRE(hexOf(type_traits<timestamptz>::to_binary(timestamptz::min())) == "8000000000000000");
+    REQUIRE(type_traits<timestamptz>::from_binary(fromHex("7fffffffffffffff")) == timestamptz::max());
+    REQUIRE(type_traits<timestamptz>::from_binary(fromHex("8000000000000000")) == timestamptz::min());
+    REQUIRE(roundTrip(timestamptz(microseconds(-1))) == timestamptz(microseconds(-1)));
+
+    //  every later time_point is a timestamp the server keeps (294247-01-10 04:00:54.775806 UTC)
+    REQUIRE(hexOf(type_traits<timestamptz>::to_binary(timestamptz::max() - microseconds(1))) == "7ffca2fec4c81ffe");
+
+    //  what the server does not keep, and what it keeps beyond the microseconds since 1970 in int64
+    const auto isInvalidTimestamp = [](std::string message) {
+        return Catch::Matchers::Predicate<std::system_error>([message](const std::system_error &error) {
+            return error.code() == orm_error_code::invalid_timestamp && std::string(error.what()) == message;
+        });
+    };
+    REQUIRE_THROWS_MATCHES(type_traits<timestamptz>::to_binary(timestamptz::min() + microseconds(1)),
+                           std::system_error,
+                           isInvalidTimestamp("-9223372036854775807 microseconds since 1970-01-01 UTC: "
+                                              "Not a timestamp PostgreSQL keeps"));
+    REQUIRE_THROWS_MATCHES(type_traits<timestamptz>::from_binary(fromHex("7fffff5bb3b29fff")),
+                           std::system_error,
+                           isInvalidTimestamp("294276-12-31 23:59:59.999999+00 does not fit timestamptz: "
+                                              "Not a timestamp PostgreSQL keeps"));
+    REQUIRE_THROWS_MATCHES(type_traits<timestamptz>::from_binary(fromHex("0000")),
+                           std::system_error,
+                           isTypeMismatch("timestamp with time zone: 2 bytes received, 8 expected: "
+                                          "Type of a result column does not match the C++ type"));
+}
+
+TEST_CASE("type_traits: binary form of interval is microseconds, days, months") {
+    using psql_orm::interval;
+    //  encode(interval_send(...), 'hex') on PostgreSQL 17
+    REQUIRE(hexOf(type_traits<interval>::to_binary(interval{14, 3, 14706500000})) ==
+            "000000036c9361a0000000030000000e");
+    REQUIRE(hexOf(type_traits<interval>::to_binary(interval{-1, 2, 1000000})) == "00000000000f424000000002ffffffff");
+    REQUIRE(hexOf(type_traits<interval>::to_binary(interval::infinity())) == "7fffffffffffffff7fffffff7fffffff");
+    REQUIRE(hexOf(type_traits<interval>::to_binary(interval::minus_infinity())) ==
+            "80000000000000008000000080000000");
+    REQUIRE(type_traits<interval>::from_binary(fromHex("00000000d693a400ffffffff00000000")) ==
+            interval{0, -1, 3600000000});
+    REQUIRE(type_traits<interval>::from_binary(fromHex("ffffffeaa04b29ff0000000000000000")) ==
+            interval{0, 0, -91800000001});
+    REQUIRE(type_traits<interval>::from_binary(fromHex("000000000000000000000003fffffff2")) == interval{-14, 3, 0});
+    REQUIRE_THROWS_MATCHES(type_traits<interval>::from_binary(fromHex("0000000000000000")),
+                           std::system_error,
+                           isTypeMismatch("interval: 8 bytes received, 16 expected: "
                                           "Type of a result column does not match the C++ type"));
 }

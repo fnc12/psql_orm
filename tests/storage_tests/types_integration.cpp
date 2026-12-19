@@ -1,5 +1,6 @@
 #include <catch2/catch_all.hpp>
 
+#include <chrono>
 #include <cmath>  //  std::isnan, std::signbit
 #include <cstddef>  //  std::byte
 #include <cstdint>
@@ -323,4 +324,168 @@ TEST_CASE("bytea, numeric and uuid survive the round trip through a real server"
     }
     REQUIRE(caught);
     execTestSql(connectionString, "DROP TABLE psql_orm_payments");
+}
+
+TEST_CASE("date, time, timestamp, timestamptz and interval survive the round trip through a real server",
+          "[integration]") {
+    struct Event {
+        int32_t id = 0;
+        date day;
+        psql_orm::time starts;
+        timestamp local;
+        timestamptz moment;
+        interval length;
+        std::optional<timestamptz> finished;
+    };
+    const std::string connectionString = testConnectionString();
+    execTestSql(connectionString, "DROP TABLE IF EXISTS psql_orm_events");
+    //  the binary format and the literals do not depend on the settings of the session
+    const std::string otherSettings =
+        connectionString + " options='-c TimeZone=Asia/Almaty -c DateStyle=SQL,DMY -c IntervalStyle=sql_standard'";
+    auto storage = make_storage(
+        otherSettings,
+        make_table<Event>(
+            "psql_orm_events",
+            make_column("id", &Event::id, primary_key()),
+            make_column("day",
+                        &Event::day,
+                        default_value(date(2026, 12, 19)),
+                        check(c(&Event::day) > date(-99, 1, 1))),
+            make_column("starts", &Event::starts, default_value(psql_orm::time(9, 30, 0))),
+            make_column("local", &Event::local, default_value(timestamp::infinity())),
+            make_column("moment",
+                        &Event::moment,
+                        default_value(timestamptz(std::chrono::microseconds(1797657072345678)))),
+            make_column("length", &Event::length, default_value(interval{-1, 2, -91800000001})),
+            make_column("finished", &Event::finished)));
+    using results_t = std::map<std::string, sync_schema_result>;
+    REQUIRE(storage.sync_schema() == results_t{{"psql_orm_events", sync_schema_result::new_table_created}});
+    REQUIRE(storage.sync_schema() == results_t{{"psql_orm_events", sync_schema_result::already_in_sync}});
+    REQUIRE(execTestSql(connectionString,
+                        "SET TimeZone = 'UTC'; SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod) "
+                        "|| ' ' || coalesce(pg_get_expr(adbin, adrelid), '-'), ', ' ORDER BY attnum) FROM "
+                        "pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum "
+                        "WHERE attrelid = 'psql_orm_events'::regclass AND attnum > 0") ==
+            "id integer -, day date '2026-12-19'::date, starts time without time zone '09:30:00'::time without "
+            "time zone, local timestamp without time zone 'infinity'::timestamp without time zone, moment "
+            "timestamp with time zone '2026-12-19 05:11:12.345678+00'::timestamp with time zone, length interval "
+            "'-1 mons +2 days -25:30:00.000001'::interval, finished timestamp with time zone -");
+
+    const std::vector<Event> events{
+        {1,
+         date(2026, 12, 19),
+         psql_orm::time(10, 11, 12, 345678),
+         timestamp(date(2026, 12, 19), psql_orm::time(10, 11, 12, 345678)),
+         timestamptz(std::chrono::microseconds(1797657072345678)),
+         interval{14, 3, 14706500000},
+         std::nullopt},
+        {2,
+         date(-43, 3, 15),
+         psql_orm::time(24, 0, 0),
+         timestamp(date(-4713, 11, 24), psql_orm::time()),
+         timestamptz(std::chrono::microseconds(-63517780800000000)),
+         interval{0, -1, 3600000000},
+         timestamptz::max()},
+        {3,
+         date::infinity(),
+         psql_orm::time(),
+         timestamp(date(294276, 12, 31), psql_orm::time(23, 59, 59, 999999)),
+         timestamptz::min(),
+         interval{0, 0, -1},
+         timestamptz()},
+        {4,
+         date(5874897, 12, 31),
+         psql_orm::time(0, 0, 0, 1),
+         timestamp::minus_infinity(),
+         timestamptz(std::chrono::microseconds(-1)),
+         interval{},
+         timestamptz(std::chrono::microseconds(1))},
+    };
+    for (const Event &event: events) {
+        storage.insert(event);
+    }
+    for (const Event &event: events) {
+        INFO(event.id);
+        const Event stored = storage.get<Event>(event.id);
+        REQUIRE(stored.day == event.day);
+        REQUIRE(stored.starts == event.starts);
+        REQUIRE(stored.local == event.local);
+        REQUIRE(stored.moment == event.moment);
+        REQUIRE(stored.length == event.length);
+        REQUIRE(stored.finished == event.finished);
+    }
+
+    //  the server stored the values, not their text: compare with what it prints itself, and str() with that
+    const std::string printed = "SET DateStyle = ISO; SET IntervalStyle = postgres; SET TimeZone = 'UTC'; "
+                                "SELECT concat_ws(',', day, starts, local, moment, length, finished) FROM "
+                                "psql_orm_events WHERE id = ";
+    REQUIRE(execTestSql(connectionString, printed + "1") ==
+            "2026-12-19,10:11:12.345678,2026-12-19 10:11:12.345678,2026-12-19 05:11:12.345678+00,"
+            "1 year 2 mons 3 days 04:05:06.5");
+    REQUIRE(execTestSql(connectionString, printed + "2") ==
+            "0044-03-15 BC,24:00:00,4714-11-24 00:00:00 BC,0044-03-15 12:00:00+00 BC,-1 days +01:00:00,infinity");
+    REQUIRE(execTestSql(connectionString, printed + "3") ==
+            "infinity,00:00:00,294276-12-31 23:59:59.999999,-infinity,-00:00:00.000001,1970-01-01 00:00:00+00");
+    REQUIRE(execTestSql(connectionString, printed + "4") ==
+            "5874897-12-31,00:00:00.000001,-infinity,1969-12-31 23:59:59.999999+00,00:00:00,"
+            "1970-01-01 00:00:00.000001+00");
+    for (const Event &event: events) {
+        INFO(event.id);
+        REQUIRE(execTestSql(connectionString,
+                            "SET DateStyle = ISO; SET IntervalStyle = postgres; SELECT concat_ws(',', day, starts, "
+                            "local, length) FROM psql_orm_events WHERE id = " +
+                                std::to_string(event.id)) == event.day.str() + "," + event.starts.str() + "," +
+                                                                 event.local.str() + "," + event.length.str());
+    }
+
+    //  values in conditions are parameters of their type; the defaults are the constants of the schema
+    REQUIRE(storage.count<Event>(where(c(&Event::day) < date::infinity())) == 3);
+    REQUIRE(storage.count<Event>(where(c(&Event::moment) > timestamptz())) == 1);
+    REQUIRE(storage.count<Event>(where(c(&Event::length) == interval{0, 0, 3600000000 - 86400000000})) == 1);
+    REQUIRE(storage.min(&Event::day) == date(-43, 3, 15));
+    REQUIRE(storage.max(&Event::local) == timestamp(date(294276, 12, 31), psql_orm::time(23, 59, 59, 999999)));
+    REQUIRE(storage.select(&Event::finished, where(c(&Event::id) == 2)) ==
+            std::vector<std::optional<timestamptz>>{timestamptz::max()});
+    execTestSql(connectionString, "INSERT INTO psql_orm_events (id) VALUES (5)");
+    const Event defaults = storage.get<Event>(5);
+    REQUIRE(defaults.day == date(2026, 12, 19));
+    REQUIRE(defaults.starts == psql_orm::time(9, 30, 0));
+    REQUIRE(defaults.local == timestamp::infinity());
+    REQUIRE(defaults.moment == timestamptz(std::chrono::microseconds(1797657072345678)));
+    REQUIRE(defaults.length == interval{-1, 2, -91800000001});
+
+    //  the check of the schema compares a date parameter
+    bool caught = false;
+    try {
+        storage.insert(Event{6, date(-200, 1, 1), {}, {}, {}, {}, std::nullopt});
+    } catch (const pg_error &error) {
+        caught = true;
+        REQUIRE(error.code() == sqlstate::check_violation);
+    }
+    REQUIRE(caught);
+    execTestSql(connectionString, "DROP TABLE psql_orm_events");
+}
+
+TEST_CASE("a timestamptz the server keeps beyond the microseconds since 1970 is invalid_timestamp",
+          "[integration]") {
+    struct Moment {
+        int32_t id = 0;
+        timestamptz at;
+    };
+    const std::string connectionString = testConnectionString();
+    execTestSql(connectionString, "DROP TABLE IF EXISTS psql_orm_moments");
+    execTestSql(connectionString, "CREATE TABLE psql_orm_moments (id integer PRIMARY KEY, at timestamptz NOT NULL)");
+    execTestSql(connectionString, "INSERT INTO psql_orm_moments VALUES (1, '294276-12-31 23:59:59.999999+00')");
+    auto storage = make_storage(connectionString,
+                                make_table<Moment>("psql_orm_moments",
+                                                   make_column("id", &Moment::id, primary_key()),
+                                                   make_column("at", &Moment::at)));
+    REQUIRE_THROWS_MATCHES(storage.get<Moment>(1),
+                           std::system_error,
+                           Catch::Matchers::Predicate<std::system_error>([](const std::system_error &error) {
+                               return error.code() == orm_error_code::invalid_timestamp &&
+                                   std::string(error.what()) == "294276-12-31 23:59:59.999999+00 does not fit "
+                                                                "timestamptz: Not a timestamp PostgreSQL keeps";
+                           }));
+    execTestSql(connectionString, "DROP TABLE psql_orm_moments");
 }
