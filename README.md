@@ -86,6 +86,11 @@ storage.get<User>(1);                  // SELECT "id", "name" FROM "users" WHERE
 | `std::vector<std::byte>` | `bytea` |
 | `psql_orm::numeric` | `numeric` |
 | `psql_orm::uuid` | `uuid` |
+| `psql_orm::date` | `date` |
+| `psql_orm::time` | `time` |
+| `psql_orm::timestamp` | `timestamp` |
+| `psql_orm::timestamptz` (`std::chrono::sys_time<std::chrono::microseconds>`) | `timestamptz` |
+| `psql_orm::interval` | `interval` |
 | `std::optional<T>` | `T` or `NULL` |
 
 Unsigned integers do not compile: PostgreSQL has no unsigned types. The type of every result column is checked against
@@ -120,6 +125,56 @@ storage.get<Payment>(psql_orm::uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
 - `std::vector<std::byte>` is `bytea`, the bytes as they are; every other `std::vector` will be an array (plan item 13).
 - As constants of the schema (`default_value`, `check`) they are written as `'12.50'::numeric`,
   `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid` and `'\x000aff'::bytea`.
+
+Dates and times travel in the binary form of the server, so `DateStyle`, `IntervalStyle` and `TimeZone` of the
+session never change what is read or written. `timestamp` (a local date and time) and `timestamptz` (a moment in
+time) are distinct C++ types, because confusing them is the most common PostgreSQL bug.
+
+```cpp
+struct Event {
+    int32_t id = 0;
+    psql_orm::date day;              // 2026-12-19
+    psql_orm::time starts;           // 10:11:12.345678
+    psql_orm::timestamp local;       // 2026-12-19 10:11:12.345678, no time zone
+    psql_orm::timestamptz moment;    // a time_point of system_clock in microseconds, UTC
+    psql_orm::interval length;       // months, days, microseconds
+};
+psql_orm::date day(2026, 12, 19);                       // year 0 is 1 BC: date(-43, 3, 15) is 0044-03-15 BC
+psql_orm::time starts(10, 11, 12, 345678);              // or time(std::chrono::hours(10) + std::chrono::minutes(11))
+psql_orm::timestamp local(day, starts);
+auto moment = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now());
+psql_orm::interval length{1, 2, 3600000000};            // 1 mon 2 days 01:00:00
+storage.get_all<Event>(where(c(&Event::moment) > moment && c(&Event::day) < psql_orm::date::infinity()));
+```
+
+- `date(year, month, day)` takes a day of the proleptic Gregorian calendar that the server keeps (4714-11-24 BC to
+  5874897-12-31); another one is `std::system_error` with `orm_error_code::invalid_date`. `year()`, `month()`,
+  `day()` give it back; `date::infinity()` and `date::minus_infinity()` are the infinite dates of the server. The
+  default value is 1970-01-01.
+- `time` is microseconds since midnight, 00:00:00 to 24:00:00; `time(hour, minute, second, microsecond)` or
+  `time(std::chrono::microseconds)`, another value is `orm_error_code::invalid_time`. Under `using namespace psql_orm`
+  write `psql_orm::time`, the name of `::time` of `<ctime>` clashes with it.
+- `timestamp(date, time)` within 4714-11-24 BC to 294276-12-31, otherwise `orm_error_code::invalid_timestamp`;
+  `day()` and `time_of_day()` give the parts, `timestamp::infinity()` and `timestamp::minus_infinity()` the infinite
+  values. The default value is 1970-01-01 00:00:00.
+- `timestamptz` is `std::chrono::time_point<std::chrono::system_clock, std::chrono::microseconds>`, the same type as
+  `std::chrono::sys_time<std::chrono::microseconds>` of C++20; its `max()` and `min()` are `infinity` and
+  `-infinity` of the server. A value the server does not keep is `orm_error_code::invalid_timestamp` when it is sent,
+  and so are the last 29 years the server keeps (after 294247-01-10), which do not fit the microseconds since 1970 in
+  `int64_t`, when they are read.
+- `interval` has the three fields PostgreSQL keeps, `months`, `days` and `microseconds`, each with its own sign; they
+  are never converted into one another. `==` compares the fields, while the server compares intervals normalized
+  (`'1 day' = '24:00:00'` is true there). `interval::infinity()` and `interval::minus_infinity()` are those of
+  PostgreSQL 17.
+- `str()` of `date`, `time`, `timestamp` and `interval` gives the text the server prints with `DateStyle` ISO and
+  `IntervalStyle` postgres: `0044-03-15 BC`, `24:00:00`, `2026-12-19 10:11:12.5`, `-1 days +01:00:00`.
+- With the C++20 calendar of the standard library (`__cpp_lib_chrono` 201907) a `date` is also made from
+  `std::chrono::year_month_day` and `std::chrono::sys_days` and converts to them explicitly, and a `timestamp` from
+  and to `std::chrono::local_time<std::chrono::microseconds>`.
+- As constants of the schema they are written as `'2026-12-19'::date`, `'10:11:12.5'::time without time zone`,
+  `'2026-12-19 10:11:12.5'::timestamp without time zone`, `'2026-12-19 05:11:12.5+00'::timestamp with time zone`
+  (with the offset, so `TimeZone` does not matter) and `'+1 mons +2 days -01:00:00'::interval` (every field with its
+  sign, so `IntervalStyle` does not matter).
 
 A primary key may have several columns (see Schema): pass one id per key column, in the order of the key, to `get`
 and `remove`; `update` compares all of them.

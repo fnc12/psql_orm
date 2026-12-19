@@ -1,5 +1,6 @@
 #include <catch2/catch_all.hpp>
 
+#include <chrono>
 #include <cmath>  //  std::ldexp
 #include <cstddef>  //  std::byte
 #include <cstdint>
@@ -125,4 +126,34 @@ TEST_CASE("sql_literal: numeric, uuid and bytea") {
     REQUIRE(sql_literal(std::vector<std::byte>{std::byte(0x00), std::byte(0x0a), std::byte(0xff)}) ==
             "'\\x000aff'::bytea");
     REQUIRE(sql_literal(std::vector<std::byte>()) == "'\\x'::bytea");
+}
+
+TEST_CASE("sql_literal: date, time, timestamp, timestamptz and interval") {
+    using psql_orm::date;
+    using psql_orm::interval;
+    using psql_orm::timestamp;
+    using psql_orm::timestamptz;
+    REQUIRE(sql_literal(date(2026, 12, 19)) == "'2026-12-19'::date");
+    REQUIRE(sql_literal(date(-43, 3, 15)) == "'0044-03-15 BC'::date");
+    REQUIRE(sql_literal(date::infinity()) == "'infinity'::date");
+    REQUIRE(sql_literal(psql_orm::time(10, 0, 0, 120000)) == "'10:00:00.12'::time without time zone");
+    REQUIRE(sql_literal(timestamp(date(2026, 12, 19), psql_orm::time(10, 11, 12, 345678))) ==
+            "'2026-12-19 10:11:12.345678'::timestamp without time zone");
+    REQUIRE(sql_literal(timestamp::minus_infinity()) == "'-infinity'::timestamp without time zone");
+    //  the offset is written, so the TimeZone of the session does not matter
+    REQUIRE(sql_literal(timestamptz(std::chrono::microseconds(1797657072345678))) ==
+            "'2026-12-19 05:11:12.345678+00'::timestamp with time zone");
+    REQUIRE(sql_literal(timestamptz(std::chrono::microseconds(-63517780800000000))) ==
+            "'0044-03-15 12:00:00+00 BC'::timestamp with time zone");
+    REQUIRE(sql_literal(timestamptz::max()) == "'infinity'::timestamp with time zone");
+    //  every field with its sign, read alike whatever IntervalStyle is
+    REQUIRE(sql_literal(interval{1, 2, -91800000001}) == "'+1 mons +2 days -25:30:00.000001'::interval");
+    REQUIRE(sql_literal(interval{-1, 2, 1000000}) == "'-1 mons +2 days +00:00:01'::interval");
+    REQUIRE(sql_literal(interval{}) == "'+0 mons +0 days +00:00:00'::interval");
+    REQUIRE(sql_literal(interval{std::numeric_limits<std::int32_t>::min(),
+                                 0,
+                                 std::numeric_limits<std::int64_t>::min() + 1}) ==
+            "'-2147483648 mons +0 days -2562047788:00:54.775807'::interval");
+    REQUIRE(sql_literal(interval::infinity()) == "'infinity'::interval");
+    REQUIRE(sql_literal(std::optional<interval>()) == "NULL");
 }
