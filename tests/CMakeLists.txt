@@ -53,6 +53,8 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/select_mock.cpp
         storage_tests/sync_schema_integration.cpp
         storage_tests/sync_schema_mock.cpp
+        storage_tests/transactions_integration.cpp
+        storage_tests/transactions_mock.cpp
         storage_tests/types_integration.cpp
         storage_tests/writes_integration.cpp
         storage_tests/writes_mock.cpp
@@ -99,4 +101,6 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(join_without_constraint "a join takes on.*or using_")
     psql_orm_compile_fail(select_not_a_clause "a clause of select is expected: from<T>.*, a join")
     psql_orm_compile_fail(two_group_bys "one group_by.*: it takes several expressions")
+    psql_orm_compile_fail(transaction_without_bool "the function of a transaction returns bool: true commits")
+    psql_orm_compile_fail(two_isolations "one isolation::.*, one access::.*and one deferrable.* at most")
 endif()
