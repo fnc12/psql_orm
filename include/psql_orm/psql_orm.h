@@ -867,7 +867,13 @@ namespace psql_orm {
 
         explicit operator std::chrono::year_month_day() const {
             this->throw_if_infinite();
-            return std::chrono::year_month_day(std::chrono::year(this->year()),
+            const int year = this->year();
+            //  std::chrono::year keeps [-32767, 32767], the server keeps more
+            if (year < int(std::chrono::year::min()) || year > int(std::chrono::year::max())) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_date),
+                                        this->str() + " is out of the range of std::chrono::year");
+            }
+            return std::chrono::year_month_day(std::chrono::year(year),
                                                std::chrono::month(this->month()),
                                                std::chrono::day(this->day()));
         }
