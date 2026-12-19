@@ -2,12 +2,13 @@
 
 #include <cstdint>  //  std::int64_t
 #include <optional>  //  std::optional
-#include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::integral_constant,
-                        //  std::conditional_t
+#include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::is_floating_point,
+                        //  std::integral_constant, std::conditional_t
 
 #include "../column_traits.hpp"
 #include "../types/nullable.hpp"
 #include "../types/type_traits.hpp"
+#include "../types/numeric.hpp"
 #include "expression.hpp"
 #include "aggregates.hpp"
 #include "cast.hpp"
@@ -59,29 +60,39 @@ namespace psql_orm {
             using type = std::int64_t;
         };
 
+        /**
+         *  The types sum(...) and avg(...) take: the integers, numeric, real and double precision.
+         */
+        template<class T>
+        struct is_summable
+            : std::integral_constant<bool, is_small_integer<T>::value || std::is_same<T, std::int64_t>::value ||
+                                               std::is_same<T, numeric>::value || std::is_same<T, float>::value ||
+                                               std::is_same<T, double>::value> {};
+
+        /**
+         *  sum of smallint and integer is bigint, of bigint and numeric numeric, of real and double precision the
+         *  type itself.
+         */
         template<class E, class F>
         struct expression_type<aggregate_t<sum_function, E, F>> {
             using value_type = aggregated_type_t<E>;
-            static_assert(!std::is_same<value_type, std::int64_t>::value,
-                          "sum of a bigint is numeric in PostgreSQL: select it as "
-                          "cast<std::optional<int64_t>>(sum(...))");
-            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
-                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
-                          "sum(...) takes smallint, integer, bigint, real or double precision");
+            static_assert(is_summable<value_type>::value,
+                          "sum(...) takes smallint, integer, bigint, numeric, real or double precision");
+            using sum_type = std::conditional_t<std::is_same<value_type, std::int64_t>::value, numeric, value_type>;
             using type =
-                std::optional<std::conditional_t<is_small_integer<value_type>::value, std::int64_t, value_type>>;
+                std::optional<std::conditional_t<is_small_integer<value_type>::value, std::int64_t, sum_type>>;
         };
 
+        /**
+         *  avg of the integers and numeric is numeric, of real and double precision double precision.
+         */
         template<class E, class F>
         struct expression_type<aggregate_t<avg_function, E, F>> {
             using value_type = aggregated_type_t<E>;
-            static_assert(!std::is_integral<value_type>::value,
-                          "avg of an integer is numeric in PostgreSQL: select it as "
-                          "cast<std::optional<double>>(avg(...))");
-            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
-                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
-                          "avg(...) takes smallint, integer, bigint, real or double precision");
-            using type = std::optional<double>;
+            static_assert(is_summable<value_type>::value,
+                          "avg(...) takes smallint, integer, bigint, numeric, real or double precision");
+            using type =
+                std::optional<std::conditional_t<std::is_floating_point<value_type>::value, double, numeric>>;
         };
 
         template<class E, class F>
