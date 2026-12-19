@@ -336,6 +336,66 @@ aggregate; `storage.sum` of a `bigint` column and `storage.avg` of an integer on
 not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`. When the clauses leave no row at all
 (`group_by`, `limit(0)`, `offset`), `count` is 0 and the others `std::nullopt`.
 
+## Transactions
+
+```cpp
+storage.transaction([&] {
+    storage.insert(user);
+    storage.update(account);
+    return true;  // commits; false rolls back; an exception rolls back and is rethrown
+});
+
+storage.transaction(isolation::serializable, access::read_only, deferrable(), [&] {
+    report = storage.select(...);
+    return true;
+});
+
+storage.transaction([&] {
+    storage.insert(order);
+    storage.savepoint("lines", [&] {   // SAVEPOINT "lines"
+        storage.insert_range(lines.begin(), lines.end());
+        return valid(lines);           // RELEASE SAVEPOINT, or ROLLBACK TO SAVEPOINT: the order is kept either way
+    });
+    return true;
+});
+
+auto guard = storage.transaction_guard(isolation::repeatable_read);
+storage.insert(user);
+guard.commit();  // without it the destructor of the guard rolls back
+
+storage.begin_transaction(isolation::serializable);  // the statements themselves
+storage.commit();                                     // or storage.rollback()
+```
+
+The options are the modes of `BEGIN`, each at most once and in any order: `isolation::read_committed`,
+`repeatable_read`, `serializable` (and `read_uncommitted`, which PostgreSQL runs as `read_committed`),
+`access::read_only` or `read_write`, `deferrable()` or `deferrable(false)`. Without options the server's defaults of
+the session apply.
+
+- A `transaction(...)` or `transaction_guard()` in a transaction already open is a savepoint of it
+  (`SAVEPOINT "psql_orm_transaction"`): false or an exception rolls back what it did, and the outer transaction goes
+  on. A nested transaction cannot have options: `std::system_error` with `orm_error_code::nested_transaction_options`.
+- After an error the server reports, PostgreSQL aborts the transaction, and a `COMMIT` of it would quietly roll it
+  back. If the function catches such a `pg_error` and returns true anyway, the transaction is rolled back and
+  `std::system_error` with `orm_error_code::transaction_aborted` is thrown; `storage.commit()` does the same. To go
+  on after an error, run the statement that may fail in a nested `transaction` or a `savepoint`.
+- A `COMMIT` the server fails (a deferred constraint, a serialization failure) throws `pg_error`; the transaction has
+  ended.
+- Serialization failures are not retried, since a retry runs the function again. The loop is the application's:
+
+```cpp
+for (;;) {
+    try {
+        storage.transaction(isolation::serializable, [&] { ...; return true; });
+        break;
+    } catch (const pg_error &error) {
+        if (!error.is_serialization_failure()) {
+            throw;
+        }
+    }
+}
+```
+
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
