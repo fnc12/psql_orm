@@ -225,3 +225,30 @@ TEST_CASE("storage.count, sum, avg, min, max: no row with group_by, limit or off
                           {int32('\1')})});
     REQUIRE(LibpqFake::liveResults == 0);
 }
+
+TEST_CASE("select: sum of bigint and avg of an integer are numeric") {
+    LibpqFake::reset();
+    auto storage = makeSelectStorage();
+    storage.open();
+    LibpqProxy::calls.clear();
+
+    //  numeric_send of 18446744073709551614 and of 8.5000000000000000
+    LibpqFake::replies.push_back(
+        rows({1700, 1700},
+             {{binary("\0\5\0\4\0\0\0\0\x07\x34\x1a\x58\x02\xe1\x03\xbb\x06\x4e"),
+               binary("\0\2\0\0\0\0\0\x10\0\x08\x13\x88")}}));
+    auto aggregates = storage.select(columns(sum(&User::id), avg(&User::visits)));
+    STATIC_REQUIRE(std::is_same<decltype(aggregates),
+                                std::vector<std::tuple<std::optional<numeric>, std::optional<numeric>>>>::value);
+    REQUIRE(aggregates.size() == 1);
+    REQUIRE(std::get<0>(aggregates[0]) == numeric("18446744073709551614"));
+    REQUIRE(std::get<1>(aggregates[0]) == numeric("8.5000000000000000"));
+
+    //  avg of double precision stays double precision
+    STATIC_REQUIRE(std::is_same<decltype(storage.select(avg(&Department::budget))),
+                                std::vector<std::optional<double>>>::value);
+
+    REQUIRE(sentCalls() ==
+            std::vector<LibpqProxy::Call>{
+                statement("SELECT sum(\"users\".\"id\"), avg(\"users\".\"visits\") FROM \"users\"")});
+}

@@ -1,10 +1,13 @@
 #include <catch2/catch_all.hpp>
 
 #include <cmath>  //  std::isnan, std::signbit
+#include <cstddef>  //  std::byte
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "LibpqProxy.hpp"
 #include "psql_orm.hpp"
@@ -215,4 +218,109 @@ TEST_CASE("a column of another type on a real server is type_mismatch", "[integr
                                                                 "column does not match the C++ type";
                            }));
     execTestSql(connectionString, "DROP TABLE psql_orm_wide");
+}
+
+TEST_CASE("bytea, numeric and uuid survive the round trip through a real server", "[integration]") {
+    struct Payment {
+        uuid id;
+        numeric amount;
+        std::optional<numeric> fee;
+        std::vector<std::byte> receipt;
+        std::optional<std::vector<std::byte>> signature;
+    };
+    const std::string connectionString = testConnectionString();
+    execTestSql(connectionString, "DROP TABLE IF EXISTS psql_orm_payments");
+    const std::vector<std::byte> oneOfEach = [] {
+        std::vector<std::byte> bytes;
+        for (int byte = 0; byte < 256; ++byte) {
+            bytes.push_back(std::byte(byte));
+        }
+        return bytes;
+    }();
+    auto storage = make_storage(
+        connectionString,
+        make_table<Payment>("psql_orm_payments",
+                            make_column("id", &Payment::id, primary_key()),
+                            make_column("amount",
+                                        &Payment::amount,
+                                        default_value(numeric("0.00")),
+                                        check(c(&Payment::amount) > numeric("-1e12"))),
+                            make_column("fee", &Payment::fee),
+                            make_column("receipt", &Payment::receipt, default_value(std::vector<std::byte>{})),
+                            make_column("signature", &Payment::signature)));
+    using results_t = std::map<std::string, sync_schema_result>;
+    REQUIRE(storage.sync_schema() == results_t{{"psql_orm_payments", sync_schema_result::new_table_created}});
+    REQUIRE(storage.sync_schema() == results_t{{"psql_orm_payments", sync_schema_result::already_in_sync}});
+    REQUIRE(execTestSql(connectionString,
+                        "SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod) || ' ' || "
+                        "coalesce(pg_get_expr(adbin, adrelid), '-'), ', ' ORDER BY attnum) FROM pg_attribute "
+                        "LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum "
+                        "WHERE attrelid = 'psql_orm_payments'::regclass AND attnum > 0") ==
+            "id uuid -, amount numeric 0.00, fee numeric -, receipt bytea '\\x'::bytea, signature bytea -");
+
+    const std::string huge = "9" + std::string(131071, '0') + "." + std::string(16382, '0') + "1";
+    const std::vector<Payment> payments{
+        {uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+         numeric("12.50"),
+         numeric("0.0001"),
+         {std::byte(0), std::byte('\\'), std::byte('\'')},
+         oneOfEach},
+        {uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"), numeric("-123456789.000123"), std::nullopt, {}, std::nullopt},
+        {uuid(), numeric("NaN"), numeric("Infinity"), {}, std::vector<std::byte>{}},
+        {uuid("00000000-0000-0000-0000-000000000001"), numeric(huge), numeric("-Infinity"), {}, std::nullopt},
+    };
+    for (const Payment &payment: payments) {
+        REQUIRE(storage.insert(payment) == payment.id);
+    }
+    for (const Payment &payment: payments) {
+        INFO(payment.id.str());
+        const Payment stored = storage.get<Payment>(payment.id);
+        REQUIRE(stored.id == payment.id);
+        REQUIRE(stored.amount == payment.amount);
+        REQUIRE(stored.fee == payment.fee);
+        REQUIRE(stored.receipt == payment.receipt);
+        REQUIRE(stored.signature == payment.signature);
+    }
+
+    //  the server stored the values, not their text: compare with what it prints itself
+    REQUIRE(execTestSql(connectionString,
+                        "SELECT concat_ws(',', id, amount, fee, encode(receipt, 'hex'), length(signature), "
+                        "md5(signature)) FROM psql_orm_payments WHERE amount = 12.5") ==
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,12.50,0.0001,005c27,256,e2c865db4162bed963bfaa9ef6ac18f0");
+    REQUIRE(execTestSql(connectionString,
+                        "SELECT concat_ws(',', id, amount, fee IS NULL, length(receipt), signature IS NULL) "
+                        "FROM psql_orm_payments WHERE id = 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'") ==
+            "ffffffff-ffff-ffff-ffff-ffffffffffff,-123456789.000123,t,0,t");
+    REQUIRE(execTestSql(connectionString,
+                        "SELECT amount = '" + huge + "'::numeric FROM psql_orm_payments WHERE fee = '-Infinity'") ==
+            "t");
+
+    //  values in conditions are parameters of their type
+    REQUIRE(storage.get_all<Payment>(where(c(&Payment::amount) > numeric("12.4999")), order_by(&Payment::id))
+                .size() == 3);
+    REQUIRE(storage.count<Payment>(where(c(&Payment::receipt) == std::vector<std::byte>{})) == 3);
+    REQUIRE(storage.sum(&Payment::fee, where(c(&Payment::amount) == numeric("12.5"))) == numeric("0.0001"));
+    REQUIRE(storage.avg(&Payment::amount, where(c(&Payment::amount) < numeric("100"))) ==
+            numeric("-61728388.250061500000"));
+
+    Payment changed = payments[1];
+    changed.amount = numeric("1e-3");
+    changed.signature = std::vector<std::byte>{std::byte(0xff)};
+    storage.update(changed);
+    const Payment updated = storage.get<Payment>(changed.id);
+    REQUIRE(updated.amount.str() == "0.001");
+    REQUIRE(updated.signature == changed.signature);
+    storage.remove<Payment>(uuid("ffffffffffffffffffffffffffffffff"));
+    REQUIRE(storage.count<Payment>() == 3);
+
+    //  the check of the schema compares a numeric parameter
+    bool caught = false;
+    try {
+        storage.insert(Payment{uuid("00000000-0000-0000-0000-000000000002"), numeric("-1e13"), std::nullopt, {}, {}});
+    } catch (const pg_error &error) {
+        caught = true;
+        REQUIRE(error.code() == sqlstate::check_violation);
+    }
+    REQUIRE(caught);
+    execTestSql(connectionString, "DROP TABLE psql_orm_payments");
 }
