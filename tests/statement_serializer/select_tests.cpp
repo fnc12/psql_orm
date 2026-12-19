@@ -33,6 +33,11 @@ namespace {
         double budget = 0;
     };
 
+    struct Team {
+        int64_t id = 0;
+        std::string name;
+    };
+
     const auto tables = std::make_tuple(make_table<User>("users",
                                                          make_column("id", &User::id, primary_key()),
                                                          make_column("email", &User::email),
@@ -42,7 +47,10 @@ namespace {
                                         make_table<Department>("departments",
                                                                make_column("id", &Department::id, primary_key()),
                                                                make_column("name", &Department::name),
-                                                               make_column("budget", &Department::budget)));
+                                                               make_column("budget", &Department::budget)),
+                                        make_table<Team>("teams",
+                                                         make_column("id", &Team::id, primary_key()),
+                                                         make_column("name", &Team::name)));
 
     template<class S, class ...Args>
     select_statement serialize(parameters &values, S selected, const Args &...args) {
@@ -57,11 +65,11 @@ TEST_CASE("select: the selected expressions, FROM of their tables") {
         REQUIRE(statement.sql == "SELECT \"users\".\"email\" FROM \"users\"");
         REQUIRE(statement.names == std::vector<std::string>{"email"});
     }
-    SECTION("columns of two tables without a join: both in FROM, in the order they appear") {
+    SECTION("columns of two tables without a join: both in FROM, in the order they appear, by CROSS JOIN") {
         const select_statement statement =
             serialize(values, columns(&Department::name, &User::id, c(&User::visits)), where(c(&User::id) > 3));
         REQUIRE(statement.sql == "SELECT \"departments\".\"name\", \"users\".\"id\", \"users\".\"visits\" FROM "
-                                 "\"departments\", \"users\" WHERE \"users\".\"id\" > $1");
+                                 "\"departments\" CROSS JOIN \"users\" WHERE \"users\".\"id\" > $1");
         REQUIRE(statement.names == std::vector<std::string>{"name", "id", "visits"});
         REQUIRE(values.size() == 1);
     }
@@ -72,7 +80,7 @@ TEST_CASE("select: the selected expressions, FROM of their tables") {
     }
     SECTION("from<T>() replaces the tables of the columns") {
         const select_statement statement = serialize(values, count(), from<User, Department>());
-        REQUIRE(statement.sql == "SELECT count(*) FROM \"users\", \"departments\"");
+        REQUIRE(statement.sql == "SELECT count(*) FROM \"users\" CROSS JOIN \"departments\"");
     }
     SECTION("no table at all: no FROM") {
         const select_statement statement = serialize(values, columns(1, std::string("x")));
@@ -148,6 +156,26 @@ TEST_CASE("select: every kind of join, ON and USING") {
         REQUIRE(serialize(values, count(), left_join<Department>(on(c(&User::departmentId) == &Department::id))).sql ==
                 "SELECT count(*) FROM \"users\" LEFT JOIN \"departments\" ON \"users\".\"department_id\" = "
                 "\"departments\".\"id\"");
+    }
+    SECTION("ON refers to the first of two tables of FROM: they are joined by CROSS JOIN, not a comma") {
+        REQUIRE(serialize(values,
+                          columns(&User::name, &Team::name),
+                          inner_join<Department>(on(c(&User::departmentId) == &Department::id)))
+                    .sql == "SELECT \"users\".\"name\", \"teams\".\"name\" FROM \"users\" CROSS JOIN \"teams\" "
+                            "INNER JOIN \"departments\" ON \"users\".\"department_id\" = \"departments\".\"id\"");
+        REQUIRE(serialize(values,
+                          &Department::name,
+                          inner_join<Department>(on(c(&User::departmentId) == &Department::id)),
+                          where(c(&Team::id) == 1))
+                    .sql == "SELECT \"departments\".\"name\" FROM \"users\" CROSS JOIN \"teams\" INNER JOIN "
+                            "\"departments\" ON \"users\".\"department_id\" = \"departments\".\"id\" WHERE "
+                            "\"teams\".\"id\" = $1");
+        REQUIRE(serialize(values,
+                          count(),
+                          from<User, Team>(),
+                          inner_join<Department>(on(c(&User::departmentId) == &Department::id)))
+                    .sql == "SELECT count(*) FROM \"users\" CROSS JOIN \"teams\" INNER JOIN \"departments\" ON "
+                            "\"users\".\"department_id\" = \"departments\".\"id\"");
     }
     SECTION("a join with no table left for FROM throws join_without_from") {
         const auto joinWithoutFrom = [](const std::system_error &error) {

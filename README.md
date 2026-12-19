@@ -283,7 +283,8 @@ write their constants as literals (D7): `check(c(&Task::state).in({"new", "done"
 `LIMIT`, `OFFSET`, and the parameters are numbered in that order. Without `from<T>()` the tables of `FROM` are those of
 the columns in the select, the `ON` of its joins, its `where`, `group_by` and `order_by` that are not joined; with none,
 `SELECT $1` has no `FROM`, and a join with no table left for `FROM` (`select(count(), cross_join<Team>())`) throws
-`orm_error_code::join_without_from` before anything is sent.
+`orm_error_code::join_without_from` before anything is sent. Several tables of `FROM` are joined with `CROSS JOIN`
+rather than a comma, because in PostgreSQL a join binds tighter than a comma and its `ON` could not see the first ones.
 
 ```cpp
 std::vector<std::string> emails = storage.select(&User::email, where(c(&User::visits) > 0));

@@ -3937,7 +3937,9 @@ namespace psql_orm {
          *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
          *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
          *  in the select, its joins (ON), where, group_by and order_by that are not joined; none, no FROM, and a
-         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent.
+         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent. Several
+         *  tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds tighter than a comma,
+         *  so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -3996,7 +3998,7 @@ namespace psql_orm {
                 bool first = true;
                 for (const std::string &name : fromNames) {
                     if (!first) {
-                        statement.sql += ", ";
+                        statement.sql += " CROSS JOIN ";
                     }
                     first = false;
                     statement.sql += quote_identifier(name);

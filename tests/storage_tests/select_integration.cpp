@@ -174,6 +174,43 @@ TEST_CASE("select: joins, NULL from outer joins", "[integration]") {
     REQUIRE(storage.select(count(), inner_join<Team>(on(c(&Employee::teamId) == &Team::id))) ==
             std::vector<int64_t>{4});
 
+    //  ON refers to employees, the first of two tables of FROM: FROM "employees" CROSS JOIN "offices" INNER JOIN
+    //  "teams" ON ..., which a comma instead of CROSS JOIN would make an error of the server
+    struct Office {
+        int64_t id = 0;
+        std::string city;
+    };
+    auto withOffices = make_storage(connectionString,
+                                    make_table<Employee>("employees",
+                                                         make_column("id", &Employee::id, primary_key()),
+                                                         make_column("email", &Employee::email),
+                                                         make_column("team_id", &Employee::teamId)),
+                                    make_table<Team>("teams",
+                                                     make_column("id", &Team::id, primary_key()),
+                                                     make_column("name", &Team::name)),
+                                    make_table<Office>("offices",
+                                                       make_column("id", &Office::id, primary_key()),
+                                                       make_column("city", &Office::city)));
+    execTestSql(connectionString, "DROP TABLE IF EXISTS offices");
+    withOffices.create_table<Office>();
+    withOffices.insert(Office{1, "Almaty"});
+    withOffices.insert(Office{2, "Astana"});
+    REQUIRE(withOffices.select(columns(&Employee::email, &Office::city),
+                               inner_join<Team>(on(c(&Employee::teamId) == &Team::id)),
+                               where(c(&Team::name) == "Sales"),
+                               multi_order_by(order_by(&Employee::id), order_by(&Office::id))) ==
+            std::vector<std::tuple<std::string, std::string>>{{"cy@example.com", "Almaty"},
+                                                              {"cy@example.com", "Astana"},
+                                                              {"dan@example.com", "Almaty"},
+                                                              {"dan@example.com", "Astana"}});
+    REQUIRE(withOffices.select(count(),
+                               inner_join<Team>(on(c(&Employee::teamId) == &Team::id)),
+                               where(c(&Office::id) == 1)) == std::vector<int64_t>{4});
+    REQUIRE(withOffices.select(count(),
+                               from<Employee, Office>(),
+                               inner_join<Team>(on(c(&Employee::teamId) == &Team::id))) == std::vector<int64_t>{8});
+    execTestSql(connectionString, "DROP TABLE offices");
+
     execTestSql(connectionString, "ALTER TABLE teams ADD COLUMN visits integer NOT NULL DEFAULT 7");
     struct Visits {
         int64_t id = 0;
