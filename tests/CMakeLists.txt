@@ -35,6 +35,7 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqProxy.cpp
         schema/create_table_tests.cpp
         schema/table_tests.cpp
+        statement_serializer/conditions_tests.cpp
         statement_serializer/query_expression_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
         statement_serializer/sql_literal_tests.cpp
