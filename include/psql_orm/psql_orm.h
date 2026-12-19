@@ -380,6 +380,18 @@ struct libpq_api {
                               const int *paramLengths,
                               const int *paramFormats,
                               int resultFormat);
+    PGresult* (*PQprepare)(PGconn *conn,
+                           const char *stmtName,
+                           const char *query,
+                           int nParams,
+                           const Oid *paramTypes);
+    PGresult* (*PQexecPrepared)(PGconn *conn,
+                                const char *stmtName,
+                                int nParams,
+                                const char *const *paramValues,
+                                const int *paramLengths,
+                                const int *paramFormats,
+                                int resultFormat);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -406,6 +418,8 @@ PQstatus(::PQstatus),
 PQerrorMessage(::PQerrorMessage),
 PQexec(::PQexec),
 PQexecParams(::PQexecParams),
+PQprepare(::PQprepare),
+PQexecPrepared(::PQexecPrepared),
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
@@ -1029,29 +1043,70 @@ namespace psql_orm {
              *  A query with parameters $1, $2, ... (D7); parameters and the result are in the binary format (D8).
              */
             result execute(const std::string &sql, const parameters &values, ExecStatusType expectedStatus) const {
-                const int parametersCount = values.size();
-                std::vector<const char *> pointers;
-                std::vector<int> lengths;
-                std::vector<int> formats(std::size_t(parametersCount), 1);
-                pointers.reserve(std::size_t(parametersCount));
-                lengths.reserve(std::size_t(parametersCount));
-                for (int index = 0; index < parametersCount; ++index) {
-                    const std::string &value = values.value(index);
-                    pointers.push_back(values.is_null(index) ? nullptr : value.data());
-                    lengths.push_back(int(value.size()));
-                }
+                const bound_parameters bound(values);
                 PGresult *handle = this->libpqApi.PQexecParams(this->conn,
                                                                sql.c_str(),
-                                                               parametersCount,
+                                                               values.size(),
                                                                values.oids().data(),
-                                                               pointers.data(),
-                                                               lengths.data(),
-                                                               formats.data(),
+                                                               bound.pointers.data(),
+                                                               bound.lengths.data(),
+                                                               bound.formats.data(),
                                                                1);
                 return this->check(handle, expectedStatus);
             }
 
+            /**
+             *  PQprepare of `sql` as the statement `name` of the session, the types of its parameters those of
+             *  `values` (D13).
+             */
+            void prepare(const std::string &name, const std::string &sql, const parameters &values) const {
+                this->check(this->libpqApi.PQprepare(this->conn,
+                                                     name.c_str(),
+                                                     sql.c_str(),
+                                                     values.size(),
+                                                     values.oids().data()),
+                            PGRES_COMMAND_OK);
+            }
+
+            /**
+             *  PQexecPrepared of the statement `name` with `values`, in the binary format as execute.
+             */
+            result execute_prepared(const std::string &name, const parameters &values,
+                                    ExecStatusType expectedStatus) const {
+                const bound_parameters bound(values);
+                PGresult *handle = this->libpqApi.PQexecPrepared(this->conn,
+                                                                 name.c_str(),
+                                                                 values.size(),
+                                                                 bound.pointers.data(),
+                                                                 bound.lengths.data(),
+                                                                 bound.formats.data(),
+                                                                 1);
+                return this->check(handle, expectedStatus);
+            }
+
         private:
+            /**
+             *  The arrays libpq takes for the values of parameters: a pointer to each value (nullptr for NULL), its
+             *  length and the binary format.
+             */
+            struct bound_parameters {
+                explicit bound_parameters(const parameters &values) :
+                    formats(std::size_t(values.size()), 1) {
+                    const int parametersCount = values.size();
+                    pointers.reserve(std::size_t(parametersCount));
+                    lengths.reserve(std::size_t(parametersCount));
+                    for (int index = 0; index < parametersCount; ++index) {
+                        const std::string &value = values.value(index);
+                        pointers.push_back(values.is_null(index) ? nullptr : value.data());
+                        lengths.push_back(int(value.size()));
+                    }
+                }
+
+                std::vector<const char *> pointers;
+                std::vector<int> lengths;
+                std::vector<int> formats;
+            };
+
             result check(PGresult *handle, ExecStatusType expectedStatus) const {
                 result owner(this->libpqApi, handle);
                 if (!handle) {

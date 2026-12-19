@@ -18,6 +18,18 @@ struct libpq_api {
                               const int *paramLengths,
                               const int *paramFormats,
                               int resultFormat);
+    PGresult* (*PQprepare)(PGconn *conn,
+                           const char *stmtName,
+                           const char *query,
+                           int nParams,
+                           const Oid *paramTypes);
+    PGresult* (*PQexecPrepared)(PGconn *conn,
+                                const char *stmtName,
+                                int nParams,
+                                const char *const *paramValues,
+                                const int *paramLengths,
+                                const int *paramFormats,
+                                int resultFormat);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -44,6 +56,8 @@ PQstatus(::PQstatus),
 PQerrorMessage(::PQerrorMessage),
 PQexec(::PQexec),
 PQexecParams(::PQexecParams),
+PQprepare(::PQprepare),
+PQexecPrepared(::PQexecPrepared),
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
