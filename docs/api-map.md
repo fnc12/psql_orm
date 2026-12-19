@@ -8,8 +8,11 @@ declared, or, for a name sqlite_orm does not have, the status `new` with the dat
 CI runs it against sqlite_orm `dev` and fails when
 
 - a public name has no row, or a row names something that is not in the API;
-- the file of sqlite_orm does not exist, or the name of sqlite_orm is not written in it;
-- a `new` row has no date or no reference to the approval; a `pending` row is dated after 2026-12-19.
+- the file of sqlite_orm does not exist, or it does not declare the name of sqlite_orm (a mention in a comment, a
+  string, a call or a qualifier is not a declaration);
+- a `new` row has no date or no reference to the approval;
+- a `pending` row names something outside of the closed list `WAITING_NAMES` in `scripts/check_api_map.py` (the 28
+  names of 2026-12-19) or is dated after 2026-12-19.
 
 What counts as public: the classes, enums, aliases, functions and constants of the namespace `psql_orm` outside of
 `internal` (and the global namespace of the header), the public members of those classes, and the classes of
@@ -22,7 +25,8 @@ Status:
 - `new, YYYY-MM-DD, <where the owner approved it>`: a name of psql_orm only;
 - `pending, 2026-12-19, <the question>`: a name that was in the code when this map was made and has neither a
   counterpart in sqlite_orm nor a name in the plan. It waits for the word of the owner, after which it becomes `new`
-  or changes in the code. The check lists these rows on every run; no new `pending` rows can be added.
+  or changes in the code. The check lists these rows on every run. A name leaves `WAITING_NAMES` when it
+  becomes `new` or leaves the code; no name joins it.
 
 A row in **bold** in the notes names a difference from sqlite_orm that is not a new name.
 
