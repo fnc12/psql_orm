@@ -4,7 +4,7 @@
 #include <string>  //  std::string
 #include <string_view>  //  std::string_view
 #include <type_traits>  //  std::is_base_of, std::is_member_object_pointer, std::is_convertible, std::decay_t,
-                        //  std::conditional_t
+                        //  std::conditional_t, std::false_type, std::true_type
 #include <utility>  //  std::move, std::declval
 #include <vector>  //  std::vector
 
@@ -192,6 +192,12 @@ namespace psql_orm {
 
             M member_pointer;
         };
+
+        template<class T>
+        struct is_column_pointer : std::false_type {};
+
+        template<class M>
+        struct is_column_pointer<column_pointer_t<M>> : std::true_type {};
 
         /**
          *  A constant of the expression: `3`, `"x"`.
