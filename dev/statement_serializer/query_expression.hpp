@@ -64,9 +64,11 @@ namespace psql_orm {
         struct query_expression_serializer<Tables, binary_operator_t<L, R>> {
             static std::string serialize(const Tables &tables, const binary_operator_t<L, R> &node,
                                          parameters &values, bool nested) {
-                std::string result = serialize_query_expression(tables, node.lhs, values, true) + " " +
-                                     std::string(node.sign) + " " +
-                                     serialize_query_expression(tables, node.rhs, values, true);
+                //  one statement each: the operands of + are evaluated in no set order, the parameters are numbered
+                //  from left to right
+                std::string result = serialize_query_expression(tables, node.lhs, values, true);
+                result += " " + std::string(node.sign) + " ";
+                result += serialize_query_expression(tables, node.rhs, values, true);
                 return nested ? "(" + result + ")" : result;
             }
         };

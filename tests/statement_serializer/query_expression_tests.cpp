@@ -83,3 +83,15 @@ TEST_CASE("query expressions: a member of a class without a table is column_not_
                                return error.code() == orm_error_code::column_not_found;
                            }));
 }
+
+TEST_CASE("query expressions: parameters are numbered from left to right on both sides of an operator") {
+    parameters values;
+    REQUIRE(serialize(c(&User::name) == "a" && c(&User::id) > int64_t(1), values) ==
+            "(\"users\".\"name\" = $1) AND (\"users\".\"id\" > $2)");
+    REQUIRE(serialize((c(&Visit::count) + 3) * (c(&Visit::count) - 4), values) ==
+            "(\"visit \"\"log\"\"\".\"count\" + $3) * (\"visit \"\"log\"\"\".\"count\" - $4)");
+    REQUIRE(values.oids() == std::vector<Oid>{25, 20, 23, 23});
+    REQUIRE(values.value(0) == "a");
+    REQUIRE(values.value(2) == binary("\0\0\0\3"));
+    REQUIRE(values.value(3) == binary("\0\0\0\4"));
+}
