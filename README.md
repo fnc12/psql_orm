@@ -237,7 +237,8 @@ generated columns are not sent, so a conflict on an identity key cannot happen.
 `get_all` takes `where(...)`, `order_by(...)` or `multi_order_by(...)`, `limit(...)` and `offset(...)`, each at most
 once and in any order; the SQL always has them in the order `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`. `remove_all` and
 `update_all` take `where(...)` only, as `DELETE` and `UPDATE` of PostgreSQL have no `ORDER BY` or `LIMIT`; without it
-they write every row. Every constant is a parameter, the limit and the offset included.
+they write every row. Every constant is a parameter, the limit and the offset included; so `order_by(1)` sorts by
+the constant `$n`, not by the first column as `ORDER BY 1` does.
 
 ```cpp
 auto page = storage.get_all<User>(where(c(&User::email).ilike("%@example.com") && c(&User::visits) > 0),
@@ -245,6 +246,7 @@ auto page = storage.get_all<User>(where(c(&User::email).ilike("%@example.com") &
 // SELECT ... FROM "users" WHERE ("users"."email" ILIKE $1) AND ("users"."visits" > $2)
 //     ORDER BY "users"."id" DESC LIMIT $3 OFFSET $4
 storage.get_all<User>(multi_order_by(order_by(&User::name).nulls_last(), order_by(&User::id)), offset(10));
+storage.get_all<User>(order_by(&User::id), limit(20), offset(40));  // the same page as limit(20, offset(40))
 storage.update_all(set(c(&User::visits) = c(&User::visits) + 1), where(in(&User::id, ids)));
 storage.remove_all<User>(where(c(&User::lastSeen).is_null()));
 ```
