@@ -22,6 +22,7 @@ namespace psql_orm {
         transaction_aborted,
         transaction_finished,
         nested_transaction_options,
+        statement_of_another_storage,
     };
 
     namespace internal {
@@ -55,6 +56,8 @@ namespace psql_orm {
                         return "Transaction of the guard is already committed or rolled back";
                     case orm_error_code::nested_transaction_options:
                         return "Isolation level, access mode and deferrable apply to the outermost transaction only";
+                    case orm_error_code::statement_of_another_storage:
+                        return "Prepared statement belongs to the connection of another storage";
                 }
                 return "Unknown error";
             }

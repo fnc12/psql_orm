@@ -24,6 +24,8 @@ TEST_CASE("orm_error_code") {
             "Member pointer is not mapped to a column of any table");
     REQUIRE(std::error_code(orm_error_code::join_without_from).message() ==
             "Join without a table in FROM: name it with from<T>()");
+    REQUIRE(std::error_code(orm_error_code::statement_of_another_storage).message() ==
+            "Prepared statement belongs to the connection of another storage");
     REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
     REQUIRE(code != sqlstate::unique_violation);
     

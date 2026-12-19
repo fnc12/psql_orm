@@ -27,6 +27,8 @@
 #include "statements/conditions.hpp"
 #include "statements/select.hpp"
 #include "statements/select_row.hpp"
+#include "prepared/prepared_statement.hpp"
+#include "prepared/statements.hpp"
 #include "expressions/aggregates.hpp"
 #include "expressions/cast.hpp"
 #include "statement_serializer/conditions.hpp"
@@ -97,8 +99,7 @@ namespace psql_orm {
                               "LIMIT or OFFSET");
                 
                 parameters values;
-                std::string sql = "DELETE FROM " + quote_identifier(table.name) +
-                                  serialize_conditions(this->tables, conditions, values);
+                std::string sql = this->remove_all_sql(table, conditions, values);
                 if constexpr (withReturning) {
                     return this->execute_returning_all(table, std::move(sql), values,
                                                        std::get<sizeof...(Args) - 1>(arguments));
@@ -117,17 +118,9 @@ namespace psql_orm {
                 auto &table = find_table_by_object<O>(this->tables);
                 
                 parameters values;
-                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
-                                        serialize_conditions(this->tables, std::forward_as_tuple(conditions...), values);
+                const std::string sql = this->get_all_sql(table, std::forward_as_tuple(conditions...), values);
                 auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
-                check_columns(table, queryResult);
-                const int rowsCount = queryResult.rows_count();
-                std::vector<O> objects;
-                objects.reserve(std::size_t(rowsCount));
-                for (int row = 0; row < rowsCount; ++row) {
-                    objects.push_back(read_object<O>(table, queryResult, row));
-                }
-                return objects;
+                return read_objects<O>(table, queryResult);
             }
             
             /**
@@ -141,18 +134,13 @@ namespace psql_orm {
             template<class S, class ...Args>
             auto select(S selected, const Args &...args) {
                 using Selected = selected_t<S>;
-                using Fields = typename select_fields<Selected, joins_of_t<Args...>>::type;
                 const Selected expressions = make_selected(std::move(selected));
                 
                 parameters values;
                 const select_statement statement =
                     serialize_select(this->tables, expressions, std::forward_as_tuple(args...), values);
                 auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
-                if constexpr (is_columns<Selected>::value) {
-                    return row_reader<Fields>::read_all_tuples(queryResult, statement.names);
-                } else {
-                    return read_rows<Fields>(queryResult, statement.names);
-                }
+                return read_selected<Selected, Args...>(queryResult, statement.names);
             }
             
             /**
@@ -245,9 +233,7 @@ namespace psql_orm {
                               "ORDER BY, LIMIT or OFFSET");
                 
                 parameters values;
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
-                                  serialize_set(this->tables, table, assigns, values);
-                sql += serialize_conditions(this->tables, conditions, values);
+                std::string sql = this->update_all_sql(table, assigns, conditions, values);
                 if constexpr (withReturning) {
                     return this->execute_returning_all(table, std::move(sql), values,
                                                        std::get<sizeof...(Args) - 1>(arguments));
@@ -276,9 +262,7 @@ namespace psql_orm {
                 //  the ids are the first elements of the tuple; returning(...), if any, is the last one
                 const auto arguments = std::forward_as_tuple(args...);
                 parameters values;
-                bind_primary_key(table, arguments, values);
-                std::string sql = "DELETE FROM " + quote_identifier(table.name) + " WHERE " +
-                                  primary_key_condition(table, 1);
+                std::string sql = remove_sql(table, arguments, values);
                 if constexpr (withReturning) {
                     return this->execute_returning_one<O>(table,
                                                           std::move(sql),
@@ -302,15 +286,9 @@ namespace psql_orm {
                               "one id for every primary key column is expected");
                 
                 parameters values;
-                bind_primary_key(table, std::forward_as_tuple(ids...), values);
-                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
-                                        " WHERE " + primary_key_condition(table, 1);
+                const std::string sql = get_sql(table, std::forward_as_tuple(ids...), values);
                 auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
-                if (0 == queryResult.rows_count()) {
-                    throw std::system_error(make_error_code(orm_error_code::not_found));
-                }
-                check_columns(table, queryResult);
-                return read_object<O>(table, queryResult, 0);
+                return read_found_object<O>(table, queryResult);
             }
             
             /**
@@ -369,17 +347,13 @@ namespace psql_orm {
                 using Table = std::decay_t<decltype(table)>;
                 
                 parameters values;
-                std::string sql = insert_sql(table, object, values);
+                std::vector<std::string> names;
+                const std::string sql = insert_returning_key_sql(table, object, values, names);
                 if constexpr (Table::primary_key_columns_count == 0) {
                     this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
                 } else {
-                    std::vector<std::string> names;
-                    table.for_each_primary_key_column([&names](auto &column) {
-                        names.push_back(column.name);
-                    });
-                    sql += " RETURNING " + quoted_list(names);
                     auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
-                    return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
+                    return read_inserted_key<Table>(queryResult, names);
                 }
             }
             
@@ -520,6 +494,69 @@ namespace psql_orm {
             std::map<std::string, sync_schema_result> sync_schema_simulate(bool preserve = false) {
                 (void)preserve;
                 return this->sync_tables(false);
+            }
+            
+            /**
+             *  Prepares a statement on the connection of the storage (D13), connecting first if needed: `PQprepare`
+             *  under the name `psql_orm_<n>`, n counted by the storage, of the SQL the call of the same name sends.
+             *
+             *      auto statement = storage.prepare(get_all<User>(where(c(&User::id) > 10)));
+             *      auto users = storage.execute(statement);
+             *      get<0>(statement) = 20;
+             *      users = storage.execute(statement);
+             *
+             *  get_all, get, insert, update, remove, remove_all, update_all and select are prepared; execute returns
+             *  what the call of the storage returns. The parameter types are fixed by the C++ types of the values.
+             */
+            template<class S>
+            prepared_statement_t<S> prepare(S statement) {
+                const executor queries = this->get_executor();
+                const std::shared_ptr<connection_link> &link = this->connection.link();
+                parameters values;
+                std::vector<std::string> names;
+                std::string sql = this->serialize_statement(statement, values, names);
+                std::string name = "psql_orm_" + std::to_string(++link->statements_count);
+                if (!sql.empty()) {
+                    queries.prepare(name, sql, values);
+                }
+                return {std::move(statement), std::move(name), std::move(sql), link, link->session};
+            }
+            
+            /**
+             *  `PQexecPrepared` of a statement of prepare(...) with its values as they are now. A statement prepared
+             *  in an earlier session (before reset(), or before the connection was closed and opened again) is
+             *  prepared again first; so is one whose SQL changed with its values, a list of `in(std::vector)` of
+             *  another length: `DEALLOCATE` and `PQprepare` under the same name. A statement of another storage
+             *  throws std::system_error(orm_error_code::statement_of_another_storage).
+             */
+            template<class S>
+            auto execute(prepared_statement_t<S> &statement) {
+                const executor queries = this->get_executor();
+                const std::shared_ptr<connection_link> &link = this->connection.link();
+                if (statement.connectionLink != link) {
+                    throw std::system_error(make_error_code(orm_error_code::statement_of_another_storage));
+                }
+                parameters values;
+                std::vector<std::string> names;
+                std::string sql = this->serialize_statement(statement.expression, values, names);
+                if constexpr (is_update_statement<S>::value) {
+                    if (sql.empty()) {
+                        return;
+                    }
+                }
+                if (statement.preparedSession != link->session || sql != statement.statementSql) {
+                    if (statement.is_prepared_in_session()) {
+                        queries.execute("DEALLOCATE " + quote_identifier(statement.statementName), PGRES_COMMAND_OK);
+                    }
+                    //  not prepared until PQprepare succeeds: the destructor does not DEALLOCATE a missing statement
+                    statement.preparedSession = 0;
+                    queries.prepare(statement.statementName, sql, values);
+                    statement.statementSql = std::move(sql);
+                    statement.preparedSession = link->session;
+                }
+                auto queryResult =
+                    queries.execute_prepared(statement.statementName, values, expected_status(statement.expression));
+                return this->read_statement(statement.expression, queryResult, names);
             }
             
         private:
@@ -982,6 +1019,235 @@ namespace psql_orm {
                         read_field<field_type>(queryResult, row, columnIndex++, column.name);
                 });
                 return object;
+            }
+            
+            template<class O, class Table>
+            static std::vector<O> read_objects(const Table &table, const result &queryResult) {
+                check_columns(table, queryResult);
+                const int rowsCount = queryResult.rows_count();
+                std::vector<O> objects;
+                objects.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    objects.push_back(read_object<O>(table, queryResult, row));
+                }
+                return objects;
+            }
+            
+            /**
+             *  The object of get: the only row, std::system_error(orm_error_code::not_found) without one.
+             */
+            template<class O, class Table>
+            static O read_found_object(const Table &table, const result &queryResult) {
+                if (0 == queryResult.rows_count()) {
+                    throw std::system_error(make_error_code(orm_error_code::not_found));
+                }
+                check_columns(table, queryResult);
+                return read_object<O>(table, queryResult, 0);
+            }
+            
+            template<class Table>
+            static auto read_inserted_key(const result &queryResult, const std::vector<std::string> &names) {
+                return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
+            }
+            
+            template<class Selected, class ...Args>
+            static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
+                using Fields = typename select_fields<Selected, joins_of_t<Args...>>::type;
+                if constexpr (is_columns<Selected>::value) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, names);
+                } else {
+                    return read_rows<Fields>(queryResult, names);
+                }
+            }
+            
+            template<class Table, class Conditions>
+            std::string get_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
+                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                       serialize_conditions(this->tables, conditions, values);
+            }
+            
+            /**
+             *  `SELECT ... WHERE <key>` with the first elements of `ids` bound as the key.
+             */
+            template<class Table, class Ids>
+            static std::string get_sql(const Table &table, const Ids &ids, parameters &values) {
+                bind_primary_key(table, ids, values);
+                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) + " WHERE " +
+                       primary_key_condition(table, 1);
+            }
+            
+            template<class Table, class Ids>
+            static std::string remove_sql(const Table &table, const Ids &ids, parameters &values) {
+                bind_primary_key(table, ids, values);
+                return "DELETE FROM " + quote_identifier(table.name) + " WHERE " + primary_key_condition(table, 1);
+            }
+            
+            template<class Table, class Conditions>
+            std::string remove_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
+                return "DELETE FROM " + quote_identifier(table.name) +
+                       serialize_conditions(this->tables, conditions, values);
+            }
+            
+            template<class Table, class ...As, class Conditions>
+            std::string update_all_sql(const Table &table, const set_t<As...> &assigns, const Conditions &conditions,
+                                       parameters &values) const {
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
+                                  serialize_set(this->tables, table, assigns, values);
+                sql += serialize_conditions(this->tables, conditions, values);
+                return sql;
+            }
+            
+            /**
+             *  insert_sql with ` RETURNING` the key columns, their names put into `names`; without a key, insert_sql.
+             */
+            template<class Table, class O>
+            static std::string insert_returning_key_sql(const Table &table, const O &object, parameters &values,
+                                                        std::vector<std::string> &names) {
+                std::string sql = insert_sql(table, object, values);
+                if constexpr (Table::primary_key_columns_count > 0) {
+                    table.for_each_primary_key_column([&names](auto &column) {
+                        names.push_back(column.name);
+                    });
+                    sql += " RETURNING " + quoted_list(names);
+                }
+                return sql;
+            }
+            
+            /**
+             *  The SQL of a statement to prepare and execute, its values added to `values` and the names of the
+             *  columns it reads, where it needs them, to `names`: the SQL of the call of the storage of the same name.
+             */
+            template<class O, class ...Cs>
+            std::string serialize_statement(const get_all_t<O, Cs...> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                return this->get_all_sql(find_table_by_object<O>(this->tables), statement.conditions, values);
+            }
+            
+            template<class O, class ...Ids>
+            std::string serialize_statement(const get_t<O, Ids...> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                auto &table = find_table_by_object<O>(this->tables);
+                using Table = std::decay_t<decltype(table)>;
+                static_assert(Table::primary_key_columns_count > 0, "can't get object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
+                return get_sql(table, statement.ids, values);
+            }
+            
+            template<class O>
+            std::string serialize_statement(const insert_t<O> &statement, parameters &values,
+                                            std::vector<std::string> &names) const {
+                return insert_returning_key_sql(find_table_by_object<O>(this->tables), statement.object, values, names);
+            }
+            
+            template<class O>
+            std::string serialize_statement(const update_t<O> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                return update_sql(find_table_by_object<O>(this->tables), statement.object, values);
+            }
+            
+            template<class O, class ...Ids>
+            std::string serialize_statement(const remove_t<O, Ids...> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                auto &table = find_table_by_object<O>(this->tables);
+                using Table = std::decay_t<decltype(table)>;
+                static_assert(Table::primary_key_columns_count > 0, "can't DELETE object with no primary key");
+                static_assert(int(sizeof...(Ids)) == Table::primary_key_columns_count,
+                              "one id for every primary key column is expected");
+                return remove_sql(table, statement.ids, values);
+            }
+            
+            template<class O, class ...Cs>
+            std::string serialize_statement(const remove_all_t<O, Cs...> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                static_assert(conditions_check<Cs...>::where_only,
+                              "remove_all takes where(...): DELETE of PostgreSQL has no ORDER BY, LIMIT or OFFSET");
+                return this->remove_all_sql(find_table_by_object<O>(this->tables), statement.conditions, values);
+            }
+            
+            template<class ...As, class ...Cs>
+            std::string serialize_statement(const update_all_t<set_t<As...>, Cs...> &statement, parameters &values,
+                                            std::vector<std::string> &) const {
+                static_assert(conditions_check<Cs...>::where_only,
+                              "update_all takes set(...), where(...): UPDATE of PostgreSQL has no ORDER BY, LIMIT or "
+                              "OFFSET");
+                using First = std::tuple_element_t<0, std::tuple<As...>>;
+                using O = member_object_type_t<typename First::left_type::member_pointer_t>;
+                return this->update_all_sql(find_table_by_object<O>(this->tables),
+                                            statement.assigns,
+                                            statement.conditions,
+                                            values);
+            }
+            
+            template<class S, class ...Args>
+            std::string serialize_statement(const select_t<S, Args...> &statement, parameters &values,
+                                            std::vector<std::string> &names) const {
+                select_statement serialized =
+                    serialize_select(this->tables, statement.selected, statement.clauses, values);
+                names = std::move(serialized.names);
+                return std::move(serialized.sql);
+            }
+            
+            /**
+             *  The status of a successful result of the statement: rows for what reads them, none otherwise.
+             */
+            template<class S>
+            ExecStatusType expected_status(const S &) const {
+                return PGRES_COMMAND_OK;
+            }
+            
+            template<class O, class ...Cs>
+            ExecStatusType expected_status(const get_all_t<O, Cs...> &) const {
+                return PGRES_TUPLES_OK;
+            }
+            
+            template<class O, class ...Ids>
+            ExecStatusType expected_status(const get_t<O, Ids...> &) const {
+                return PGRES_TUPLES_OK;
+            }
+            
+            template<class O>
+            ExecStatusType expected_status(const insert_t<O> &) const {
+                using Table = std::decay_t<decltype(find_table_by_object<O>(this->tables))>;
+                return Table::primary_key_columns_count > 0 ? PGRES_TUPLES_OK : PGRES_COMMAND_OK;
+            }
+            
+            template<class S, class ...Args>
+            ExecStatusType expected_status(const select_t<S, Args...> &) const {
+                return PGRES_TUPLES_OK;
+            }
+            
+            /**
+             *  What execute returns for the statement: what the call of the storage of the same name returns.
+             */
+            template<class S>
+            void read_statement(const S &, const result &, const std::vector<std::string> &) const {}
+            
+            template<class O, class ...Cs>
+            std::vector<O> read_statement(const get_all_t<O, Cs...> &, const result &queryResult,
+                                          const std::vector<std::string> &) const {
+                return read_objects<O>(find_table_by_object<O>(this->tables), queryResult);
+            }
+            
+            template<class O, class ...Ids>
+            O read_statement(const get_t<O, Ids...> &, const result &queryResult,
+                             const std::vector<std::string> &) const {
+                return read_found_object<O>(find_table_by_object<O>(this->tables), queryResult);
+            }
+            
+            template<class O>
+            auto read_statement(const insert_t<O> &, const result &queryResult,
+                                const std::vector<std::string> &names) const {
+                using Table = std::decay_t<decltype(find_table_by_object<O>(this->tables))>;
+                if constexpr (Table::primary_key_columns_count > 0) {
+                    return read_inserted_key<Table>(queryResult, names);
+                }
+            }
+            
+            template<class S, class ...Args>
+            auto read_statement(const select_t<S, Args...> &, const result &queryResult,
+                                const std::vector<std::string> &names) const {
+                return read_selected<S, Args...>(queryResult, names);
             }
         };
     }
