@@ -46,6 +46,8 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/conditions_mock.cpp
         storage_tests/crud.cpp
         storage_tests/non_crud.cpp
+        storage_tests/prepared_integration.cpp
+        storage_tests/prepared_mock.cpp
         storage_tests/result_types_mock.cpp
         storage_tests/schema_integration.cpp
         storage_tests/schema_mock.cpp
@@ -103,4 +105,6 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_group_bys "one group_by.*: it takes several expressions")
     psql_orm_compile_fail(transaction_without_bool "the function of a transaction returns bool: true commits")
     psql_orm_compile_fail(two_isolations "one isolation::.*, one access::.*and one deferrable.* at most")
+    psql_orm_compile_fail(get_beyond_values "get<N>.statement.: N is less than the number of values of the statement")
+    psql_orm_compile_fail(prepared_remove_all_with_limit "remove_all takes where.*: DELETE of PostgreSQL has no ORDER BY")
 endif()

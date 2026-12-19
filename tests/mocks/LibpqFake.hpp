@@ -21,7 +21,7 @@ struct LibpqFake {
         //  the connection is BAD after this reply
         bool losesConnection = false;
         
-        //  PQexec returns nullptr
+        //  PQexec, PQexecParams, PQprepare or PQexecPrepared returns nullptr
         bool noResult = false;
         
         //  PQtransactionStatus after this reply, as the server reports it: PQTRANS_INTRANS after BEGIN
@@ -65,6 +65,18 @@ struct LibpqFake {
                                   const int *paramLengths,
                                   const int *paramFormats,
                                   int resultFormat);
+    static PGresult* PQprepare(PGconn *conn,
+                               const char *stmtName,
+                               const char *query,
+                               int nParams,
+                               const Oid *paramTypes);
+    static PGresult* PQexecPrepared(PGconn *conn,
+                                    const char *stmtName,
+                                    int nParams,
+                                    const char *const *paramValues,
+                                    const int *paramLengths,
+                                    const int *paramFormats,
+                                    int resultFormat);
     static ExecStatusType PQresultStatus(const PGresult *res);
     static char* PQresultErrorField(const PGresult *res, int fieldcode);
     static void PQclear(PGresult *res);

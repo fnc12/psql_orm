@@ -31,6 +31,8 @@ libpq_api LibpqFake::make() {
     result.PQerrorMessage = LibpqFake::PQerrorMessage;
     result.PQexec = LibpqFake::PQexec;
     result.PQexecParams = LibpqFake::PQexecParams;
+    result.PQprepare = LibpqFake::PQprepare;
+    result.PQexecPrepared = LibpqFake::PQexecPrepared;
     result.PQresultStatus = LibpqFake::PQresultStatus;
     result.PQresultErrorField = LibpqFake::PQresultErrorField;
     result.PQclear = LibpqFake::PQclear;
@@ -131,6 +133,45 @@ PGresult* LibpqFake::PQexecParams(PGconn *conn,
     call.command = command;
     for (int index = 0; index < nParams; ++index) {
         call.paramTypes.push_back(paramTypes[index]);
+        call.paramFormats.push_back(paramFormats[index]);
+        if (paramValues[index]) {
+            call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));
+        } else {
+            call.paramValues.emplace_back(std::nullopt);
+        }
+    }
+    call.resultFormat = resultFormat;
+    LibpqProxy::calls.push_back(std::move(call));
+    return takeReply();
+}
+
+PGresult* LibpqFake::PQprepare(PGconn *conn,
+                               const char *stmtName,
+                               const char *query,
+                               int nParams,
+                               const Oid *paramTypes) {
+    LibpqProxy::PQprepareCall call;
+    call.conn = conn;
+    call.stmtName = stmtName;
+    call.query = query;
+    for (int index = 0; index < nParams; ++index) {
+        call.paramTypes.push_back(paramTypes[index]);
+    }
+    LibpqProxy::calls.push_back(std::move(call));
+    return takeReply();
+}
+
+PGresult* LibpqFake::PQexecPrepared(PGconn *conn,
+                                    const char *stmtName,
+                                    int nParams,
+                                    const char *const *paramValues,
+                                    const int *paramLengths,
+                                    const int *paramFormats,
+                                    int resultFormat) {
+    LibpqProxy::PQexecPreparedCall call;
+    call.conn = conn;
+    call.stmtName = stmtName;
+    for (int index = 0; index < nParams; ++index) {
         call.paramFormats.push_back(paramFormats[index]);
         if (paramValues[index]) {
             call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));

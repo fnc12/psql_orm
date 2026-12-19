@@ -84,6 +84,45 @@ struct LibpqProxy {
                                   const int *paramFormats,
                                   int resultFormat);
     
+    struct PQprepareCall {
+        Ignorable<PGconn *> conn;
+        std::string stmtName;
+        std::string query;
+        std::vector<Oid> paramTypes;
+        
+        bool operator==(const PQprepareCall &other) const {
+            return this->conn == other.conn && this->stmtName == other.stmtName && this->query == other.query &&
+                this->paramTypes == other.paramTypes;
+        }
+    };
+    static PGresult* PQprepare(PGconn *conn,
+                               const char *stmtName,
+                               const char *query,
+                               int nParams,
+                               const Oid *paramTypes);
+    
+    struct PQexecPreparedCall {
+        Ignorable<PGconn *> conn;
+        std::string stmtName;
+        //  std::nullopt for NULL
+        std::vector<std::optional<std::string>> paramValues;
+        std::vector<int> paramFormats;
+        int resultFormat = 0;
+        
+        bool operator==(const PQexecPreparedCall &other) const {
+            return this->conn == other.conn && this->stmtName == other.stmtName &&
+                this->paramValues == other.paramValues && this->paramFormats == other.paramFormats &&
+                this->resultFormat == other.resultFormat;
+        }
+    };
+    static PGresult* PQexecPrepared(PGconn *conn,
+                                    const char *stmtName,
+                                    int nParams,
+                                    const char *const *paramValues,
+                                    const int *paramLengths,
+                                    const int *paramFormats,
+                                    int resultFormat);
+    
     struct PQresultStatusCall {
         Ignorable<const PGresult *> res;
         
@@ -254,6 +293,8 @@ struct LibpqProxy {
     PQerrorMessageCall,
     PQexecCall,
     PQexecParamsCall,
+    PQprepareCall,
+    PQexecPreparedCall,
     PQresultStatusCall,
     PQresultErrorFieldCall,
     PQclearCall,
@@ -288,6 +329,8 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQstatusCall &statu
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQerrorMessageCall &errorMessageCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecCall &execCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &execParamsCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQprepareCall &prepareCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecPreparedCall &execPreparedCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultStatusCall &resultStatusCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorFieldCall &resultErrorFieldCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclearCall &clearCall);
