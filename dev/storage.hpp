@@ -160,7 +160,7 @@ namespace psql_orm {
              */
             template<class O, class ...Args>
             std::int64_t count(const Args &...args) {
-                return this->select(psql_orm::count(), from<O>(), args...).front();
+                return aggregate_value(this->select(psql_orm::count(), from<O>(), args...));
             }
             
             /**
@@ -168,7 +168,7 @@ namespace psql_orm {
              */
             template<class M, class ...Args, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
             std::int64_t count(M member, const Args &...args) {
-                return this->select(psql_orm::count(member), args...).front();
+                return aggregate_value(this->select(psql_orm::count(member), args...));
             }
             
             /**
@@ -182,9 +182,10 @@ namespace psql_orm {
                               "sum(...) takes a member pointer: sum(&User::visits)");
                 using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
                 if constexpr (std::is_same<value_type, std::int64_t>::value) {
-                    return this->select(cast<std::optional<std::int64_t>>(psql_orm::sum(member)), args...).front();
+                    return aggregate_value(
+                        this->select(cast<std::optional<std::int64_t>>(psql_orm::sum(member)), args...));
                 } else {
-                    return this->select(psql_orm::sum(member), args...).front();
+                    return aggregate_value(this->select(psql_orm::sum(member), args...));
                 }
             }
             
@@ -198,9 +199,9 @@ namespace psql_orm {
                               "avg(...) takes a member pointer: avg(&User::visits)");
                 using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
                 if constexpr (std::is_integral<value_type>::value) {
-                    return this->select(cast<std::optional<double>>(psql_orm::avg(member)), args...).front();
+                    return aggregate_value(this->select(cast<std::optional<double>>(psql_orm::avg(member)), args...));
                 } else {
-                    return this->select(psql_orm::avg(member), args...).front();
+                    return aggregate_value(this->select(psql_orm::avg(member), args...));
                 }
             }
             
@@ -211,7 +212,7 @@ namespace psql_orm {
             auto min(M member, const Args &...args) {
                 static_assert(std::is_member_object_pointer<M>::value,
                               "min(...) takes a member pointer: min(&User::visits)");
-                return this->select(psql_orm::min(member), args...).front();
+                return aggregate_value(this->select(psql_orm::min(member), args...));
             }
             
             /**
@@ -221,7 +222,7 @@ namespace psql_orm {
             auto max(M member, const Args &...args) {
                 static_assert(std::is_member_object_pointer<M>::value,
                               "max(...) takes a member pointer: max(&User::visits)");
-                return this->select(psql_orm::max(member), args...).front();
+                return aggregate_value(this->select(psql_orm::max(member), args...));
             }
             
             /**
@@ -811,6 +812,18 @@ namespace psql_orm {
             static std::optional<Row> first_row(std::vector<Row> rows) {
                 if (rows.empty()) {
                     return std::nullopt;
+                }
+                return std::move(rows.front());
+            }
+            
+            /**
+             *  The value of an aggregate selected by count, sum, avg, min or max; group_by, limit or offset among
+             *  the clauses may leave no row, then 0 for count and std::nullopt for the others.
+             */
+            template<class Value>
+            static Value aggregate_value(std::vector<Value> rows) {
+                if (rows.empty()) {
+                    return Value{};
                 }
                 return std::move(rows.front());
             }

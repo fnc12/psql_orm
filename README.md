@@ -332,7 +332,8 @@ well: `cast<int64_t>(c(&User::visits) * 2)`. The aggregates are NULL without row
 
 `storage.count<T>(clauses...)`, `count(&T::a, clauses...)`, `sum`, `avg`, `min` and `max` of a column select one
 aggregate; `storage.sum` of a `bigint` column and `storage.avg` of an integer one cast it as above, so a sum that does
-not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`.
+not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`. When the clauses leave no row at all
+(`group_by`, `limit(0)`, `offset`), `count` is 0 and the others `std::nullopt`.
 
 ## Requirements
 

@@ -208,4 +208,9 @@ TEST_CASE("select: group_by and having", "[integration]") {
                            group_by(&Team::name).having(sum(&Employee::visits) > 5 &&
                                                         count().filter(where(is_null(&Employee::name))) == 0)) ==
             std::vector<std::string>{"Sales"});
+
+    //  no group, no row: count is 0, the others NULL
+    REQUIRE(storage.count<Employee>(where(c(&Employee::visits) > 100), group_by(&Employee::teamId)) == 0);
+    REQUIRE(storage.sum(&Employee::visits, limit(0)) == std::nullopt);
+    REQUIRE(storage.max(&Employee::email, offset(1)) == std::nullopt);
 }

@@ -190,3 +190,38 @@ TEST_CASE("storage.count, sum, avg, min, max: one aggregate of a table") {
                           {23},
                           {int32('\2')})});
 }
+
+TEST_CASE("storage.count, sum, avg, min, max: no row with group_by, limit or offset") {
+    LibpqFake::reset();
+    auto storage = makeSelectStorage();
+    storage.open();
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(rows({20}, {}));
+    REQUIRE(storage.count<User>(group_by(&User::departmentId)) == 0);
+    LibpqFake::replies.push_back(rows({20}, {}));
+    REQUIRE(storage.count(&User::name, limit(0)) == 0);
+    LibpqFake::replies.push_back(rows({20}, {}));
+    REQUIRE(storage.sum(&User::visits, limit(0)) == std::nullopt);
+    LibpqFake::replies.push_back(rows({701}, {}));
+    REQUIRE(storage.avg(&Department::budget, offset(1)) == std::nullopt);
+    LibpqFake::replies.push_back(rows({25}, {}));
+    REQUIRE(storage.min(&User::name, group_by(&User::departmentId)) == std::nullopt);
+    LibpqFake::replies.push_back(rows({23}, {}));
+    REQUIRE(storage.max(&User::visits, group_by(&User::departmentId).having(count() > 1)) == std::nullopt);
+
+    REQUIRE(sentCalls() ==
+            std::vector<LibpqProxy::Call>{
+                statement("SELECT count(*) FROM \"users\" GROUP BY \"users\".\"department_id\""),
+                statement("SELECT count(\"users\".\"name\") FROM \"users\" LIMIT $1", {20}, {int64('\0')}),
+                statement("SELECT sum(\"users\".\"visits\") FROM \"users\" LIMIT $1", {20}, {int64('\0')}),
+                statement("SELECT avg(\"departments\".\"budget\") FROM \"departments\" OFFSET $1",
+                          {20},
+                          {int64('\1')}),
+                statement("SELECT min(\"users\".\"name\") FROM \"users\" GROUP BY \"users\".\"department_id\""),
+                statement("SELECT max(\"users\".\"visits\") FROM \"users\" GROUP BY \"users\".\"department_id\" "
+                          "HAVING count(*) > $1",
+                          {23},
+                          {int32('\1')})});
+    REQUIRE(LibpqFake::liveResults == 0);
+}
