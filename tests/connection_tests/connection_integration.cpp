@@ -100,9 +100,9 @@ TEST_CASE("connection information on a real server", "[integration]") {
     REQUIRE(storage.server_version() >= 150000);
     REQUIRE(storage.backend_pid() > 0);
     REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
-    storage.begin();
+    storage.begin_transaction();
     REQUIRE(storage.transaction_status() == PQTRANS_INTRANS);
-    storage.end();
+    storage.commit();
     REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
 }
 

@@ -241,12 +241,12 @@ TEST_CASE("sync_schema applies everything or nothing", "[integration]") {
     REQUIRE(columnsOf(connectionString, "sync_labels") == "id,colour");
     
     //  in a transaction of the caller: a savepoint, and the transaction goes on
-    storage.begin();
+    storage.begin_transaction();
     REQUIRE_THROWS_AS(storage.sync_schema(), pg_error);
     REQUIRE(storage.transaction_status() == PQTRANS_INTRANS);
     execTestSql(connectionString, "DELETE FROM sync_labels");
     REQUIRE(storage.sync_schema_simulate().at("sync_notes") == sync_schema_result::old_columns_removed);
-    storage.end();
+    storage.commit();
     REQUIRE(storage.sync_schema().at("sync_labels") == sync_schema_result::new_columns_added_and_old_columns_removed);
     REQUIRE(columnsOf(connectionString, "sync_labels") == "id,text,weight");
     dropSchemaTables(connectionString);

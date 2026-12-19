@@ -6,7 +6,7 @@
 
 using namespace psql_orm;
 
-TEST_CASE("begin end", "[integration]") {
+TEST_CASE("begin_transaction commit", "[integration]") {
     LibpqProxy::calls.clear();
     decltype(LibpqProxy::calls) expectedCalls;
     const std::string connectionString = testConnectionString();
@@ -21,14 +21,15 @@ TEST_CASE("begin end", "[integration]") {
         expectedCalls.push_back(LibpqProxy::PQparameterStatusCall{Ignored(), "standard_conforming_strings"});
         REQUIRE(LibpqProxy::calls == expectedCalls);
         
-        storage.begin();
+        storage.begin_transaction();
         expectedCalls.push_back(LibpqProxy::PQexecCall{Ignored(), "BEGIN"});
         expectedCalls.push_back(LibpqProxy::PQresultStatusCall{Ignored()});
         expectedCalls.push_back(LibpqProxy::PQclearCall{Ignored()});
         REQUIRE(LibpqProxy::calls == expectedCalls);
         
-        storage.end();
-        expectedCalls.push_back(LibpqProxy::PQexecCall{Ignored(), "END"});
+        storage.commit();
+        expectedCalls.push_back(LibpqProxy::PQtransactionStatusCall{Ignored()});
+        expectedCalls.push_back(LibpqProxy::PQexecCall{Ignored(), "COMMIT"});
         expectedCalls.push_back(LibpqProxy::PQresultStatusCall{Ignored()});
         expectedCalls.push_back(LibpqProxy::PQclearCall{Ignored()});
         REQUIRE(LibpqProxy::calls == expectedCalls);

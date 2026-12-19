@@ -136,7 +136,7 @@ TEST_CASE("executor: no result becomes connection_error") {
     LibpqProxy::calls.clear();
     LibpqFake::errorMessage = "out of memory\n";
     LibpqFake::replies.push_back(LibpqFake::Reply{PGRES_FATAL_ERROR, {}, false, true});
-    REQUIRE_THROWS_MATCHES(storage.begin(), connection_error, Catch::Matchers::Message("out of memory"));
+    REQUIRE_THROWS_MATCHES(storage.begin_transaction(), connection_error, Catch::Matchers::Message("out of memory"));
     const std::vector<LibpqProxy::Call> expectedCalls = {
         LibpqProxy::PQexecCall{LibpqFake::connection(), "BEGIN"},
         LibpqProxy::PQerrorMessageCall{LibpqFake::connection()},
