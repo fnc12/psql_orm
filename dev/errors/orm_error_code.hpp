@@ -18,6 +18,7 @@ namespace psql_orm {
         primary_key_out_of_range,
         nul_in_string_literal,
         column_not_found,
+        join_without_from,
     };
 
     namespace internal {
@@ -43,6 +44,8 @@ namespace psql_orm {
                         return "String constant of the schema contains a NUL character";
                     case orm_error_code::column_not_found:
                         return "Member pointer is not mapped to a column of any table";
+                    case orm_error_code::join_without_from:
+                        return "Join without a table in FROM: name it with from<T>()";
                 }
                 return "Unknown error";
             }

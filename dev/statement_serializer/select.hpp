@@ -2,11 +2,13 @@
 
 #include <algorithm>  //  std::find
 #include <string>  //  std::string
+#include <system_error>  //  std::system_error
 #include <tuple>  //  std::tuple
 #include <type_traits>  //  std::decay_t, std::is_same
 #include <vector>  //  std::vector
 
 #include "../column_traits.hpp"
+#include "../errors/orm_error_code.hpp"
 #include "../table_traits.hpp"
 #include "../tuple_helper.hpp"
 #include "../executor/parameters.hpp"
@@ -189,6 +191,26 @@ namespace psql_orm {
             }
         };
 
+        template<class E>
+        struct column_tables<on_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const on_t<E> &constraint, std::vector<std::string> &names) {
+                collect_column_tables(tables, constraint.expression, names);
+            }
+        };
+
+        /**
+         *  The tables of ON; USING names columns of the joined table only.
+         */
+        template<join_kind Kind, class O, class C>
+        struct column_tables<join_t<Kind, O, C>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const join_t<Kind, O, C> &join,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, join.constraint, names);
+            }
+        };
+
         /**
          *  The SQL of a select and a name for each selected expression, for the messages of errors: the column
          *  name for a column, the SQL of the expression for anything else.
@@ -278,7 +300,8 @@ namespace psql_orm {
          *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
          *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
          *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
-         *  in the select, its where, group_by and order_by that are not joined; none, no FROM.
+         *  in the select, its joins (ON), where, group_by and order_by that are not joined; none, no FROM, and a
+         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -326,6 +349,10 @@ namespace psql_orm {
                     if (std::find(joinedNames.begin(), joinedNames.end(), name) == joinedNames.end()) {
                         fromNames.push_back(name);
                     }
+                }
+                if (fromNames.empty() && check::joins > 0) {
+                    throw std::system_error(make_error_code(orm_error_code::join_without_from),
+                                            "JOIN \"" + joinedNames.front() + "\"");
                 }
             }
             if (!fromNames.empty()) {

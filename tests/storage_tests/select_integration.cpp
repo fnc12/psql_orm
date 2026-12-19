@@ -166,6 +166,13 @@ TEST_CASE("select: joins, NULL from outer joins", "[integration]") {
             std::vector<std::tuple<std::optional<int64_t>, std::optional<int64_t>>>{{5, std::nullopt},
                                                                                      {std::nullopt, 3}});
     REQUIRE(storage.count<Employee>(cross_join<Team>()) == 15);
+    //  employees only in ON: FROM "employees"
+    REQUIRE(storage.select(&Team::name,
+                           inner_join<Team>(on(c(&Employee::teamId) == &Team::id)),
+                           order_by(&Team::name)) ==
+            std::vector<std::string>{"R&D", "R&D", "Sales", "Sales"});
+    REQUIRE(storage.select(count(), inner_join<Team>(on(c(&Employee::teamId) == &Team::id))) ==
+            std::vector<int64_t>{4});
 
     execTestSql(connectionString, "ALTER TABLE teams ADD COLUMN visits integer NOT NULL DEFAULT 7");
     struct Visits {

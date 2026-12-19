@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -137,6 +138,33 @@ TEST_CASE("select: every kind of join, ON and USING") {
                             "\"users\".\"department_id\" = \"departments\".\"id\"");
         REQUIRE(serialize(values, columns(&User::id, &Department::id), cross_join<Department>()).sql ==
                 "SELECT \"users\".\"id\", \"departments\".\"id\" FROM \"users\" CROSS JOIN \"departments\"");
+    }
+    SECTION("a table named only in ON is in FROM") {
+        REQUIRE(serialize(values,
+                          &Department::name,
+                          inner_join<Department>(on(c(&User::departmentId) == &Department::id)))
+                    .sql == "SELECT \"departments\".\"name\" FROM \"users\" INNER JOIN \"departments\" ON "
+                            "\"users\".\"department_id\" = \"departments\".\"id\"");
+        REQUIRE(serialize(values, count(), left_join<Department>(on(c(&User::departmentId) == &Department::id))).sql ==
+                "SELECT count(*) FROM \"users\" LEFT JOIN \"departments\" ON \"users\".\"department_id\" = "
+                "\"departments\".\"id\"");
+    }
+    SECTION("a join with no table left for FROM throws join_without_from") {
+        const auto joinWithoutFrom = [](const std::system_error &error) {
+            return error.code() == orm_error_code::join_without_from &&
+                   std::string(error.what()) ==
+                       "JOIN \"departments\": Join without a table in FROM: name it with from<T>()";
+        };
+        REQUIRE_THROWS_MATCHES(serialize(values,
+                                         &Department::name,
+                                         inner_join<Department>(on(c(&Department::budget) > 1.5))),
+                               std::system_error,
+                               Catch::Matchers::Predicate<std::system_error>(joinWithoutFrom));
+        REQUIRE_THROWS_MATCHES(serialize(values, count(), cross_join<Department>()),
+                               std::system_error,
+                               Catch::Matchers::Predicate<std::system_error>(joinWithoutFrom));
+        REQUIRE(serialize(values, count(), from<User>(), cross_join<Department>()).sql ==
+                "SELECT count(*) FROM \"users\" CROSS JOIN \"departments\"");
     }
     SECTION("USING: the column names of the joined table") {
         REQUIRE(serialize(values, &User::email, inner_join<Department>(using_(&Department::id, &Department::name)))

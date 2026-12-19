@@ -60,7 +60,7 @@ Errors:
 - `std::system_error` with `psql_orm::orm_error_code` for errors of the library: `not_found`,
   `column_count_mismatch`, `type_mismatch`, `unsupported_server_setting` (a server with
   `standard_conforming_strings = off` is refused when the connection opens), `primary_key_out_of_range`,
-  `nul_in_string_literal`, `column_not_found`.
+  `nul_in_string_literal`, `column_not_found`, `join_without_from`.
 
 ## Parameters and types
 
@@ -281,8 +281,9 @@ write their constants as literals (D7): `check(c(&Task::state).in({"new", "done"
 `std::vector` of `std::tuple`s (even of one element). It takes the clauses of `get_all` and `from<T...>()`, joins and
 `group_by(...)`, in any order; the SQL has them in the order `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
 `LIMIT`, `OFFSET`, and the parameters are numbered in that order. Without `from<T>()` the tables of `FROM` are those of
-the columns in the select, its `where`, `group_by` and `order_by` that are not joined; with none, `SELECT $1` has no
-`FROM`.
+the columns in the select, the `ON` of its joins, its `where`, `group_by` and `order_by` that are not joined; with none,
+`SELECT $1` has no `FROM`, and a join with no table left for `FROM` (`select(count(), cross_join<Team>())`) throws
+`orm_error_code::join_without_from` before anything is sent.
 
 ```cpp
 std::vector<std::string> emails = storage.select(&User::email, where(c(&User::visits) > 0));
