@@ -641,12 +641,14 @@ namespace psql_orm {
 
 // #include "storage.hpp"
 
+#include <cstdint>  //  std::int64_t
 #include <functional>  //  std::invoke
 #include <iterator>  //  std::make_move_iterator
 #include <map>  //  std::map
 #include <optional>  //  std::optional, std::nullopt
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
-#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type
+#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
+                        //  std::is_member_object_pointer, std::is_integral
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -2277,6 +2279,632 @@ namespace psql_orm {
     }
 }
 
+// #include "statements/select.hpp"
+
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::is_member_object_pointer, std::is_same,
+                        //  std::conjunction
+#include <utility>  //  std::move, std::declval
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The selected expressions of `select(columns(...))`: a row is a std::tuple of them, in this order.
+         */
+        template<class ...Es>
+        struct columns_t {
+            using expressions_type = std::tuple<Es...>;
+
+            expressions_type expressions;
+        };
+
+        template<class T>
+        struct is_columns : std::false_type {};
+
+        template<class ...Es>
+        struct is_columns<columns_t<Es...>> : std::true_type {};
+
+        /**
+         *  What select takes as its first argument: columns(...) as it is, anything else as an operand.
+         */
+        template<class S>
+        auto make_selected(S selected) {
+            if constexpr (is_columns<S>::value) {
+                return selected;
+            } else {
+                return make_operand(std::move(selected));
+            }
+        }
+
+        template<class S>
+        using selected_t = decltype(make_selected(std::declval<S>()));
+
+        /**
+         *  `FROM "a", "b"`: the tables of the objects, in this order.
+         */
+        template<class ...Os>
+        struct from_t {
+            using objects_type = std::tuple<Os...>;
+        };
+
+        /**
+         *  `ON condition` of a join.
+         */
+        template<class E>
+        struct on_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        /**
+         *  `USING ("a")`: a column of the same name in both tables, the member pointer naming it in the joined one.
+         */
+        template<class ...Ms>
+        struct using_t {
+            using members_type = std::tuple<Ms...>;
+
+            members_type members;
+        };
+
+        template<class T>
+        struct is_using : std::false_type {};
+
+        template<class ...Ms>
+        struct is_using<using_t<Ms...>> : std::true_type {};
+
+        /**
+         *  No constraint: `CROSS JOIN`.
+         */
+        struct no_join_constraint_t {};
+
+        template<class T>
+        struct is_join_constraint : std::false_type {};
+
+        template<class E>
+        struct is_join_constraint<on_t<E>> : std::true_type {};
+
+        template<class ...Ms>
+        struct is_join_constraint<using_t<Ms...>> : std::true_type {};
+
+        enum class join_kind {
+            inner,
+            left,
+            right,
+            full,
+            cross,
+        };
+
+        /**
+         *  `[INNER | LEFT | RIGHT | FULL | CROSS] JOIN "table" [ON ... | USING (...)]`.
+         */
+        template<join_kind Kind, class O, class C>
+        struct join_t {
+            using object_type = O;
+            using constraint_type = C;
+            static constexpr join_kind kind = Kind;
+
+            C constraint;
+        };
+
+        /**
+         *  No `HAVING` after `GROUP BY`.
+         */
+        struct no_having_t {};
+
+        /**
+         *  `GROUP BY a, b [HAVING condition]`.
+         */
+        template<class H, class ...Es>
+        struct group_by_t {
+            using expressions_type = std::tuple<Es...>;
+            using having_type = H;
+
+            /**
+             *  `group_by(&User::departmentId).having(count() > 3)`: only the groups of the condition.
+             */
+            template<class C>
+            group_by_t<operand_t<C>, Es...> having(C condition) const {
+                static_assert(std::is_same<H, no_having_t>::value,
+                              "one having(...): join the conditions with && or ||");
+                return {this->expressions, make_operand(std::move(condition))};
+            }
+
+            expressions_type expressions;
+            H having_condition;
+        };
+
+        /**
+         *  What a clause of select is besides the conditions of get_all; FROM and GROUP BY are taken once, joins
+         *  any number of times, in the order they are written.
+         */
+        template<class T>
+        struct select_clause_traits {
+            static constexpr bool is_clause = false;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
+        template<class ...Os>
+        struct select_clause_traits<from_t<Os...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 1;
+            static constexpr int group_bys = 0;
+        };
+
+        template<join_kind Kind, class O, class C>
+        struct select_clause_traits<join_t<Kind, O, C>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
+        template<class H, class ...Es>
+        struct select_clause_traits<group_by_t<H, Es...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 1;
+        };
+
+        template<class T>
+        struct is_join : std::false_type {};
+
+        template<join_kind Kind, class O, class C>
+        struct is_join<join_t<Kind, O, C>> : std::true_type {};
+
+        /**
+         *  The sums over the arguments of select, as conditions_check (recursion, not a fold, for Visual Studio
+         *  2017).
+         */
+        template<class ...Args>
+        struct select_check {
+            static constexpr bool all_clauses = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+            static constexpr int joins = 0;
+        };
+
+        template<class A, class ...Args>
+        struct select_check<A, Args...> {
+            using rest = select_check<Args...>;
+            using traits = select_clause_traits<A>;
+
+            static constexpr bool all_clauses =
+                (traits::is_clause || condition_traits<A>::is_condition) && rest::all_clauses;
+            static constexpr int froms = traits::froms + rest::froms;
+            static constexpr int group_bys = traits::group_bys + rest::group_bys;
+            static constexpr int joins = (is_join<A>::value ? 1 : 0) + rest::joins;
+        };
+    }
+
+    /**
+     *  The expressions of a select whose rows are tuples: `columns(&User::id, lower(&User::email), count())`.
+     */
+    template<class ...Es>
+    internal::columns_t<internal::operand_t<Es>...> columns(Es ...expressions) {
+        return {{internal::make_operand(std::move(expressions))...}};
+    }
+
+    /**
+     *  `FROM "users"`: needed when no selected column names the table, as in `select(count(), from<User>())`;
+     *  without it the tables are those of the columns in the select that are not joined.
+     */
+    template<class O, class ...Os>
+    internal::from_t<O, Os...> from() {
+        return {};
+    }
+
+    /**
+     *  `ON condition` of a join: `inner_join<Department>(on(c(&User::departmentId) == &Department::id))`.
+     */
+    template<class E>
+    internal::on_t<internal::operand_t<E>> on(E expression) {
+        return {internal::make_operand(std::move(expression))};
+    }
+
+    /**
+     *  `USING ("department_id")`: columns of the same name in both tables, named by the member pointers of the
+     *  joined table.
+     */
+    template<class M, class ...Ms>
+    internal::using_t<M, Ms...> using_(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
+                      "using_(...) takes member pointers of the columns: using_(&Department::id)");
+        return {{member, members...}};
+    }
+
+    template<class O, class C>
+    internal::join_t<internal::join_kind::inner, O, C> inner_join(C constraint) {
+        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
+        return {std::move(constraint)};
+    }
+
+    /**
+     *  `LEFT JOIN`: every row of the tables before it; the columns of `O` are NULL where nothing matched, so a
+     *  select reads them as std::optional.
+     */
+    template<class O, class C>
+    internal::join_t<internal::join_kind::left, O, C> left_join(C constraint) {
+        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
+        return {std::move(constraint)};
+    }
+
+    /**
+     *  `RIGHT JOIN`: every row of `O`; the columns of the tables before it are read as std::optional.
+     */
+    template<class O, class C>
+    internal::join_t<internal::join_kind::right, O, C> right_join(C constraint) {
+        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
+        return {std::move(constraint)};
+    }
+
+    /**
+     *  `FULL JOIN`: every row of both sides; the columns of both are read as std::optional.
+     */
+    template<class O, class C>
+    internal::join_t<internal::join_kind::full, O, C> full_join(C constraint) {
+        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
+        return {std::move(constraint)};
+    }
+
+    template<class O>
+    internal::join_t<internal::join_kind::cross, O, internal::no_join_constraint_t> cross_join() {
+        return {{}};
+    }
+
+    /**
+     *  `GROUP BY a, b`; `.having(condition)` after it.
+     */
+    template<class E, class ...Es>
+    internal::group_by_t<internal::no_having_t, internal::operand_t<E>, internal::operand_t<Es>...>
+    group_by(E expression, Es ...expressions) {
+        return {{internal::make_operand(std::move(expression)), internal::make_operand(std::move(expressions))...},
+                {}};
+    }
+}
+
+// #include "statements/select_row.hpp"
+
+#include <optional>  //  std::optional
+#include <tuple>  //  std::tuple, std::tuple_cat
+#include <type_traits>  //  std::conditional_t, std::is_same, std::integral_constant, std::disjunction
+#include <utility>  //  std::declval
+
+
+// #include "expressions/expression_type.hpp"
+
+#include <cstdint>  //  std::int64_t
+#include <optional>  //  std::optional
+#include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::integral_constant,
+                        //  std::conditional_t
+
+
+// #include "expressions/aggregates.hpp"
+
+#include <string_view>  //  std::string_view
+#include <type_traits>  //  std::is_same
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The argument of `count(*)`.
+         */
+        struct star_t {};
+
+        /**
+         *  No `FILTER (WHERE ...)` after an aggregate.
+         */
+        struct no_filter_t {};
+
+        /**
+         *  The aggregate functions: what each returns is decided by expression_type from the function and the type
+         *  of its argument, as the server decides it.
+         */
+        struct count_function {
+            static constexpr std::string_view name = "count";
+        };
+
+        struct sum_function {
+            static constexpr std::string_view name = "sum";
+        };
+
+        struct avg_function {
+            static constexpr std::string_view name = "avg";
+        };
+
+        struct min_function {
+            static constexpr std::string_view name = "min";
+        };
+
+        struct max_function {
+            static constexpr std::string_view name = "max";
+        };
+
+        /**
+         *  `name(argument) [FILTER (WHERE condition)]` of an aggregate function `Function`.
+         */
+        template<class Function, class E, class F = no_filter_t>
+        struct aggregate_t : expression_tag, condition_methods<aggregate_t<Function, E, F>> {
+            using function_type = Function;
+            using argument_type = E;
+            using filter_type = F;
+
+            explicit aggregate_t(E argument, F filter = {}) :
+            argument(std::move(argument)), filter_condition(std::move(filter)) {}
+
+            /**
+             *  `count(*) FILTER (WHERE "users"."visits" > $1)`: only the rows of the condition are aggregated.
+             */
+            template<class C>
+            aggregate_t<Function, E, where_t<C>> filter(where_t<C> condition) const {
+                static_assert(std::is_same<F, no_filter_t>::value, "one filter(where(...)) for an aggregate");
+                return aggregate_t<Function, E, where_t<C>>(this->argument, std::move(condition));
+            }
+
+            E argument;
+            F filter_condition;
+        };
+    }
+
+    /**
+     *  `count(*)`: the number of rows, a bigint.
+     */
+    inline internal::aggregate_t<internal::count_function, internal::star_t> count() {
+        return internal::aggregate_t<internal::count_function, internal::star_t>(internal::star_t{});
+    }
+
+    /**
+     *  `count(expression)`: the number of rows where it is not NULL, a bigint.
+     */
+    template<class E>
+    internal::aggregate_t<internal::count_function, internal::operand_t<E>> count(E expression) {
+        return internal::aggregate_t<internal::count_function, internal::operand_t<E>>(
+            internal::make_operand(std::move(expression)));
+    }
+
+    /**
+     *  `sum(expression)`: bigint for smallint and integer, the type itself for real and double precision; NULL
+     *  when no row is aggregated.
+     */
+    template<class E>
+    internal::aggregate_t<internal::sum_function, internal::operand_t<E>> sum(E expression) {
+        return internal::aggregate_t<internal::sum_function, internal::operand_t<E>>(
+            internal::make_operand(std::move(expression)));
+    }
+
+    /**
+     *  `avg(expression)`: double precision for real and double precision; NULL when no row is aggregated.
+     */
+    template<class E>
+    internal::aggregate_t<internal::avg_function, internal::operand_t<E>> avg(E expression) {
+        return internal::aggregate_t<internal::avg_function, internal::operand_t<E>>(
+            internal::make_operand(std::move(expression)));
+    }
+
+    /**
+     *  `min(expression)`: the smallest value, of the type of the expression; NULL when no row is aggregated.
+     */
+    template<class E>
+    internal::aggregate_t<internal::min_function, internal::operand_t<E>> min(E expression) {
+        return internal::aggregate_t<internal::min_function, internal::operand_t<E>>(
+            internal::make_operand(std::move(expression)));
+    }
+
+    template<class E>
+    internal::aggregate_t<internal::max_function, internal::operand_t<E>> max(E expression) {
+        return internal::aggregate_t<internal::max_function, internal::operand_t<E>>(
+            internal::make_operand(std::move(expression)));
+    }
+}
+
+// #include "expressions/cast.hpp"
+
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
+         */
+        template<class T, class E>
+        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
+            using type = T;
+            using expression_type = E;
+
+            explicit cast_t(E expression) : expression(std::move(expression)) {}
+
+            E expression;
+        };
+    }
+
+    /**
+     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
+     *  it can be NULL. The SQL type is that of `T` without std::optional.
+     */
+    template<class T, class E>
+    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
+        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The C++ type a select reads an expression as: the type of a column or a constant, `T` of cast<T>, and
+         *  for an aggregate the type the server gives it. Other expressions are read through cast<T>(...).
+         */
+        template<class E>
+        struct expression_type {
+            static_assert(always_false<E>::value,
+                          "the type of this expression is not known: select it as cast<T>(expression)");
+        };
+
+        template<class M>
+        struct expression_type<column_pointer_t<M>> {
+            using type = member_field_type_t<M>;
+        };
+
+        template<class T>
+        struct expression_type<literal_t<T>> {
+            using type = T;
+        };
+
+        template<class T, class E>
+        struct expression_type<cast_t<T, E>> {
+            using type = T;
+        };
+
+        template<class E>
+        using expression_type_t = typename expression_type<E>::type;
+
+        /**
+         *  The type of the argument of an aggregate without std::optional: aggregates skip NULL.
+         */
+        template<class E>
+        using aggregated_type_t = typename nullable_traits<expression_type_t<E>>::value_type;
+
+        template<class T>
+        struct is_small_integer
+            : std::integral_constant<bool, std::is_integral<T>::value && std::is_signed<T>::value &&
+                                               !std::is_same<T, bool>::value && sizeof(T) <= 4> {};
+
+        template<class E, class F>
+        struct expression_type<aggregate_t<count_function, E, F>> {
+            using type = std::int64_t;
+        };
+
+        template<class E, class F>
+        struct expression_type<aggregate_t<sum_function, E, F>> {
+            using value_type = aggregated_type_t<E>;
+            static_assert(!std::is_same<value_type, std::int64_t>::value,
+                          "sum of a bigint is numeric in PostgreSQL: select it as "
+                          "cast<std::optional<int64_t>>(sum(...))");
+            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
+                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
+                          "sum(...) takes smallint, integer, bigint, real or double precision");
+            using type =
+                std::optional<std::conditional_t<is_small_integer<value_type>::value, std::int64_t, value_type>>;
+        };
+
+        template<class E, class F>
+        struct expression_type<aggregate_t<avg_function, E, F>> {
+            using value_type = aggregated_type_t<E>;
+            static_assert(!std::is_integral<value_type>::value,
+                          "avg of an integer is numeric in PostgreSQL: select it as "
+                          "cast<std::optional<double>>(avg(...))");
+            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
+                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
+                          "avg(...) takes smallint, integer, bigint, real or double precision");
+            using type = std::optional<double>;
+        };
+
+        template<class E, class F>
+        struct expression_type<aggregate_t<min_function, E, F>> {
+            using type = std::optional<aggregated_type_t<E>>;
+        };
+
+        template<class E, class F>
+        struct expression_type<aggregate_t<max_function, E, F>> {
+            using type = std::optional<aggregated_type_t<E>>;
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The joins among the arguments of select, in the order they are written.
+         */
+        template<class ...Args>
+        using joins_of_t = decltype(std::tuple_cat(
+            std::declval<std::conditional_t<is_join<Args>::value, std::tuple<Args>, std::tuple<>>>()...));
+
+        template<class O, class Joins>
+        struct is_joined;
+
+        template<class O, class ...Js>
+        struct is_joined<O, std::tuple<Js...>> : std::disjunction<std::is_same<O, typename Js::object_type>...> {};
+
+        /**
+         *  Whether an outer join can leave the columns of `O` NULL: `O` is joined with LEFT or FULL JOIN, or a
+         *  RIGHT or FULL JOIN comes after it (after FROM, for a table that is not joined). `Seen`: the join of `O`
+         *  is behind.
+         */
+        template<class O, bool Joined, bool Seen, class Joins>
+        struct outer_joined;
+
+        template<class O, bool Joined, bool Seen>
+        struct outer_joined<O, Joined, Seen, std::tuple<>> : std::false_type {};
+
+        template<class O, bool Joined, bool Seen, class J, class ...Js>
+        struct outer_joined<O, Joined, Seen, std::tuple<J, Js...>> {
+            static constexpr bool is_this = std::is_same<O, typename J::object_type>::value;
+            static constexpr bool keeps_left = J::kind == join_kind::left || J::kind == join_kind::full;
+            static constexpr bool keeps_right = J::kind == join_kind::right || J::kind == join_kind::full;
+            static constexpr bool value = (is_this && keeps_left) || (!is_this && keeps_right && (Seen || !Joined)) ||
+                                          outer_joined<O, Joined, Seen || is_this, std::tuple<Js...>>::value;
+        };
+
+        template<class O, class Joins>
+        struct is_nullable_object
+            : std::integral_constant<bool, outer_joined<O, is_joined<O, Joins>::value, false, Joins>::value> {};
+
+        /**
+         *  The C++ type of a selected expression: that of expression_type, and std::optional for a column that an
+         *  outer join can leave NULL.
+         */
+        template<class E, class Joins>
+        struct select_field_type {
+            using type = expression_type_t<E>;
+        };
+
+        template<class M, class Joins>
+        struct select_field_type<column_pointer_t<M>, Joins> {
+            using field_type = member_field_type_t<M>;
+            using type = std::conditional_t<!nullable_traits<field_type>::is_nullable &&
+                                                is_nullable_object<member_object_type_t<M>, Joins>::value,
+                                            std::optional<field_type>,
+                                            field_type>;
+        };
+
+        /**
+         *  The fields of a row of `select(S, ...)`: one for an expression, one per expression of columns(...).
+         */
+        template<class S, class Joins>
+        struct select_fields {
+            using type = std::tuple<typename select_field_type<S, Joins>::type>;
+        };
+
+        template<class ...Es, class Joins>
+        struct select_fields<columns_t<Es...>, Joins> {
+            using type = std::tuple<typename select_field_type<Es, Joins>::type...>;
+        };
+
+        /**
+         *  A row as select returns it: the value for an expression, a std::tuple for columns(...), even of one.
+         */
+        template<class S, class Joins>
+        struct select_row {
+            using type = std::tuple_element_t<0, typename select_fields<S, Joins>::type>;
+        };
+
+        template<class ...Es, class Joins>
+        struct select_row<columns_t<Es...>, Joins> {
+            using type = typename select_fields<columns_t<Es...>, Joins>::type;
+        };
+    }
+}
+
 // #include "statement_serializer/conditions.hpp"
 
 #include <string>  //  std::string
@@ -2666,159 +3294,6 @@ namespace psql_orm {
     }
 }
 
-// #include "expressions/aggregates.hpp"
-
-#include <string_view>  //  std::string_view
-#include <type_traits>  //  std::is_same
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  The argument of `count(*)`.
-         */
-        struct star_t {};
-
-        /**
-         *  No `FILTER (WHERE ...)` after an aggregate.
-         */
-        struct no_filter_t {};
-
-        /**
-         *  The aggregate functions: what each returns is decided by expression_type from the function and the type
-         *  of its argument, as the server decides it.
-         */
-        struct count_function {
-            static constexpr std::string_view name = "count";
-        };
-
-        struct sum_function {
-            static constexpr std::string_view name = "sum";
-        };
-
-        struct avg_function {
-            static constexpr std::string_view name = "avg";
-        };
-
-        struct min_function {
-            static constexpr std::string_view name = "min";
-        };
-
-        struct max_function {
-            static constexpr std::string_view name = "max";
-        };
-
-        /**
-         *  `name(argument) [FILTER (WHERE condition)]` of an aggregate function `Function`.
-         */
-        template<class Function, class E, class F = no_filter_t>
-        struct aggregate_t : expression_tag, condition_methods<aggregate_t<Function, E, F>> {
-            using function_type = Function;
-            using argument_type = E;
-            using filter_type = F;
-
-            explicit aggregate_t(E argument, F filter = {}) :
-            argument(std::move(argument)), filter_condition(std::move(filter)) {}
-
-            /**
-             *  `count(*) FILTER (WHERE "users"."visits" > $1)`: only the rows of the condition are aggregated.
-             */
-            template<class C>
-            aggregate_t<Function, E, where_t<C>> filter(where_t<C> condition) const {
-                static_assert(std::is_same<F, no_filter_t>::value, "one filter(where(...)) for an aggregate");
-                return aggregate_t<Function, E, where_t<C>>(this->argument, std::move(condition));
-            }
-
-            E argument;
-            F filter_condition;
-        };
-    }
-
-    /**
-     *  `count(*)`: the number of rows, a bigint.
-     */
-    inline internal::aggregate_t<internal::count_function, internal::star_t> count() {
-        return internal::aggregate_t<internal::count_function, internal::star_t>(internal::star_t{});
-    }
-
-    /**
-     *  `count(expression)`: the number of rows where it is not NULL, a bigint.
-     */
-    template<class E>
-    internal::aggregate_t<internal::count_function, internal::operand_t<E>> count(E expression) {
-        return internal::aggregate_t<internal::count_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
-    }
-
-    /**
-     *  `sum(expression)`: bigint for smallint and integer, the type itself for real and double precision; NULL
-     *  when no row is aggregated.
-     */
-    template<class E>
-    internal::aggregate_t<internal::sum_function, internal::operand_t<E>> sum(E expression) {
-        return internal::aggregate_t<internal::sum_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
-    }
-
-    /**
-     *  `avg(expression)`: double precision for real and double precision; NULL when no row is aggregated.
-     */
-    template<class E>
-    internal::aggregate_t<internal::avg_function, internal::operand_t<E>> avg(E expression) {
-        return internal::aggregate_t<internal::avg_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
-    }
-
-    /**
-     *  `min(expression)`: the smallest value, of the type of the expression; NULL when no row is aggregated.
-     */
-    template<class E>
-    internal::aggregate_t<internal::min_function, internal::operand_t<E>> min(E expression) {
-        return internal::aggregate_t<internal::min_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
-    }
-
-    template<class E>
-    internal::aggregate_t<internal::max_function, internal::operand_t<E>> max(E expression) {
-        return internal::aggregate_t<internal::max_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
-    }
-}
-
-// #include "expressions/cast.hpp"
-
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
-         */
-        template<class T, class E>
-        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
-            using type = T;
-            using expression_type = E;
-
-            explicit cast_t(E expression) : expression(std::move(expression)) {}
-
-            E expression;
-        };
-    }
-
-    /**
-     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
-     *  it can be NULL. The SQL type is that of `T` without std::optional.
-     */
-    template<class T, class E>
-    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
-        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
-    }
-}
-
 // #include "statement_serializer/quote_identifier.hpp"
 
 #include <string>  //  std::string
@@ -3167,6 +3642,365 @@ namespace psql_orm {
             std::string result = serialize_where(tables, conditions, values);
             result += serialize_order_by_limit_offset(tables, conditions, values);
             return result;
+        }
+    }
+}
+
+// #include "statement_serializer/select.hpp"
+
+#include <algorithm>  //  std::find
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::decay_t, std::is_same
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        inline void add_name(std::vector<std::string> &names, const std::string &name) {
+            if (std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(name);
+            }
+        }
+
+        /**
+         *  The tables whose columns an expression or a clause names, in the order they appear: the FROM of a
+         *  select without from<T>().
+         */
+        template<class E>
+        struct column_tables {
+            template<class Tables>
+            static void collect(const Tables &, const E &, std::vector<std::string> &) {}
+        };
+
+        template<class Tables, class E>
+        void collect_column_tables(const Tables &tables, const E &expression, std::vector<std::string> &names) {
+            column_tables<E>::collect(tables, expression, names);
+        }
+
+        template<class Tables, class Tuple>
+        void collect_column_tables_of_all(const Tables &tables, const Tuple &expressions,
+                                          std::vector<std::string> &names) {
+            iterate_tuple(expressions, [&tables, &names](auto &expression) {
+                collect_column_tables(tables, expression, names);
+            });
+        }
+
+        template<class M>
+        struct column_tables<column_pointer_t<M>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const column_pointer_t<M> &, std::vector<std::string> &names) {
+                add_name(names, find_table_by_object<member_object_type_t<M>>(tables).name);
+            }
+        };
+
+        template<class L, class R>
+        struct column_tables<binary_operator_t<L, R>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const binary_operator_t<L, R> &node,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, node.lhs, names);
+                collect_column_tables(tables, node.rhs, names);
+            }
+        };
+
+        template<class E>
+        struct column_tables<prefix_operator_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const prefix_operator_t<E> &node,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, node.operand, names);
+            }
+        };
+
+        template<class E>
+        struct column_tables<postfix_operator_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const postfix_operator_t<E> &node,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, node.operand, names);
+            }
+        };
+
+        template<class E, class ...Vs>
+        struct column_tables<in_t<E, Vs...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const in_t<E, Vs...> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.operand, names);
+                collect_column_tables_of_all(tables, node.values, names);
+            }
+        };
+
+        template<class E, class T>
+        struct column_tables<in_values_t<E, T>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const in_values_t<E, T> &node,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, node.operand, names);
+            }
+        };
+
+        template<class E, class Low, class High>
+        struct column_tables<between_t<E, Low, High>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const between_t<E, Low, High> &node,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, node.operand, names);
+                collect_column_tables(tables, node.low, names);
+                collect_column_tables(tables, node.high, names);
+            }
+        };
+
+        template<class ...Args>
+        struct column_tables<function_call_t<Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const function_call_t<Args...> &call,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, call.arguments, names);
+            }
+        };
+
+        template<class Function, class E, class F>
+        struct column_tables<aggregate_t<Function, E, F>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const aggregate_t<Function, E, F> &aggregate,
+                                std::vector<std::string> &names) {
+                collect_column_tables(tables, aggregate.argument, names);
+                collect_column_tables(tables, aggregate.filter_condition, names);
+            }
+        };
+
+        template<class T, class E>
+        struct column_tables<cast_t<T, E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const cast_t<T, E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class E>
+        struct column_tables<where_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const where_t<E> &condition, std::vector<std::string> &names) {
+                collect_column_tables(tables, condition.expression, names);
+            }
+        };
+
+        template<class E>
+        struct column_tables<order_by_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const order_by_t<E> &term, std::vector<std::string> &names) {
+                collect_column_tables(tables, term.expression, names);
+            }
+        };
+
+        template<class ...Os>
+        struct column_tables<multi_order_by_t<Os...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const multi_order_by_t<Os...> &terms,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, terms.terms, names);
+            }
+        };
+
+        template<class H, class ...Es>
+        struct column_tables<group_by_t<H, Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const group_by_t<H, Es...> &grouping,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, grouping.expressions, names);
+                collect_column_tables(tables, grouping.having_condition, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<columns_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const columns_t<Es...> &selected,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, selected.expressions, names);
+            }
+        };
+
+        /**
+         *  The SQL of a select and a name for each selected expression, for the messages of errors: the column
+         *  name for a column, the SQL of the expression for anything else.
+         */
+        struct select_statement {
+            std::string sql;
+            std::vector<std::string> names;
+        };
+
+        template<class Tables, class E>
+        void serialize_selected_expression(const Tables &tables, const E &expression, parameters &values,
+                                           std::string &sql, std::vector<std::string> &names) {
+            const std::string expressionSql = serialize_query_expression(tables, expression, values, false);
+            if (!names.empty()) {
+                sql += ", ";
+            }
+            sql += expressionSql;
+            if constexpr (is_column_pointer<E>::value) {
+                with_table_column(tables, expression.member_pointer, [&names](auto &, auto &column) {
+                    names.push_back(column.name);
+                });
+            } else {
+                names.push_back(expressionSql);
+            }
+        }
+
+        template<class Tables, class S>
+        void serialize_selected(const Tables &tables, const S &selected, parameters &values, std::string &sql,
+                                std::vector<std::string> &names) {
+            if constexpr (is_columns<S>::value) {
+                iterate_tuple(selected.expressions, [&tables, &values, &sql, &names](auto &expression) {
+                    serialize_selected_expression(tables, expression, values, sql, names);
+                });
+            } else {
+                serialize_selected_expression(tables, selected, values, sql, names);
+            }
+        }
+
+        inline std::string_view join_keyword(join_kind kind) {
+            switch (kind) {
+                case join_kind::inner:
+                    return " INNER JOIN ";
+                case join_kind::left:
+                    return " LEFT JOIN ";
+                case join_kind::right:
+                    return " RIGHT JOIN ";
+                case join_kind::full:
+                    return " FULL JOIN ";
+                case join_kind::cross:
+                    break;
+            }
+            return " CROSS JOIN ";
+        }
+
+        template<class Tables, join_kind Kind, class O, class C>
+        std::string serialize_join(const Tables &tables, const join_t<Kind, O, C> &join, parameters &values) {
+            auto &table = find_table_by_object<O>(tables);
+            std::string result = std::string(join_keyword(Kind)) + quote_identifier(table.name);
+            if constexpr (is_using<C>::value) {
+                result += " USING (";
+                bool first = true;
+                iterate_tuple(join.constraint.members, [&table, &result, &first](auto member) {
+                    static_assert(std::is_same<member_object_type_t<decltype(member)>, O>::value,
+                                  "using_(...) names columns of the joined table");
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    table.with_column(member, [&result](auto &column) {
+                        result += quote_identifier(column.name);
+                    });
+                });
+                result += ")";
+            } else if constexpr (is_join_constraint<C>::value) {
+                result += " ON " + serialize_query_expression(tables, join.constraint.expression, values, false);
+            }
+            return result;
+        }
+
+        template<class Tuple>
+        struct tuple_select_check;
+
+        template<class ...Args>
+        struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
+
+        /**
+         *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
+         *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
+         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
+         *  in the select, its where, group_by and order_by that are not joined; none, no FROM.
+         */
+        template<class Tables, class S, class Clauses>
+        select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
+                                          parameters &values) {
+            using check = tuple_select_check<Clauses>;
+            using conditions = tuple_conditions_check<Clauses>;
+            static_assert(check::all_clauses,
+                          "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
+                          "order_by(...), multi_order_by(...), limit(...) or offset(...)");
+            static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
+            static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
+            static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
+            static_assert(conditions::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
+            static_assert(conditions::limits <= 1, "one limit(...)");
+            static_assert(conditions::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+
+            select_statement statement;
+            statement.sql = "SELECT ";
+            serialize_selected(tables, selected, values, statement.sql, statement.names);
+
+            std::vector<std::string> fromNames;
+            if constexpr (check::froms > 0) {
+                iterate_tuple(clauses, [&tables, &fromNames](auto &clause) {
+                    using C = std::decay_t<decltype(clause)>;
+                    if constexpr (select_clause_traits<C>::froms > 0) {
+                        iterate_tuple(typename C::objects_type{}, [&tables, &fromNames](auto object) {
+                            add_name(fromNames, find_table_by_object<decltype(object)>(tables).name);
+                        });
+                    }
+                });
+            } else {
+                std::vector<std::string> joinedNames;
+                iterate_tuple(clauses, [&tables, &joinedNames](auto &clause) {
+                    using C = std::decay_t<decltype(clause)>;
+                    if constexpr (is_join<C>::value) {
+                        joinedNames.push_back(find_table_by_object<typename C::object_type>(tables).name);
+                    }
+                });
+                std::vector<std::string> columnNames;
+                collect_column_tables(tables, selected, columnNames);
+                iterate_tuple(clauses, [&tables, &columnNames](auto &clause) {
+                    collect_column_tables(tables, clause, columnNames);
+                });
+                for (const std::string &name : columnNames) {
+                    if (std::find(joinedNames.begin(), joinedNames.end(), name) == joinedNames.end()) {
+                        fromNames.push_back(name);
+                    }
+                }
+            }
+            if (!fromNames.empty()) {
+                statement.sql += " FROM ";
+                bool first = true;
+                for (const std::string &name : fromNames) {
+                    if (!first) {
+                        statement.sql += ", ";
+                    }
+                    first = false;
+                    statement.sql += quote_identifier(name);
+                }
+            }
+
+            iterate_tuple(clauses, [&tables, &values, &statement](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (is_join<C>::value) {
+                    statement.sql += serialize_join(tables, clause, values);
+                }
+            });
+            statement.sql += serialize_where(tables, clauses, values);
+            iterate_tuple(clauses, [&tables, &values, &statement](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (select_clause_traits<C>::group_bys > 0) {
+                    statement.sql += " GROUP BY ";
+                    bool first = true;
+                    iterate_tuple(clause.expressions, [&tables, &values, &statement, &first](auto &expression) {
+                        if (!first) {
+                            statement.sql += ", ";
+                        }
+                        first = false;
+                        statement.sql += serialize_query_expression(tables, expression, values, false);
+                    });
+                    if constexpr (!std::is_same<typename C::having_type, no_having_t>::value) {
+                        statement.sql +=
+                            " HAVING " + serialize_query_expression(tables, clause.having_condition, values, false);
+                    }
+                }
+            });
+            statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
+            return statement;
         }
     }
 }
@@ -5144,6 +5978,100 @@ namespace psql_orm {
             }
             
             /**
+             *  The rows of `SELECT`: `select(&User::email, where(...))` gives the values of one expression,
+             *  `select(columns(&User::id, count()), from<User>(), inner_join<Department>(on(...)), where(...),
+             *  group_by(&User::id).having(...), order_by(...), limit(...))` a std::tuple per row. The clauses are
+             *  taken in any order and each, but the joins, at most once. A column that an outer join can leave NULL
+             *  is read as std::optional; an expression other than a column, a constant, an aggregate or cast<T>(...)
+             *  is selected through cast<T>(...).
+             */
+            template<class S, class ...Args>
+            auto select(S selected, const Args &...args) {
+                using Selected = selected_t<S>;
+                using Fields = typename select_fields<Selected, joins_of_t<Args...>>::type;
+                const Selected expressions = make_selected(std::move(selected));
+                
+                parameters values;
+                const select_statement statement =
+                    serialize_select(this->tables, expressions, std::forward_as_tuple(args...), values);
+                auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
+                if constexpr (is_columns<Selected>::value) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, statement.names);
+                } else {
+                    return read_rows<Fields>(queryResult, statement.names);
+                }
+            }
+            
+            /**
+             *  `SELECT count(*) FROM` the table of `O` with the clauses of select: `count<User>(where(...))`.
+             */
+            template<class O, class ...Args>
+            std::int64_t count(const Args &...args) {
+                return this->select(psql_orm::count(), from<O>(), args...).front();
+            }
+            
+            /**
+             *  The number of rows where the column is not NULL: `count(&User::name, where(...))`.
+             */
+            template<class M, class ...Args, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+            std::int64_t count(M member, const Args &...args) {
+                return this->select(psql_orm::count(member), args...).front();
+            }
+            
+            /**
+             *  `sum` of a column, std::nullopt without rows: std::int64_t for smallint, integer and bigint (a sum
+             *  of bigint, numeric in PostgreSQL, is cast to bigint and an overflow throws pg_error with
+             *  sqlstate::numeric_value_out_of_range), the type itself for real and double precision.
+             */
+            template<class M, class ...Args>
+            auto sum(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "sum(...) takes a member pointer: sum(&User::visits)");
+                using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
+                if constexpr (std::is_same<value_type, std::int64_t>::value) {
+                    return this->select(cast<std::optional<std::int64_t>>(psql_orm::sum(member)), args...).front();
+                } else {
+                    return this->select(psql_orm::sum(member), args...).front();
+                }
+            }
+            
+            /**
+             *  `avg` of a column as double, std::nullopt without rows; for an integer column the numeric of
+             *  PostgreSQL is cast to double precision.
+             */
+            template<class M, class ...Args>
+            std::optional<double> avg(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "avg(...) takes a member pointer: avg(&User::visits)");
+                using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
+                if constexpr (std::is_integral<value_type>::value) {
+                    return this->select(cast<std::optional<double>>(psql_orm::avg(member)), args...).front();
+                } else {
+                    return this->select(psql_orm::avg(member), args...).front();
+                }
+            }
+            
+            /**
+             *  The smallest value of a column, std::nullopt without rows.
+             */
+            template<class M, class ...Args>
+            auto min(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "min(...) takes a member pointer: min(&User::visits)");
+                return this->select(psql_orm::min(member), args...).front();
+            }
+            
+            /**
+             *  The largest value of a column, std::nullopt without rows.
+             */
+            template<class M, class ...Args>
+            auto max(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "max(...) takes a member pointer: max(&User::visits)");
+                return this->select(psql_orm::max(member), args...).front();
+            }
+            
+            /**
              *  Sets the columns of `set(...)` in the rows that match `where(...)`, in every row without it:
              *  `update_all(set(c(&User::visits) = c(&User::visits) + 1), where(c(&User::id) == id))`. The table is
              *  the one of the assigned columns. With `returning(...)` last, returns those columns of each updated
@@ -5919,292 +6847,5 @@ namespace psql_orm {
                                                    libpq_api libpqApi,
                                                    Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
-    }
-}
-
-// #include "statements/select.hpp"
-
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::is_member_object_pointer, std::is_same,
-                        //  std::conjunction
-#include <utility>  //  std::move, std::declval
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  The selected expressions of `select(columns(...))`: a row is a std::tuple of them, in this order.
-         */
-        template<class ...Es>
-        struct columns_t {
-            using expressions_type = std::tuple<Es...>;
-
-            expressions_type expressions;
-        };
-
-        template<class T>
-        struct is_columns : std::false_type {};
-
-        template<class ...Es>
-        struct is_columns<columns_t<Es...>> : std::true_type {};
-
-        /**
-         *  What select takes as its first argument: columns(...) as it is, anything else as an operand.
-         */
-        template<class S>
-        auto make_selected(S selected) {
-            if constexpr (is_columns<S>::value) {
-                return selected;
-            } else {
-                return make_operand(std::move(selected));
-            }
-        }
-
-        template<class S>
-        using selected_t = decltype(make_selected(std::declval<S>()));
-
-        /**
-         *  `FROM "a", "b"`: the tables of the objects, in this order.
-         */
-        template<class ...Os>
-        struct from_t {
-            using objects_type = std::tuple<Os...>;
-        };
-
-        /**
-         *  `ON condition` of a join.
-         */
-        template<class E>
-        struct on_t {
-            using expression_type = E;
-
-            E expression;
-        };
-
-        /**
-         *  `USING ("a")`: a column of the same name in both tables, the member pointer naming it in the joined one.
-         */
-        template<class ...Ms>
-        struct using_t {
-            using members_type = std::tuple<Ms...>;
-
-            members_type members;
-        };
-
-        template<class T>
-        struct is_using : std::false_type {};
-
-        template<class ...Ms>
-        struct is_using<using_t<Ms...>> : std::true_type {};
-
-        /**
-         *  No constraint: `CROSS JOIN`.
-         */
-        struct no_join_constraint_t {};
-
-        template<class T>
-        struct is_join_constraint : std::false_type {};
-
-        template<class E>
-        struct is_join_constraint<on_t<E>> : std::true_type {};
-
-        template<class ...Ms>
-        struct is_join_constraint<using_t<Ms...>> : std::true_type {};
-
-        enum class join_kind {
-            inner,
-            left,
-            right,
-            full,
-            cross,
-        };
-
-        /**
-         *  `[INNER | LEFT | RIGHT | FULL | CROSS] JOIN "table" [ON ... | USING (...)]`.
-         */
-        template<join_kind Kind, class O, class C>
-        struct join_t {
-            using object_type = O;
-            using constraint_type = C;
-            static constexpr join_kind kind = Kind;
-
-            C constraint;
-        };
-
-        /**
-         *  No `HAVING` after `GROUP BY`.
-         */
-        struct no_having_t {};
-
-        /**
-         *  `GROUP BY a, b [HAVING condition]`.
-         */
-        template<class H, class ...Es>
-        struct group_by_t {
-            using expressions_type = std::tuple<Es...>;
-            using having_type = H;
-
-            /**
-             *  `group_by(&User::departmentId).having(count() > 3)`: only the groups of the condition.
-             */
-            template<class C>
-            group_by_t<operand_t<C>, Es...> having(C condition) const {
-                static_assert(std::is_same<H, no_having_t>::value,
-                              "one having(...): join the conditions with && or ||");
-                return {this->expressions, make_operand(std::move(condition))};
-            }
-
-            expressions_type expressions;
-            H having_condition;
-        };
-
-        /**
-         *  What a clause of select is besides the conditions of get_all; FROM and GROUP BY are taken once, joins
-         *  any number of times, in the order they are written.
-         */
-        template<class T>
-        struct select_clause_traits {
-            static constexpr bool is_clause = false;
-            static constexpr int froms = 0;
-            static constexpr int group_bys = 0;
-        };
-
-        template<class ...Os>
-        struct select_clause_traits<from_t<Os...>> {
-            static constexpr bool is_clause = true;
-            static constexpr int froms = 1;
-            static constexpr int group_bys = 0;
-        };
-
-        template<join_kind Kind, class O, class C>
-        struct select_clause_traits<join_t<Kind, O, C>> {
-            static constexpr bool is_clause = true;
-            static constexpr int froms = 0;
-            static constexpr int group_bys = 0;
-        };
-
-        template<class H, class ...Es>
-        struct select_clause_traits<group_by_t<H, Es...>> {
-            static constexpr bool is_clause = true;
-            static constexpr int froms = 0;
-            static constexpr int group_bys = 1;
-        };
-
-        template<class T>
-        struct is_join : std::false_type {};
-
-        template<join_kind Kind, class O, class C>
-        struct is_join<join_t<Kind, O, C>> : std::true_type {};
-
-        /**
-         *  The sums over the arguments of select, as conditions_check (recursion, not a fold, for Visual Studio
-         *  2017).
-         */
-        template<class ...Args>
-        struct select_check {
-            static constexpr bool all_clauses = true;
-            static constexpr int froms = 0;
-            static constexpr int group_bys = 0;
-            static constexpr int joins = 0;
-        };
-
-        template<class A, class ...Args>
-        struct select_check<A, Args...> {
-            using rest = select_check<Args...>;
-            using traits = select_clause_traits<A>;
-
-            static constexpr bool all_clauses =
-                (traits::is_clause || condition_traits<A>::is_condition) && rest::all_clauses;
-            static constexpr int froms = traits::froms + rest::froms;
-            static constexpr int group_bys = traits::group_bys + rest::group_bys;
-            static constexpr int joins = (is_join<A>::value ? 1 : 0) + rest::joins;
-        };
-    }
-
-    /**
-     *  The expressions of a select whose rows are tuples: `columns(&User::id, lower(&User::email), count())`.
-     */
-    template<class ...Es>
-    internal::columns_t<internal::operand_t<Es>...> columns(Es ...expressions) {
-        return {{internal::make_operand(std::move(expressions))...}};
-    }
-
-    /**
-     *  `FROM "users"`: needed when no selected column names the table, as in `select(count(), from<User>())`;
-     *  without it the tables are those of the columns in the select that are not joined.
-     */
-    template<class O, class ...Os>
-    internal::from_t<O, Os...> from() {
-        return {};
-    }
-
-    /**
-     *  `ON condition` of a join: `inner_join<Department>(on(c(&User::departmentId) == &Department::id))`.
-     */
-    template<class E>
-    internal::on_t<internal::operand_t<E>> on(E expression) {
-        return {internal::make_operand(std::move(expression))};
-    }
-
-    /**
-     *  `USING ("department_id")`: columns of the same name in both tables, named by the member pointers of the
-     *  joined table.
-     */
-    template<class M, class ...Ms>
-    internal::using_t<M, Ms...> using_(M member, Ms ...members) {
-        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
-                      "using_(...) takes member pointers of the columns: using_(&Department::id)");
-        return {{member, members...}};
-    }
-
-    template<class O, class C>
-    internal::join_t<internal::join_kind::inner, O, C> inner_join(C constraint) {
-        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
-        return {std::move(constraint)};
-    }
-
-    /**
-     *  `LEFT JOIN`: every row of the tables before it; the columns of `O` are NULL where nothing matched, so a
-     *  select reads them as std::optional.
-     */
-    template<class O, class C>
-    internal::join_t<internal::join_kind::left, O, C> left_join(C constraint) {
-        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
-        return {std::move(constraint)};
-    }
-
-    /**
-     *  `RIGHT JOIN`: every row of `O`; the columns of the tables before it are read as std::optional.
-     */
-    template<class O, class C>
-    internal::join_t<internal::join_kind::right, O, C> right_join(C constraint) {
-        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
-        return {std::move(constraint)};
-    }
-
-    /**
-     *  `FULL JOIN`: every row of both sides; the columns of both are read as std::optional.
-     */
-    template<class O, class C>
-    internal::join_t<internal::join_kind::full, O, C> full_join(C constraint) {
-        static_assert(internal::is_join_constraint<C>::value, "a join takes on(...) or using_(...)");
-        return {std::move(constraint)};
-    }
-
-    template<class O>
-    internal::join_t<internal::join_kind::cross, O, internal::no_join_constraint_t> cross_join() {
-        return {{}};
-    }
-
-    /**
-     *  `GROUP BY a, b`; `.having(condition)` after it.
-     */
-    template<class E, class ...Es>
-    internal::group_by_t<internal::no_having_t, internal::operand_t<E>, internal::operand_t<Es>...>
-    group_by(E expression, Es ...expressions) {
-        return {{internal::make_operand(std::move(expression)), internal::make_operand(std::move(expressions))...},
-                {}};
     }
 }

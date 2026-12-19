@@ -40,6 +40,10 @@ namespace {
         expectConnectionError("update", [&storage] { storage.update(User{1, "Ann"}); });
         expectConnectionError("get", [&storage] { storage.template get<User>(1); });
         expectConnectionError("get_all", [&storage] { storage.template get_all<User>(); });
+        expectConnectionError("select", [&storage] {
+            storage.select(psql_orm::columns(&User::name, psql_orm::count()), psql_orm::group_by(&User::name));
+        });
+        expectConnectionError("count", [&storage] { storage.template count<User>(); });
         expectConnectionError("remove", [&storage] { storage.template remove<User>(1); });
         expectConnectionError("remove_all", [&storage] { storage.template remove_all<User>(); });
         expectConnectionError("create_table", [&storage] { storage.template create_table<User>(); });

@@ -1,11 +1,13 @@
 #pragma once
 
+#include <cstdint>  //  std::int64_t
 #include <functional>  //  std::invoke
 #include <iterator>  //  std::make_move_iterator
 #include <map>  //  std::map
 #include <optional>  //  std::optional, std::nullopt
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
-#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type
+#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
+                        //  std::is_member_object_pointer, std::is_integral
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -23,7 +25,12 @@
 #include "statements/on_conflict.hpp"
 #include "statements/returning.hpp"
 #include "statements/conditions.hpp"
+#include "statements/select.hpp"
+#include "statements/select_row.hpp"
+#include "expressions/aggregates.hpp"
+#include "expressions/cast.hpp"
 #include "statement_serializer/conditions.hpp"
+#include "statement_serializer/select.hpp"
 #include "statement_serializer/create_table.hpp"
 #include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
@@ -32,6 +39,7 @@
 #include "sync_schema/table_description.hpp"
 #include "sync_schema/table_plan.hpp"
 #include "types/field_reader.hpp"
+#include "types/nullable.hpp"
 #include "types/primary_key_value.hpp"
 #include "types/row_reader.hpp"
 
@@ -120,6 +128,100 @@ namespace psql_orm {
                     objects.push_back(read_object<O>(table, queryResult, row));
                 }
                 return objects;
+            }
+            
+            /**
+             *  The rows of `SELECT`: `select(&User::email, where(...))` gives the values of one expression,
+             *  `select(columns(&User::id, count()), from<User>(), inner_join<Department>(on(...)), where(...),
+             *  group_by(&User::id).having(...), order_by(...), limit(...))` a std::tuple per row. The clauses are
+             *  taken in any order and each, but the joins, at most once. A column that an outer join can leave NULL
+             *  is read as std::optional; an expression other than a column, a constant, an aggregate or cast<T>(...)
+             *  is selected through cast<T>(...).
+             */
+            template<class S, class ...Args>
+            auto select(S selected, const Args &...args) {
+                using Selected = selected_t<S>;
+                using Fields = typename select_fields<Selected, joins_of_t<Args...>>::type;
+                const Selected expressions = make_selected(std::move(selected));
+                
+                parameters values;
+                const select_statement statement =
+                    serialize_select(this->tables, expressions, std::forward_as_tuple(args...), values);
+                auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
+                if constexpr (is_columns<Selected>::value) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, statement.names);
+                } else {
+                    return read_rows<Fields>(queryResult, statement.names);
+                }
+            }
+            
+            /**
+             *  `SELECT count(*) FROM` the table of `O` with the clauses of select: `count<User>(where(...))`.
+             */
+            template<class O, class ...Args>
+            std::int64_t count(const Args &...args) {
+                return this->select(psql_orm::count(), from<O>(), args...).front();
+            }
+            
+            /**
+             *  The number of rows where the column is not NULL: `count(&User::name, where(...))`.
+             */
+            template<class M, class ...Args, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+            std::int64_t count(M member, const Args &...args) {
+                return this->select(psql_orm::count(member), args...).front();
+            }
+            
+            /**
+             *  `sum` of a column, std::nullopt without rows: std::int64_t for smallint, integer and bigint (a sum
+             *  of bigint, numeric in PostgreSQL, is cast to bigint and an overflow throws pg_error with
+             *  sqlstate::numeric_value_out_of_range), the type itself for real and double precision.
+             */
+            template<class M, class ...Args>
+            auto sum(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "sum(...) takes a member pointer: sum(&User::visits)");
+                using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
+                if constexpr (std::is_same<value_type, std::int64_t>::value) {
+                    return this->select(cast<std::optional<std::int64_t>>(psql_orm::sum(member)), args...).front();
+                } else {
+                    return this->select(psql_orm::sum(member), args...).front();
+                }
+            }
+            
+            /**
+             *  `avg` of a column as double, std::nullopt without rows; for an integer column the numeric of
+             *  PostgreSQL is cast to double precision.
+             */
+            template<class M, class ...Args>
+            std::optional<double> avg(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "avg(...) takes a member pointer: avg(&User::visits)");
+                using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;
+                if constexpr (std::is_integral<value_type>::value) {
+                    return this->select(cast<std::optional<double>>(psql_orm::avg(member)), args...).front();
+                } else {
+                    return this->select(psql_orm::avg(member), args...).front();
+                }
+            }
+            
+            /**
+             *  The smallest value of a column, std::nullopt without rows.
+             */
+            template<class M, class ...Args>
+            auto min(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "min(...) takes a member pointer: min(&User::visits)");
+                return this->select(psql_orm::min(member), args...).front();
+            }
+            
+            /**
+             *  The largest value of a column, std::nullopt without rows.
+             */
+            template<class M, class ...Args>
+            auto max(M member, const Args &...args) {
+                static_assert(std::is_member_object_pointer<M>::value,
+                              "max(...) takes a member pointer: max(&User::visits)");
+                return this->select(psql_orm::max(member), args...).front();
             }
             
             /**
