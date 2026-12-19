@@ -23,8 +23,9 @@ namespace {
         std::string name;
     };
 
-    auto makePreparedStorage(const std::string &connectionString) {
+    auto makePreparedStorage(const std::string &connectionString, libpq_api api = libpq_api()) {
         return make_storage(connectionString,
+                            std::move(api),
                             make_table<Item>("prepared_items",
                                              make_column("id", &Item::id, primary_key(), identity()),
                                              make_column("code", &Item::code, unique()),
@@ -133,10 +134,16 @@ TEST_CASE("prepared statements: named in the session, closed when destroyed, pre
     REQUIRE(preparedNames(storage) == std::vector<std::string>{"psql_orm_3"});
 }
 
-TEST_CASE("prepared statements: not transactional, and closed quietly in an aborted transaction", "[integration]") {
+TEST_CASE("prepared statements: not transactional, and closed in an aborted transaction", "[integration]") {
     const std::string connectionString = testConnectionString();
     recreateItems(connectionString);
-    auto storage = makePreparedStorage(connectionString);
+    libpq_api api;
+    SECTION("PQclosePrepared, or DEALLOCATE with a libpq older than 17") {
+    }
+    SECTION("DEALLOCATE whatever the libpq, after the transaction") {
+        api.PQclosePrepared = nullptr;
+    }
+    auto storage = makePreparedStorage(connectionString, std::move(api));
 
     storage.begin_transaction();
     auto insertItem = storage.prepare(insert(Item{0, "a", 1}));
@@ -150,5 +157,13 @@ TEST_CASE("prepared statements: not transactional, and closed quietly in an abor
         REQUIRE_THROWS_AS(storage.execute(insertItem), pg_error);
     }
     storage.rollback();
+    REQUIRE(preparedNames(storage) == std::vector<std::string>{"psql_orm_1"});
+
+    {
+        auto guard = storage.transaction_guard();
+        auto insertAgain = storage.prepare(insert(Item{0, "a", 2}));
+        REQUIRE_THROWS_AS(storage.execute(insertAgain), pg_error);
+    }
+    REQUIRE(preparedNames(storage) == std::vector<std::string>{"psql_orm_1"});
     REQUIRE(storage.get<Item>(1).code == "a");
 }

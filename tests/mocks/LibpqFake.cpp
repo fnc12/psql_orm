@@ -33,6 +33,7 @@ libpq_api LibpqFake::make() {
     result.PQexecParams = LibpqFake::PQexecParams;
     result.PQprepare = LibpqFake::PQprepare;
     result.PQexecPrepared = LibpqFake::PQexecPrepared;
+    result.PQclosePrepared = LibpqFake::PQclosePrepared;
     result.PQresultStatus = LibpqFake::PQresultStatus;
     result.PQresultErrorField = LibpqFake::PQresultErrorField;
     result.PQclear = LibpqFake::PQclear;
@@ -48,6 +49,12 @@ libpq_api LibpqFake::make() {
     result.PQbackendPID = LibpqFake::PQbackendPID;
     result.PQtransactionStatus = LibpqFake::PQtransactionStatus;
     result.PQreset = LibpqFake::PQreset;
+    return result;
+}
+
+libpq_api LibpqFake::makeWithoutClosePrepared() {
+    libpq_api result = make();
+    result.PQclosePrepared = nullptr;
     return result;
 }
 
@@ -181,6 +188,11 @@ PGresult* LibpqFake::PQexecPrepared(PGconn *conn,
     }
     call.resultFormat = resultFormat;
     LibpqProxy::calls.push_back(std::move(call));
+    return takeReply();
+}
+
+PGresult* LibpqFake::PQclosePrepared(PGconn *conn, const char *stmtName) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQclosePreparedCall{conn, stmtName});
     return takeReply();
 }
 

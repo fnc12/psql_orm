@@ -34,6 +34,9 @@ libpq_api LibpqProxy::make() {
     result.PQexecParams = LibpqProxy::PQexecParams;
     result.PQprepare = LibpqProxy::PQprepare;
     result.PQexecPrepared = LibpqProxy::PQexecPrepared;
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+    result.PQclosePrepared = LibpqProxy::PQclosePrepared;
+#endif
     result.PQresultStatus = LibpqProxy::PQresultStatus;
     result.PQresultErrorField = LibpqProxy::PQresultErrorField;
     result.PQclear = LibpqProxy::PQclear;
@@ -152,6 +155,15 @@ PGresult* LibpqProxy::PQexecPrepared(PGconn *conn,
     call.resultFormat = resultFormat;
     calls.push_back(std::move(call));
     return ::PQexecPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat);
+}
+
+PGresult* LibpqProxy::PQclosePrepared(PGconn *conn, const char *stmtName) {
+    calls.push_back(PQclosePreparedCall{conn, StirngFromCString(stmtName)});
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+    return ::PQclosePrepared(conn, stmtName);
+#else
+    return nullptr;
+#endif
 }
 
 ExecStatusType LibpqProxy::PQresultStatus(const PGresult *res) {
@@ -296,6 +308,11 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecPreparedCall 
            << PrintableValue(execPreparedCall.paramValues[index]) << "]";
     }
     os << ", " << execPreparedCall.resultFormat << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclosePreparedCall &closePreparedCall) {
+    os << "PQclosePreparedCall(" << closePreparedCall.conn << ", " << closePreparedCall.stmtName << ")";
     return os;
 }
 

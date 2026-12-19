@@ -123,6 +123,16 @@ struct LibpqProxy {
                                     const int *paramFormats,
                                     int resultFormat);
     
+    struct PQclosePreparedCall {
+        Ignorable<PGconn *> conn;
+        std::string stmtName;
+        
+        bool operator==(const PQclosePreparedCall &other) const {
+            return this->conn == other.conn && this->stmtName == other.stmtName;
+        }
+    };
+    static PGresult* PQclosePrepared(PGconn *conn, const char *stmtName);
+    
     struct PQresultStatusCall {
         Ignorable<const PGresult *> res;
         
@@ -295,6 +305,7 @@ struct LibpqProxy {
     PQexecParamsCall,
     PQprepareCall,
     PQexecPreparedCall,
+    PQclosePreparedCall,
     PQresultStatusCall,
     PQresultErrorFieldCall,
     PQclearCall,
@@ -331,6 +342,7 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecCall &execCal
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &execParamsCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQprepareCall &prepareCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecPreparedCall &execPreparedCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclosePreparedCall &closePreparedCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultStatusCall &resultStatusCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorFieldCall &resultErrorFieldCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclearCall &clearCall);

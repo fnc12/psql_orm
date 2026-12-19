@@ -37,10 +37,10 @@ namespace {
         int64_t twice = 0;
     };
 
-    auto makePreparedStorage() {
+    auto makePreparedStorage(libpq_api api = LibpqFake::make()) {
         return make_storage(
             "dbname=app",
-            LibpqFake::make(),
+            std::move(api),
             make_table<User>("users",
                              make_column("id", &User::id, primary_key(), identity()),
                              make_column("email", &User::email, unique()),
@@ -74,18 +74,23 @@ namespace {
         return {LibpqFake::connection(), std::move(name), std::move(values), std::move(formats), 1};
     }
 
+    LibpqProxy::PQclosePreparedCall closed(std::string name) {
+        return {LibpqFake::connection(), std::move(name)};
+    }
+
     LibpqProxy::PQexecCall exec(std::string sql) {
         return {LibpqFake::connection(), std::move(sql)};
     }
 
-    //  every PQexec, PQexecParams, PQprepare and PQexecPrepared, in order
+    //  every PQexec, PQexecParams, PQprepare, PQexecPrepared and PQclosePrepared, in order
     std::vector<LibpqProxy::Call> sentCalls() {
         std::vector<LibpqProxy::Call> result;
         for (const LibpqProxy::Call &call : LibpqProxy::calls) {
             if (std::holds_alternative<LibpqProxy::PQexecParamsCall>(call) ||
                 std::holds_alternative<LibpqProxy::PQexecCall>(call) ||
                 std::holds_alternative<LibpqProxy::PQprepareCall>(call) ||
-                std::holds_alternative<LibpqProxy::PQexecPreparedCall>(call)) {
+                std::holds_alternative<LibpqProxy::PQexecPreparedCall>(call) ||
+                std::holds_alternative<LibpqProxy::PQclosePreparedCall>(call)) {
                 result.push_back(call);
             }
         }
@@ -318,7 +323,7 @@ TEST_CASE("prepared get, insert, update, remove, remove_all, update_all and sele
     REQUIRE(LibpqFake::liveResults == 0);
 }
 
-TEST_CASE("a prepared statement is closed with DEALLOCATE when destroyed, in the session it was prepared in") {
+TEST_CASE("a prepared statement is closed with PQclosePrepared when destroyed, in the session it was prepared in") {
     LibpqFake::reset();
     auto storage = makePreparedStorage();
     storage.open();
@@ -329,7 +334,15 @@ TEST_CASE("a prepared statement is closed with DEALLOCATE when destroyed, in the
             auto statement = storage.prepare(get_all<User>());
         }
         REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{prepared("psql_orm_1", usersColumns),
-                                                             exec("DEALLOCATE \"psql_orm_1\"")});
+                                                             closed("psql_orm_1")});
+    }
+    SECTION("destroyed in an aborted transaction: the server takes Close there too") {
+        {
+            auto statement = storage.prepare(get_all<User>());
+            LibpqFake::transactionStatus = PQTRANS_INERROR;
+        }
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{prepared("psql_orm_1", usersColumns),
+                                                             closed("psql_orm_1")});
     }
     SECTION("moved: closed once, by the object it was moved to") {
         {
@@ -343,9 +356,9 @@ TEST_CASE("a prepared statement is closed with DEALLOCATE when destroyed, in the
         }
         REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{prepared("psql_orm_1", usersColumns),
                                                              prepared("psql_orm_2", usersColumns),
-                                                             exec("DEALLOCATE \"psql_orm_2\""),
+                                                             closed("psql_orm_2"),
                                                              executed("psql_orm_1"),
-                                                             exec("DEALLOCATE \"psql_orm_1\"")});
+                                                             closed("psql_orm_1")});
     }
     SECTION("after a reset the session is new: nothing to close") {
         {
@@ -359,6 +372,70 @@ TEST_CASE("a prepared statement is closed with DEALLOCATE when destroyed, in the
             auto statement = storage.prepare(update(Counter{3, 0}));
         }
         REQUIRE(sentCalls().empty());
+    }
+    REQUIRE(LibpqFake::liveResults == 0);
+}
+
+TEST_CASE("without PQclosePrepared a prepared statement is closed with DEALLOCATE, after an aborted transaction") {
+    LibpqFake::reset();
+    auto storage = makePreparedStorage(LibpqFake::makeWithoutClosePrepared());
+    storage.open();
+    LibpqProxy::calls.clear();
+
+    SECTION("destroyed: DEALLOCATE at once") {
+        {
+            auto statement = storage.prepare(get_all<User>());
+        }
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{prepared("psql_orm_1", usersColumns),
+                                                             exec("DEALLOCATE \"psql_orm_1\"")});
+    }
+    SECTION("a list of in(std::vector) of another length: DEALLOCATE, then PQprepare of the new SQL") {
+        auto statement = storage.prepare(get_all<User>(where(c(&User::id).in(std::vector<int64_t>{1}))));
+        get<0>(statement) = {1, 2};
+        LibpqFake::replies = {LibpqFake::Reply{}, LibpqFake::Reply{}, rows({20, 25, 25, 23, 20}, {})};
+        storage.execute(statement);
+        REQUIRE(sentCalls() ==
+                std::vector<LibpqProxy::Call>{
+                    prepared("psql_orm_1", std::string(usersColumns) + " WHERE \"users\".\"id\" IN ($1)", {20}),
+                    exec("DEALLOCATE \"psql_orm_1\""),
+                    prepared("psql_orm_1", std::string(usersColumns) + " WHERE \"users\".\"id\" IN ($1, $2)", {20, 20}),
+                    executed("psql_orm_1", {int64('\1'), int64('\2')})});
+    }
+    SECTION("destroyed in an aborted transaction: DEALLOCATE on the next operation after ROLLBACK") {
+        LibpqFake::Reply begin;
+        begin.transactionStatus = PQTRANS_INTRANS;
+        LibpqFake::replies = {begin};
+        storage.begin_transaction();
+        {
+            auto first = storage.prepare(get_all<User>());
+            auto second = storage.prepare(get_all<Department>());
+            LibpqFake::transactionStatus = PQTRANS_INERROR;
+        }
+        LibpqFake::Reply rollback;
+        rollback.transactionStatus = PQTRANS_IDLE;
+        LibpqFake::replies = {rollback};
+        storage.rollback();
+        const auto departmentsColumns = "SELECT \"id\", \"name\", \"budget\" FROM \"departments\"";
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{exec("BEGIN"),
+                                                             prepared("psql_orm_1", usersColumns),
+                                                             prepared("psql_orm_2", departmentsColumns),
+                                                             exec("ROLLBACK")});
+        LibpqProxy::calls.clear();
+        storage.begin_transaction();
+        storage.rollback();
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{exec("DEALLOCATE \"psql_orm_2\""),
+                                                             exec("DEALLOCATE \"psql_orm_1\""),
+                                                             exec("BEGIN"),
+                                                             exec("ROLLBACK")});
+    }
+    SECTION("destroyed in an aborted transaction, then a new session: nothing to close") {
+        LibpqFake::transactionStatus = PQTRANS_INERROR;
+        {
+            auto statement = storage.prepare(get_all<User>());
+        }
+        storage.reset();
+        storage.begin_transaction();
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{prepared("psql_orm_1", usersColumns), exec("BEGIN")});
     }
     REQUIRE(LibpqFake::liveResults == 0);
 }
@@ -384,8 +461,7 @@ TEST_CASE("a prepared statement outlives its storage and a move of it") {
         {
             auto closing = std::move(statement);
         }
-        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{executed("psql_orm_1"),
-                                                             exec("DEALLOCATE \"psql_orm_1\"")});
+        REQUIRE(sentCalls() == std::vector<LibpqProxy::Call>{executed("psql_orm_1"), closed("psql_orm_1")});
     }
 }
 
@@ -407,7 +483,7 @@ TEST_CASE("execute prepares the statement again after a reconnect, or when its S
                                                              executed("psql_orm_1", {int64('\x0b')}),
                                                              executed("psql_orm_1", {int64('\x0b')})});
     }
-    SECTION("a list of in(std::vector) of another length: DEALLOCATE, then PQprepare of the new SQL") {
+    SECTION("a list of in(std::vector) of another length: PQclosePrepared, then PQprepare of the new SQL") {
         auto statement = storage.prepare(get_all<User>(where(c(&User::id).in(std::vector<int64_t>{1, 2}))));
         STATIC_REQUIRE(std::is_same<decltype(get<0>(statement)), std::vector<int64_t> &>::value);
         get<0>(statement) = {1, 2, 3};
@@ -417,7 +493,7 @@ TEST_CASE("execute prepares the statement again after a reconnect, or when its S
         REQUIRE(sentCalls() ==
                 std::vector<LibpqProxy::Call>{
                     prepared("psql_orm_1", std::string(usersColumns) + " WHERE \"users\".\"id\" IN ($1, $2)", {20, 20}),
-                    exec("DEALLOCATE \"psql_orm_1\""),
+                    closed("psql_orm_1"),
                     prepared("psql_orm_1",
                              std::string(usersColumns) + " WHERE \"users\".\"id\" IN ($1, $2, $3)",
                              {20, 20, 20}),
