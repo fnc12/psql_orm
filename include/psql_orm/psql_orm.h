@@ -2237,7 +2237,8 @@ namespace psql_orm {
 
             /**
              *  Moves to the next row: true if there is one, false after the last. A failure of the query on the
-             *  server throws pg_error, a lost connection connection_error; the stream is over after either.
+             *  server throws pg_error, a lost connection connection_error; the stream is over after either. In
+             *  chunked rows mode the rows of the chunk an error cut never come: libpq drops them.
              */
             bool next() {
                 ++this->row;

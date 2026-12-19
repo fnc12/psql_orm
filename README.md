@@ -481,7 +481,8 @@ every `begin()` sends it again.
 - Leaving the loop early (`break`, an exception) reads and drops the rows left, so the connection is ready for the
   next query. The query is not cancelled: a cancel would abort the transaction it runs in.
 - An error of the server in the middle of the rows (`division by zero` at row 500) throws `pg_error` from `++` of the
-  iterator, after the rows before it were given to the loop.
+  iterator, after the rows before it were given to the loop: all of them in single-row mode, those of the whole
+  chunks before it in chunked rows mode (rows 1 to 256), since libpq drops the rows of the chunk the error cut.
 - The view and its iterators refer to the storage and must not outlive it; dereferencing the end iterator throws
   `std::system_error` with `orm_error_code::trying_to_dereference_null_iterator`.
 

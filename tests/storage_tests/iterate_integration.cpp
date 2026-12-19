@@ -142,8 +142,15 @@ TEST_CASE("iterate: an error of the server after some rows, pg_error from the in
     REQUIRE_THROWS_MATCHES(readAll(), pg_error, Catch::Matchers::Predicate<pg_error>([](const pg_error &error) {
                                return error.code() == sqlstate::division_by_zero;
                            }));
+#ifdef LIBPQ_HAS_CHUNK_MODE
+    //  chunked rows mode gives whole chunks only: the rows of the chunk the error cut are dropped by libpq
+    REQUIRE(ids.size() == 256);
+    REQUIRE(ids.back() == 256);
+#else
+    //  single-row mode gives every row before the error
     REQUIRE(ids.size() == 499);
-    REQUIRE(ids.front() == 1);
     REQUIRE(ids.back() == 499);
+#endif
+    REQUIRE(ids.front() == 1);
     REQUIRE(storage.count<Visitor>() == 1000);
 }
