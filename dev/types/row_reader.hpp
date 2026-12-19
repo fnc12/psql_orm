@@ -36,6 +36,21 @@ namespace psql_orm {
                 return rows;
             }
 
+            /**
+             *  As read_all, a std::tuple for every row, even of one field.
+             */
+            static std::vector<std::tuple<Fs...>> read_all_tuples(const result &queryResult,
+                                                                  const std::vector<std::string> &names) {
+                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
+                const int rowsCount = queryResult.rows_count();
+                std::vector<std::tuple<Fs...>> rows;
+                rows.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    rows.push_back(read_tuple(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
+                }
+                return rows;
+            }
+
         private:
             template<std::size_t ...Is>
             static void check(const result &queryResult, const std::vector<std::string> &names,
@@ -50,10 +65,16 @@ namespace psql_orm {
             }
 
             template<std::size_t ...Is>
-            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
-                                 std::index_sequence<Is...>) {
+            static std::tuple<Fs...> read_tuple(const result &queryResult, int row,
+                                                const std::vector<std::string> &names, std::index_sequence<Is...>) {
                 //  braces: the fields are read in order
-                std::tuple<Fs...> fields{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
+                return std::tuple<Fs...>{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
+            }
+
+            template<std::size_t ...Is>
+            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
+                                 std::index_sequence<Is...> indexes) {
+                std::tuple<Fs...> fields = read_tuple(queryResult, row, names, indexes);
                 if constexpr (sizeof...(Fs) == 1) {
                     return std::get<0>(std::move(fields));
                 } else {
