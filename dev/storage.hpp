@@ -82,6 +82,9 @@ namespace psql_orm {
             storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
             storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
+            using storage_base::drop_table;
+            using storage_base::table_exists;
+            
             /**
              *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
              *  `remove_all<User>(where(c(&User::visits) == 0), returning(&User::email))`, returns those columns of
@@ -433,16 +436,6 @@ namespace psql_orm {
                 parameters values;
                 std::string sql = upsert_sql(table, object, conflict, values);
                 return this->execute_returning_one<O>(table, std::move(sql), values, returned);
-            }
-            
-            /**
-             *  `CREATE TABLE` for the table of `O` as declared: columns, their constraints and the table constraints
-             *  (D5); constants are written as literals (D7). Tables referenced by foreign keys must exist first.
-             */
-            template<class O>
-            void create_table() {
-                auto &table = find_table_by_object<O>(this->tables);
-                this->get_executor().execute(create_table_sql(this->tables, table), parameters(), PGRES_COMMAND_OK);
             }
             
             /**

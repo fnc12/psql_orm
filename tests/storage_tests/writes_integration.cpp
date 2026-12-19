@@ -49,9 +49,7 @@ namespace {
     template<class S>
     auto recreateTables(const std::string &connectionString, S &storage) {
         execTestSql(connectionString, "DROP TABLE IF EXISTS accounts, labels, pairs");
-        storage.template create_table<Account>();
-        storage.template create_table<Label>();
-        storage.template create_table<Pair>();
+        storage.sync_schema();
     }
 }
 
