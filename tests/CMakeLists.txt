@@ -38,6 +38,7 @@ if(PSQL_ORM_BUILD_TESTS)
         statement_serializer/conditions_tests.cpp
         statement_serializer/query_expression_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
+        statement_serializer/select_tests.cpp
         statement_serializer/sql_literal_tests.cpp
         storage_tests/begin_end.cpp
         storage_tests/composite_key.cpp
@@ -48,6 +49,7 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/result_types_mock.cpp
         storage_tests/schema_integration.cpp
         storage_tests/schema_mock.cpp
+        storage_tests/select_mock.cpp
         storage_tests/sync_schema_integration.cpp
         storage_tests/sync_schema_mock.cpp
         storage_tests/types_integration.cpp
@@ -90,4 +92,10 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_wheres "one where.*: join the conditions with && or")
     psql_orm_compile_fail(limit_and_offset "one offset.*: alone or in limit.count, offset.n.., not both")
     psql_orm_compile_fail(get_all_not_a_condition "a condition is expected: where")
+    psql_orm_compile_fail(avg_of_integer "avg of an integer is numeric in PostgreSQL: select it as")
+    psql_orm_compile_fail(sum_of_bigint "sum of a bigint is numeric in PostgreSQL: select it as")
+    psql_orm_compile_fail(select_expression_without_cast "the type of this expression is not known: select it as cast")
+    psql_orm_compile_fail(join_without_constraint "a join takes on.*or using_")
+    psql_orm_compile_fail(select_not_a_clause "a clause of select is expected: from<T>.*, a join")
+    psql_orm_compile_fail(two_group_bys "one group_by.*: it takes several expressions")
 endif()
