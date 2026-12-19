@@ -5,6 +5,8 @@
 #include "errors/pg_error.hpp"
 #include "errors/connection_error.hpp"
 #include "connection/connection_params.hpp"
+#include "types/numeric.hpp"
+#include "types/uuid.hpp"
 #include "types/type_traits.hpp"
 #include "transactions/transaction_options.hpp"
 #include "transactions/transaction_guard.hpp"

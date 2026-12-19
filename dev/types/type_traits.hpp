@@ -8,10 +8,13 @@
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
 #include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same
+#include <vector>  //  std::vector
 
 #include "../libpq_api.hpp"
 #include "../errors/orm_error_code.hpp"
 #include "big_endian.hpp"
+#include "numeric.hpp"
+#include "uuid.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -84,6 +87,140 @@ namespace psql_orm {
                 return out;
             }
         };
+
+        //  the sign word of the binary numeric (numeric_send)
+        constexpr std::uint16_t numeric_positive = 0x0000;
+        constexpr std::uint16_t numeric_negative = 0x4000;
+        constexpr std::uint16_t numeric_nan = 0xC000;
+        constexpr std::uint16_t numeric_infinity = 0xD000;
+        constexpr std::uint16_t numeric_negative_infinity = 0xF000;
+
+        inline void append_numeric_header(std::size_t digitCount,
+                                          int weight,
+                                          std::uint16_t sign,
+                                          std::size_t scale,
+                                          std::string &out) {
+            append_big_endian(std::uint16_t(digitCount), out);
+            append_big_endian(std::uint16_t(std::int16_t(weight)), out);
+            append_big_endian(sign, out);
+            append_big_endian(std::uint16_t(scale), out);
+        }
+
+        /**
+         *  The binary numeric: the count of base-10000 digits, the weight of the first one (its power of 10000),
+         *  the sign and the scale (digits after the point), then the digits without leading and trailing zero ones.
+         *  The text is canonical (numeric), so it is never more than the server takes.
+         */
+        inline std::string numeric_to_binary(const std::string &text) {
+            std::string out;
+            if (text == "NaN" || text == "Infinity" || text == "-Infinity") {
+                const std::uint16_t sign = text == "NaN"        ? numeric_nan
+                                           : text == "Infinity" ? numeric_infinity
+                                                                : numeric_negative_infinity;
+                append_numeric_header(0, 0, sign, 0, out);
+                return out;
+            }
+            const bool negative = text.front() == '-';
+            const std::string_view value = std::string_view(text).substr(negative ? 1 : 0);
+            const std::size_t point = value.find('.');
+            std::string integerPart(value.substr(0, point));
+            std::string fractionPart(point == std::string_view::npos ? std::string_view() : value.substr(point + 1));
+            const std::size_t scale = fractionPart.size();
+            integerPart.insert(0, (4 - integerPart.size() % 4) % 4, '0');
+            fractionPart.append((4 - fractionPart.size() % 4) % 4, '0');
+            const std::string digits = integerPart + fractionPart;
+            std::vector<std::uint16_t> groups;
+            for (std::size_t index = 0; index < digits.size(); index += 4) {
+                std::uint16_t group = 0;
+                for (std::size_t offset = index; offset < index + 4; ++offset) {
+                    group = std::uint16_t(group * 10 + (digits[offset] - '0'));
+                }
+                groups.push_back(group);
+            }
+            int weight = int(integerPart.size() / 4) - 1;
+            std::size_t first = 0;
+            while (first < groups.size() && groups[first] == 0) {
+                ++first;
+                --weight;
+            }
+            std::size_t last = groups.size();
+            while (last > first && groups[last - 1] == 0) {
+                --last;
+            }
+            if (first == last) {
+                append_numeric_header(0, 0, numeric_positive, scale, out);
+                return out;
+            }
+            append_numeric_header(last - first, weight, negative ? numeric_negative : numeric_positive, scale, out);
+            for (std::size_t index = first; index < last; ++index) {
+                append_big_endian(groups[index], out);
+            }
+            return out;
+        }
+
+        inline std::string numeric_from_binary(std::string_view data) {
+            const auto mismatch = [](std::string detail) {
+                return std::system_error(make_error_code(orm_error_code::type_mismatch), "numeric: " + detail);
+            };
+            if (data.size() < 8) {
+                throw mismatch(std::to_string(data.size()) + " bytes received, at least 8 expected");
+            }
+            const std::size_t digitCount = read_big_endian<std::uint16_t>(data.substr(0, 2));
+            const int weight = std::int16_t(read_big_endian<std::uint16_t>(data.substr(2, 2)));
+            const std::uint16_t sign = read_big_endian<std::uint16_t>(data.substr(4, 2));
+            const std::size_t scale = read_big_endian<std::uint16_t>(data.substr(6, 2));
+            if (data.size() != 8 + 2 * digitCount) {
+                throw mismatch(std::to_string(data.size()) + " bytes received, " +
+                               std::to_string(8 + 2 * digitCount) + " expected");
+            }
+            switch (sign) {
+                case numeric_nan:
+                    return "NaN";
+                case numeric_infinity:
+                    return "Infinity";
+                case numeric_negative_infinity:
+                    return "-Infinity";
+                case numeric_positive:
+                case numeric_negative:
+                    break;
+                default:
+                    throw mismatch("sign " + std::to_string(sign) + " is not known");
+            }
+            std::vector<std::uint16_t> groups(digitCount);
+            for (std::size_t index = 0; index < digitCount; ++index) {
+                groups[index] = read_big_endian<std::uint16_t>(data.substr(8 + 2 * index, 2));
+                if (groups[index] > 9999) {
+                    throw mismatch("digit " + std::to_string(groups[index]) + " is not below 10000");
+                }
+            }
+            //  the base-10000 digit of the power `power`, zero outside of those sent
+            const auto group = [&groups, weight](int power) -> std::uint16_t {
+                const int index = weight - power;
+                return index >= 0 && std::size_t(index) < groups.size() ? groups[std::size_t(index)] : 0;
+            };
+            const auto fourDigits = [](std::uint16_t value) {
+                std::string result = std::to_string(value);
+                return std::string(4 - result.size(), '0') + result;
+            };
+            std::string integerPart;
+            for (int power = weight; power >= 0; --power) {
+                integerPart += fourDigits(group(power));
+            }
+            const std::size_t firstSignificant = integerPart.find_first_not_of('0');
+            integerPart = firstSignificant == std::string::npos ? "0" : integerPart.substr(firstSignificant);
+            std::string fractionPart;
+            for (int power = -1; fractionPart.size() < scale; --power) {
+                fractionPart += fourDigits(group(power));
+            }
+            fractionPart.resize(scale);
+            const bool zero = integerPart == "0" && fractionPart.find_first_not_of('0') == std::string::npos;
+            std::string result = sign == numeric_negative && !zero ? "-" : "";
+            result += integerPart;
+            if (!fractionPart.empty()) {
+                result += "." + fractionPart;
+            }
+            return result;
+        }
     }
 
     /**
@@ -200,6 +337,85 @@ namespace psql_orm {
 
         static std::string from_binary(std::string_view data) {
             return std::string(data);
+        }
+    };
+
+    /**
+     *  bytea: the bytes as they are. The literal for constants of the schema is the hex form, `'\x0aff'::bytea`.
+     */
+    template<>
+    struct type_traits<std::vector<std::byte>, void> {
+        static constexpr std::string_view sql_type_name = "bytea";
+        static constexpr Oid oid = 17;
+
+        static std::string to_binary(const std::vector<std::byte> &value) {
+            std::string out(value.size(), '\0');
+            if (!value.empty()) {
+                std::memcpy(&out[0], value.data(), value.size());
+            }
+            return out;
+        }
+
+        static std::vector<std::byte> from_binary(std::string_view data) {
+            std::vector<std::byte> value(data.size());
+            if (!data.empty()) {
+                std::memcpy(value.data(), data.data(), data.size());
+            }
+            return value;
+        }
+
+        static std::string to_literal(const std::vector<std::byte> &value) {
+            constexpr std::string_view hex = "0123456789abcdef";
+            std::string result = "\\x";
+            for (const std::byte byte: value) {
+                result.push_back(hex[std::to_integer<unsigned>(byte) >> 4]);
+                result.push_back(hex[std::to_integer<unsigned>(byte) & 0x0F]);
+            }
+            return result;
+        }
+    };
+
+    /**
+     *  numeric in the binary form of the server, base-10000 digits, exact both ways (D8).
+     */
+    template<>
+    struct type_traits<numeric, void> {
+        static constexpr std::string_view sql_type_name = "numeric";
+        static constexpr Oid oid = 1700;
+
+        static std::string to_binary(const numeric &value) {
+            return internal::numeric_to_binary(value.str());
+        }
+
+        static numeric from_binary(std::string_view data) {
+            return numeric(internal::numeric_from_binary(data));
+        }
+
+        static std::string to_literal(const numeric &value) {
+            return value.str();
+        }
+    };
+
+    template<>
+    struct type_traits<uuid, void> {
+        static constexpr std::string_view sql_type_name = "uuid";
+        static constexpr Oid oid = 2950;
+
+        static std::string to_binary(const uuid &value) {
+            std::string out(value.bytes().size(), '\0');
+            std::memcpy(&out[0], value.bytes().data(), out.size());
+            return out;
+        }
+
+        static uuid from_binary(std::string_view data) {
+            internal::check_binary_length(data, 16, sql_type_name);
+            uuid::bytes_type bytes{};
+            std::memcpy(bytes.data(), data.data(), bytes.size());
+            return uuid(bytes);
+        }
+
+        static std::string to_literal(const uuid &value) {
+            return value.str();
         }
     };
 }
