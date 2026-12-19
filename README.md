@@ -86,12 +86,15 @@ storage.get<User>(1);                  // SELECT "id", "name" FROM "users" WHERE
 | `std::vector<std::byte>` | `bytea` |
 | `psql_orm::numeric` | `numeric` |
 | `psql_orm::uuid` | `uuid` |
+| `psql_orm::json<>` / `psql_orm::jsonb<>` | `json` / `jsonb` |
+| `std::vector<T>` of any of these but `std::byte` | `T[]` |
+| an enum declared with `make_enum` | that enum type |
 | `std::optional<T>` | `T` or `NULL` |
 
 Unsigned integers do not compile: PostgreSQL has no unsigned types. The type of every result column is checked against
 the C++ field before the rows are read; a column of another type, or a `NULL` into a field that is not
-`std::optional`, is `std::system_error` with `orm_error_code::type_mismatch`. Other types follow in the order of the
-plan; `psql_orm::type_traits<T>` (D8) is where they plug in.
+`std::optional`, is `std::system_error` with `orm_error_code::type_mismatch`. A type of your own plugs in through
+`psql_orm::type_traits<T>` (below).
 
 `numeric` is never a `double`, so money is not rounded on the way: `psql_orm::numeric` keeps the decimal text as the
 server prints it and travels in the binary form of the server, base-10000 digits, exact both ways.
@@ -117,9 +120,136 @@ storage.get<Payment>(psql_orm::uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
   `bytes()` gives them, `str()` gives the lower-case form `8-4-4-4-12`. The default value is the nil uuid. Two uuids
   compare by their bytes (`==`, `!=`, `<`, as the server orders them), and `std::hash<psql_orm::uuid>` is there for
   unordered containers.
-- `std::vector<std::byte>` is `bytea`, the bytes as they are; every other `std::vector` will be an array (plan item 13).
+- `std::vector<std::byte>` is `bytea`, the bytes as they are; every other `std::vector` is an array (below).
 - As constants of the schema (`default_value`, `check`) they are written as `'12.50'::numeric`,
   `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid` and `'\x000aff'::bytea`.
+
+### json and jsonb
+
+`psql_orm::json<>` and `psql_orm::jsonb<>` hold the JSON text, `value()` gives it. `json` keeps the text as it was
+sent, spaces, key order and duplicate keys included; `jsonb` is parsed by the server, so what comes back is its own
+form of the same document.
+
+```cpp
+struct Event {
+    int64_t id = 0;
+    psql_orm::jsonb<> payload;
+};
+storage.insert(Event{1, psql_orm::jsonb<>(R"({"b": 1, "a": [1,2]})")});
+storage.get<Event>(1).payload.value();  // {"a": [1, 2], "b": 1}
+storage.count<Event>(where(c(&Event::payload) == psql_orm::jsonb<>(R"({"a": [1, 2], "b": 1})")));
+```
+
+The template argument is the C++ type of the document, `std::string` by default. For a document type of a JSON
+library, specialize `type_traits<psql_orm::jsonb<Document>>` with its conversion to and from the text (see Your own
+types; the binary form of `jsonb` is the byte 1 followed by the text, of `json` the text alone).
+
+### Arrays
+
+`std::vector<T>` is the one-dimensional array `T[]` for every `T` that has a type (`integer[]`, `text[]`,
+`uuid[]`, `jsonb[]`, an array of an enum, ...), and `std::vector<std::optional<T>>` has `NULL` elements.
+
+```cpp
+struct Post {
+    int64_t id = 0;
+    std::vector<std::string> tags;
+    std::vector<std::optional<int32_t>> scores;
+};
+storage.insert(Post{1, {"c++", "orm"}, {5, std::nullopt}});
+storage.get_all<Post>(where(c(&Post::tags) == std::vector<std::string>{"c++", "orm"}));
+```
+
+- An array travels in the binary form of the server with the element type in it; `text[]` is read also from
+  `varchar[]`, `char[]` and `name[]`.
+- A `NULL` element into a `std::vector<T>` whose `T` is not `std::optional`, an array of more than one dimension and
+  an array of another element type are `orm_error_code::type_mismatch`. The lower bound of an array is not kept (the
+  server's `'[0:1]={5,6}'` is read as `{5, 6}`). A `std::vector` of `std::vector` does not compile.
+- As constants of the schema arrays are written as `'{"1","-2"}'::integer[]`, every element quoted.
+
+### Enums
+
+An enum is declared once, with `make_enum<E>(name, labels)` among the tables of `make_storage`; a column or a
+parameter of type `E` then travels as its label.
+
+```cpp
+enum class Role { admin, member };
+struct Member {
+    int64_t id = 0;
+    Role role = Role::member;
+    std::vector<Role> history;
+};
+auto storage = make_storage("host=localhost dbname=app",
+    make_enum<Role>("role", {{Role::admin, "admin"}, {Role::member, "member"}}),
+    make_table<Member>("members",
+        make_column("id", &Member::id, primary_key()),
+        make_column("role", &Member::role, default_value(Role::member)),   // DEFAULT 'member'::"role"
+        make_column("history", &Member::history)));                      // "role"[]
+storage.sync_schema();  // CREATE TYPE "role" AS ENUM ('admin', 'member'), then the table
+storage.get_all<Member>(where(c(&Member::role) == Role::admin));
+```
+
+- `sync_schema` creates the enum before the tables, and to an existing one adds the labels it misses
+  (`ALTER TYPE "role" ADD VALUE 'owner' AFTER 'admin'`, in the order of the declaration). A label that only the
+  database has stays: PostgreSQL cannot drop one. The map that `sync_schema` returns is of tables, enums are not in
+  it. A type of that name that is not an enum (the row type of a table, say) is `orm_error_code::type_mismatch`, and
+  nothing is changed.
+- The OID of an enum is different in every database, so the storage looks up the OIDs of its enums (and of every
+  type without a fixed OID, below) when it connects, after `on_open`, and again after `sync_schema`; a type that is
+  still missing is looked up again when it is first used. A parameter of a type that is not in the database, or a
+  result column of it, is `orm_error_code::type_mismatch`.
+- A value without a label, or a label from the server that the declaration does not have, is
+  `orm_error_code::type_mismatch`. The labels belong to the C++ type: declaring `E` again with the same name and
+  labels (a storage made again) is fine, another name or other labels are `orm_error_code::type_mismatch`, as are a
+  value or a label given twice.
+- A column of an enum that the storage does not declare with `make_enum` does not compile. To store an enum some
+  other way, as an integer for example, specialize `type_traits` for it.
+
+### Your own types: type_traits
+
+Every type above goes through one trait, `psql_orm::type_traits<T>`, and a type of your own goes the same way. It
+does what `type_printer`, `statement_binder` and `row_extractor` do together in sqlite_orm: in PostgreSQL the three
+always change together. A specialization has
+
+- `sql_type_name`: the type of columns and casts, as `format_type` prints it, a `constexpr std::string_view`;
+- `oid`: the OID of the type in `pg_type`, sent with every parameter and checked against every result column; `0`
+  for a type whose OID differs between databases (an extension type such as `citext` or `hstore`), which the storage
+  then looks up by `sql_type_name` when it connects, as it does for enums;
+- `static std::string to_binary(const T &)`: the binary form of a parameter, as the `send` function of the type
+  makes it;
+- `static T from_binary(std::string_view)`: the value of a result in the binary form, as the `receive` function of
+  the type reads it; bytes that are not that form throw `std::system_error` with `orm_error_code::type_mismatch`;
+- optionally `static bool accepts(Oid)`, when `T` is also read from columns of other types;
+- optionally `static std::string to_literal(const T &)`, the text form for constants of the schema
+  (`default_value`, `check`), written as `'<text>'::<sql_type_name>`; without it `T` is not a constant of the schema.
+
+`NULL` never reaches these functions, `std::optional<T>` handles it, and `std::vector<T>` is the array of the new type
+with nothing more to write.
+
+```cpp
+struct Email {
+    std::string address;
+};
+
+namespace psql_orm {
+    template<>
+    struct type_traits<Email, void> {
+        static constexpr std::string_view sql_type_name = "citext";
+        static constexpr Oid oid = 0;  // an extension type: looked up when the storage connects
+
+        static std::string to_binary(const Email &value) {
+            return value.address;  // citext is sent as text
+        }
+
+        static Email from_binary(std::string_view data) {
+            return Email{std::string(data)};
+        }
+
+        static std::string to_literal(const Email &value) {
+            return value.address;
+        }
+    };
+}
+```
 
 A primary key may have several columns (see Schema): pass one id per key column, in the order of the key, to `get`
 and `remove`; `update` compares all of them.
@@ -211,6 +341,7 @@ if (storage.table_exists<User>()) { ... }
   `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. There is no
   `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default added to
   a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
+- Enums of `make_enum` are created, or given the labels they miss, before the tables (see Enums).
 - Tables of the database that the storage does not declare are left alone. In a transaction already open,
   `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
   are always kept.
