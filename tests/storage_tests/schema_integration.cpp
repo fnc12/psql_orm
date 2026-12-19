@@ -145,3 +145,25 @@ TEST_CASE("tables made by sync_schema and dropped by drop_table: constraints wor
                                return error.code() == sqlstate::undefined_table;
                            }));
 }
+
+TEST_CASE("drop_table, drop_table_if_exists and table_exists by name, as in sqlite_orm", "[integration]") {
+    const std::string connectionString = testConnectionString();
+    execTestSql(connectionString, "DROP TABLE IF EXISTS \"not declared\"");
+    auto storage = makeSchemaStorage(connectionString);
+    //  the database is asked, not the storage: the table is not declared in it
+    REQUIRE_FALSE(storage.table_exists("not declared"));
+    execTestSql(connectionString, "CREATE TABLE \"not declared\" (id integer)");
+    REQUIRE(storage.table_exists("not declared"));
+    REQUIRE_FALSE(storage.table_exists("Not declared"));
+    storage.drop_table("not declared");
+    REQUIRE_FALSE(storage.table_exists("not declared"));
+    REQUIRE_THROWS_MATCHES(storage.drop_table("not declared"),
+                           pg_error,
+                           Catch::Matchers::Predicate<pg_error>([](const pg_error &error) {
+                               return error.code() == sqlstate::undefined_table;
+                           }));
+    storage.drop_table_if_exists("not declared");
+    execTestSql(connectionString, "CREATE TABLE \"not declared\" (id integer)");
+    storage.drop_table_if_exists("not declared");
+    REQUIRE_FALSE(storage.table_exists("not declared"));
+}

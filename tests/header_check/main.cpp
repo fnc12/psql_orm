@@ -48,6 +48,9 @@ namespace {
         expectConnectionError("remove_all", [&storage] { storage.template remove_all<User>(); });
         expectConnectionError("sync_schema", [&storage] { storage.sync_schema(); });
         expectConnectionError("drop_table", [&storage] { storage.template drop_table<User>(); });
+        expectConnectionError("drop_table by name", [&storage] { storage.drop_table("users"); });
+        expectConnectionError("drop_table_if_exists", [&storage] { storage.drop_table_if_exists("users"); });
+        expectConnectionError("table_exists by name", [&storage] { storage.table_exists("users"); });
         expectConnectionError("set_config", [&storage] { storage.set_config("search_path", "app"); });
         expectConnectionError("server_version", [&storage] { storage.server_version(); });
         expectConnectionError("reset", [&storage] { storage.reset(); });

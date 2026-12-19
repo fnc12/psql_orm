@@ -82,6 +82,9 @@ namespace psql_orm {
             storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
             storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
+            using storage_base::drop_table;
+            using storage_base::table_exists;
+            
             /**
              *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
              *  `remove_all<User>(where(c(&User::visits) == 0), returning(&User::email))`, returns those columns of

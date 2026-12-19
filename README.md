@@ -163,6 +163,8 @@ auto storage = make_storage("host=localhost dbname=app",
 storage.sync_schema();       // CREATE TABLE "departments" ("id" bigint NOT NULL PRIMARY KEY
                              //   GENERATED ALWAYS AS IDENTITY, "name" text NOT NULL), and the other tables
 storage.drop_table<Line>();  // DROP TABLE "lines"
+storage.drop_table("lines");            // DROP TABLE "lines", by name as in sqlite_orm
+storage.drop_table_if_exists("lines");  // DROP TABLE IF EXISTS "lines"
 ```
 
 - `NOT NULL` follows the C++ type: every column is `NOT NULL` except `std::optional` ones.
@@ -195,6 +197,7 @@ or, if a statement fails, nothing (D6). `sync_schema_simulate()` returns the sam
 std::map<std::string, sync_schema_result> results = storage.sync_schema();
 // {"departments": new_table_created, "users": altered, ...}
 if (storage.table_exists<User>()) { ... }
+if (storage.table_exists("users")) { ... }  // by name, as in sqlite_orm: the table need not be declared
 ```
 
 - A missing table is created; tables are created first and their foreign keys added after, so a table may

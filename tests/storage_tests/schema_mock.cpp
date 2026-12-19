@@ -43,15 +43,19 @@ namespace {
     }
 }
 
-TEST_CASE("drop_table: one utility statement, without parameters") {
+TEST_CASE("drop_table and drop_table_if_exists: one utility statement each, without parameters") {
     LibpqFake::reset();
     auto storage = makeSchemaStorage("dbname=app", LibpqFake::make());
     storage.open();
     LibpqProxy::calls.clear();
     storage.drop_table<OrderLine>();
+    storage.drop_table("old \"logs\"");
+    storage.drop_table_if_exists("archive");
     
     std::vector<LibpqProxy::Call> expectedCalls;
     append(expectedCalls, commandCalls(utilityStatement("DROP TABLE \"order lines\"")));
+    append(expectedCalls, commandCalls(utilityStatement("DROP TABLE \"old \"\"logs\"\"\"")));
+    append(expectedCalls, commandCalls(utilityStatement("DROP TABLE IF EXISTS \"archive\"")));
     REQUIRE(LibpqProxy::calls == expectedCalls);
     REQUIRE(LibpqFake::liveResults == 0);
 }
