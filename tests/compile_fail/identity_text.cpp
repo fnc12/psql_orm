@@ -13,5 +13,5 @@ int main() {
                                                                      psql_orm::make_column("id",
                                                                                            &User::id,
                                                                                            psql_orm::identity())));
-    storage.create_table<User>();
+    storage.sync_schema();
 }

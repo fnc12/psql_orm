@@ -147,7 +147,8 @@ differ). A difference is applied by replacement, never by guessing: `ALTER COLUM
 SET DEFAULT` / `DROP DEFAULT`; a check constraint that exists only in the database is dropped and one that exists only
 in code is added (checks are matched by normalized expression, so their names do not matter); a generated column or a
 partial index whose expression changed is dropped and recreated, which `sync_schema_simulate()` reports beforehand.
-`create_table<T>()`, `drop_table<T>()`, `table_exists<T>()` are provided separately.
+Tables are created only by `sync_schema()`, as in sqlite_orm; there is no public `create_table`. `drop_table<T>()` and
+`table_exists<T>()` are provided separately.
 
 ## 4. Queries
 
@@ -400,8 +401,8 @@ Each item is one card and one pull request with tests; each leaves the library u
 2. Executor and errors (D10), connection (D11) with lazy open, `connection_params`, `on_open`.
 3. Parameters and binary format (D7, D8) for `bool`, integers, floats, `text`, `std::optional`; existing CRUD moved to
    parameters, identifiers quoted, composite keys fixed.
-4. Schema DSL: constraints, `identity()`, defaults, checks, foreign keys, composite keys; `create_table`, `drop_table`;
-   literals for utility statements (`internal::sql_literal`, D7).
+4. Schema DSL: constraints, `identity()`, defaults, checks, foreign keys, composite keys (tables are created by
+   `sync_schema`); `drop_table`; literals for utility statements (`internal::sql_literal`, D7).
 5. `sync_schema` over `pg_catalog`, in one transaction, with `sync_schema_simulate`; expressions compared through a
    temporary table (D6).
 6. `insert ... RETURNING`, `insert_range`, `upsert` / `on_conflict`, `returning(...)`.

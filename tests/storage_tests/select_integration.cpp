@@ -47,8 +47,7 @@ namespace {
     void fillTeams(const std::string &connectionString, S &storage) {
         execTestSql(connectionString, "DROP TABLE IF EXISTS employees");
         execTestSql(connectionString, "DROP TABLE IF EXISTS teams");
-        storage.template create_table<Employee>();
-        storage.template create_table<Team>();
+        storage.sync_schema();
         storage.insert(Team{0, "R&D", 1.5});
         storage.insert(Team{0, "Sales", 0.25});
         storage.insert(Team{0, "Empty", 0});
@@ -196,8 +195,9 @@ TEST_CASE("select: joins, NULL from outer joins", "[integration]") {
                                     make_table<Office>("offices",
                                                        make_column("id", &Office::id, primary_key()),
                                                        make_column("city", &Office::city)));
+    //  not sync_schema: it would drop the columns of employees that withOffices does not declare
     execTestSql(connectionString, "DROP TABLE IF EXISTS offices");
-    withOffices.create_table<Office>();
+    execTestSql(connectionString, "CREATE TABLE offices (id bigint PRIMARY KEY, city text NOT NULL)");
     withOffices.insert(Office{1, "Almaty"});
     withOffices.insert(Office{2, "Astana"});
     REQUIRE(withOffices.select(columns(&Employee::email, &Office::city),

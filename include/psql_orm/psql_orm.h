@@ -2106,6 +2106,268 @@ namespace psql_orm {
 #include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
 
+// #include "sync_schema/table_description.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <vector>  //  std::vector
+
+
+// #include "types/field_reader.hpp"
+
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::void_t, std::false_type, std::true_type
+#include <utility>  //  std::declval
+
+
+namespace psql_orm {
+    namespace internal {
+        template<class Traits, class SFINAE = void>
+        struct has_accepts : std::false_type {};
+
+        template<class Traits>
+        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
+
+        template<class T>
+        bool accepts_oid(Oid oid) {
+            using traits = type_traits<T>;
+            if constexpr (has_accepts<traits>::value) {
+                return traits::accepts(oid);
+            } else {
+                return oid == traits::oid;
+            }
+        }
+
+        /**
+         *  Throws type_mismatch if result column `column` cannot be read into a field of type T. Checked once per
+         *  result, before the rows.
+         */
+        template<class T>
+        void check_column_type(const result &queryResult, int column, std::string_view columnName) {
+            using value_type = typename nullable_traits<T>::value_type;
+            const Oid oid = queryResult.column_type(column);
+            if (!accepts_oid<value_type>(oid)) {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        "column \"" + std::string(columnName) + "\": type OID " +
+                                            std::to_string(oid) + " received, " +
+                                            std::to_string(type_traits<value_type>::oid) + " (" +
+                                            std::string(type_traits<value_type>::sql_type_name) + ") expected");
+            }
+        }
+
+        /**
+         *  The value of a cell of a binary result as T. NULL becomes std::nullopt for std::optional<T> and throws
+         *  type_mismatch for a type that cannot hold it.
+         */
+        template<class T>
+        T read_field(const result &queryResult, int row, int column, std::string_view columnName) {
+            using nullable = nullable_traits<T>;
+            using value_type = typename nullable::value_type;
+            if (queryResult.is_null(row, column)) {
+                if constexpr (nullable::is_nullable) {
+                    return nullable::make_null();
+                } else {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            "column \"" + std::string(columnName) +
+                                                "\": NULL received, the C++ type is not nullable (use std::optional)");
+                }
+            }
+            return nullable::make(type_traits<value_type>::from_binary(queryResult.value(row, column)));
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  A column as pg_catalog has it. Types, collations and expressions are the server's own text
+         *  (format_type, pg_get_expr), so two columns declared alike read alike, however they were written (D6).
+         */
+        struct column_description {
+            std::string name;
+            std::string type;
+
+            //  empty for a type without collation
+            std::string collation;
+            bool not_null = false;
+
+            //  attidentity: "a" for ALWAYS, "d" for BY DEFAULT, empty otherwise
+            std::string identity;
+
+            //  attgenerated: "s" for a stored generated column, empty otherwise
+            std::string generated;
+
+            //  the default, or the generation expression of a generated column; empty if none
+            std::string expression;
+
+            //  the columns a generated column reads, as pg_depend has them, in the order of the table: the server
+            //  refuses to change their type while the generated column is there
+            std::vector<std::string> dependencies;
+        };
+
+        /**
+         *  A constraint as pg_constraint has it: PRIMARY KEY ("p"), UNIQUE ("u"), CHECK ("c") or FOREIGN KEY ("f").
+         */
+        struct constraint_description {
+            std::string type;
+            std::string name;
+
+            //  the key, in its order; for a check, the columns it mentions
+            std::vector<std::string> columns;
+
+            //  the expression of a check
+            std::string expression;
+
+            //  of a foreign key: the referenced table and columns, and the actions as confupdtype and confdeltype
+            //  have them ("a" NO ACTION, "r" RESTRICT, "c" CASCADE, "n" SET NULL, "d" SET DEFAULT)
+            std::string referenced_table;
+            std::vector<std::string> referenced_columns;
+            std::string update_action;
+            std::string delete_action;
+        };
+
+        struct table_description {
+            std::vector<column_description> columns;
+            std::vector<constraint_description> constraints;
+        };
+
+        /**
+         *  The names of `"a", "b"`, as quote_identifier writes them: `["a", "b"]`.
+         */
+        inline std::vector<std::string> parse_identifier_list(std::string_view list) {
+            std::vector<std::string> result;
+            std::size_t position = 0;
+            while (position < list.size()) {
+                if (list[position] != '"') {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            "a list of quoted identifiers expected: " + std::string(list));
+                }
+                std::string name;
+                ++position;
+                while (position < list.size()) {
+                    if (list[position] == '"') {
+                        if (position + 1 < list.size() && list[position + 1] == '"') {
+                            name.push_back('"');
+                            position += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    name.push_back(list[position++]);
+                }
+                if (position == list.size()) {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            "an unterminated identifier: " + std::string(list));
+                }
+                result.push_back(std::move(name));
+                ++position;
+                if (list.substr(position, 2) == ", ") {
+                    position += 2;
+                }
+            }
+            return result;
+        }
+
+        /**
+         *  `"a", "b"`: the names of the attributes `numbers` of `relation`, in the order of `numbers`, quoted as
+         *  quote_identifier quotes them.
+         */
+        inline std::string attribute_list_sql(std::string_view numbers, std::string_view relation) {
+            return "(SELECT string_agg('\"' || replace(a.attname, '\"', '\"\"') || '\"', ', ' ORDER BY k.n) "
+                   "FROM unnest(" + std::string(numbers) + ") WITH ORDINALITY AS k(attnum, n) "
+                   "JOIN pg_attribute a ON a.attrelid = " + std::string(relation) + " AND a.attnum = k.attnum)";
+        }
+
+        /**
+         *  `"a", "b"`: the other columns of its table the pg_attrdef row `attrdef` reads, quoted as
+         *  quote_identifier quotes them. pg_depend also ties a generation expression to its own column; that one
+         *  is left out.
+         */
+        inline std::string default_dependencies_sql(std::string_view attrdef) {
+            const std::string row(attrdef);
+            return attribute_list_sql("ARRAY(SELECT p.refobjsubid FROM pg_depend p WHERE p.classid = "
+                                      "'pg_attrdef'::regclass AND p.objid = " + row + ".oid AND p.refclassid = "
+                                      "'pg_class'::regclass AND p.refobjid = " + row + ".adrelid AND p.refobjsubid "
+                                      "> 0 AND p.refobjsubid <> " + row + ".adnum ORDER BY p.refobjsubid)",
+                                      row + ".adrelid");
+        }
+
+        /**
+         *  Whether `quotedName` is an ordinary or a partitioned table, found by the search_path of the session.
+         */
+        inline bool table_exists(const executor &queries, const std::string &quotedName) {
+            parameters values;
+            values.add(quotedName);
+            const result found = queries.execute("SELECT EXISTS (SELECT FROM pg_class WHERE oid = to_regclass($1) "
+                                                 "AND relkind IN ('r', 'p'))",
+                                                 values,
+                                                 PGRES_TUPLES_OK);
+            check_column_type<bool>(found, 0, "exists");
+            return read_field<bool>(found, 0, 0, "exists");
+        }
+
+        /**
+         *  The columns and constraints of the table `quotedName` (D6). Not null constraints, which PostgreSQL 18
+         *  keeps in pg_constraint too, are columns' not_null.
+         */
+        inline table_description describe_table(const executor &queries, const std::string &quotedName) {
+            parameters values;
+            values.add(quotedName);
+            table_description description;
+            const result columns = queries.execute(
+                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coalesce(c.collname::text, ''), "
+                "a.attnotnull, a.attidentity::text, a.attgenerated::text, coalesce(pg_get_expr(d.adbin, d.adrelid), "
+                "''), coalesce(" + default_dependencies_sql("d") +
+                    ", '') FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation "
+                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                values,
+                PGRES_TUPLES_OK);
+            for (int row = 0; row < columns.rows_count(); ++row) {
+                column_description column;
+                column.name = read_field<std::string>(columns, row, 0, "attname");
+                column.type = read_field<std::string>(columns, row, 1, "format_type");
+                column.collation = read_field<std::string>(columns, row, 2, "collname");
+                column.not_null = read_field<bool>(columns, row, 3, "attnotnull");
+                column.identity = read_field<std::string>(columns, row, 4, "attidentity");
+                column.generated = read_field<std::string>(columns, row, 5, "attgenerated");
+                column.expression = read_field<std::string>(columns, row, 6, "pg_get_expr");
+                column.dependencies = parse_identifier_list(read_field<std::string>(columns, row, 7, "pg_depend"));
+                description.columns.push_back(std::move(column));
+            }
+            const result constraints = queries.execute(
+                "SELECT c.contype::text, c.conname::text, coalesce(" + attribute_list_sql("c.conkey", "c.conrelid") +
+                    ", ''), coalesce(pg_get_expr(c.conbin, c.conrelid), ''), coalesce(r.relname::text, ''), "
+                    "coalesce(" + attribute_list_sql("c.confkey", "c.confrelid") +
+                    ", ''), c.confupdtype::text, c.confdeltype::text FROM pg_constraint c "
+                    "LEFT JOIN pg_class r ON r.oid = c.confrelid "
+                    "WHERE c.conrelid = to_regclass($1) AND c.contype IN ('p', 'u', 'c', 'f') ORDER BY c.conname",
+                values,
+                PGRES_TUPLES_OK);
+            for (int row = 0; row < constraints.rows_count(); ++row) {
+                constraint_description constraint;
+                constraint.type = read_field<std::string>(constraints, row, 0, "contype");
+                constraint.name = read_field<std::string>(constraints, row, 1, "conname");
+                constraint.columns = parse_identifier_list(read_field<std::string>(constraints, row, 2, "conkey"));
+                constraint.expression = read_field<std::string>(constraints, row, 3, "pg_get_expr");
+                constraint.referenced_table = read_field<std::string>(constraints, row, 4, "relname");
+                constraint.referenced_columns =
+                    parse_identifier_list(read_field<std::string>(constraints, row, 5, "confkey"));
+                if (constraint.type == "f") {
+                    constraint.update_action = read_field<std::string>(constraints, row, 6, "confupdtype");
+                    constraint.delete_action = read_field<std::string>(constraints, row, 7, "confdeltype");
+                }
+                description.constraints.push_back(std::move(constraint));
+            }
+            return description;
+        }
+    }
+}
+
 namespace psql_orm {
     namespace internal {
         struct storage_base {
@@ -2149,6 +2411,24 @@ namespace psql_orm {
              *  Sets a server setting for the session: `SELECT set_config($1, $2, false)`.
              */
             void set_config(const std::string &name, const std::string &value);
+            
+            /**
+             *  `DROP TABLE "tableName"`, as drop_table of sqlite_orm; fails if there is no such table or another
+             *  table references it.
+             */
+            void drop_table(const std::string &tableName);
+            
+            /**
+             *  `DROP TABLE IF EXISTS "tableName"`, as drop_table_if_exists of sqlite_orm.
+             */
+            void drop_table_if_exists(const std::string &tableName);
+            
+            /**
+             *  Whether the database has an ordinary or a partitioned table `tableName`, found by the search_path of
+             *  the session, as table_exists of sqlite_orm: the storage is not consulted, so the table need not be
+             *  declared in it.
+             */
+            bool table_exists(const std::string &tableName);
             
             /**
              *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
@@ -2317,6 +2597,20 @@ namespace psql_orm {
             values.add(name);
             values.add(value);
             this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
+        }
+
+        inline void storage_base::drop_table(const std::string &tableName) {
+            this->get_executor().execute("DROP TABLE " + quote_identifier(tableName), parameters(), PGRES_COMMAND_OK);
+        }
+
+        inline void storage_base::drop_table_if_exists(const std::string &tableName) {
+            this->get_executor().execute("DROP TABLE IF EXISTS " + quote_identifier(tableName),
+                                         parameters(),
+                                         PGRES_COMMAND_OK);
+        }
+
+        inline bool storage_base::table_exists(const std::string &tableName) {
+            return internal::table_exists(this->get_executor(), quote_identifier(tableName));
         }
     
         inline void storage_base::commit() {
@@ -6879,268 +7173,6 @@ namespace psql_orm {
     }
 }
 
-// #include "sync_schema/table_description.hpp"
-
-#include <string>  //  std::string
-#include <string_view>  //  std::string_view
-#include <system_error>  //  std::system_error
-#include <vector>  //  std::vector
-
-
-// #include "types/field_reader.hpp"
-
-#include <string>  //  std::string, std::to_string
-#include <string_view>  //  std::string_view
-#include <system_error>  //  std::system_error
-#include <type_traits>  //  std::void_t, std::false_type, std::true_type
-#include <utility>  //  std::declval
-
-
-namespace psql_orm {
-    namespace internal {
-        template<class Traits, class SFINAE = void>
-        struct has_accepts : std::false_type {};
-
-        template<class Traits>
-        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
-
-        template<class T>
-        bool accepts_oid(Oid oid) {
-            using traits = type_traits<T>;
-            if constexpr (has_accepts<traits>::value) {
-                return traits::accepts(oid);
-            } else {
-                return oid == traits::oid;
-            }
-        }
-
-        /**
-         *  Throws type_mismatch if result column `column` cannot be read into a field of type T. Checked once per
-         *  result, before the rows.
-         */
-        template<class T>
-        void check_column_type(const result &queryResult, int column, std::string_view columnName) {
-            using value_type = typename nullable_traits<T>::value_type;
-            const Oid oid = queryResult.column_type(column);
-            if (!accepts_oid<value_type>(oid)) {
-                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
-                                        "column \"" + std::string(columnName) + "\": type OID " +
-                                            std::to_string(oid) + " received, " +
-                                            std::to_string(type_traits<value_type>::oid) + " (" +
-                                            std::string(type_traits<value_type>::sql_type_name) + ") expected");
-            }
-        }
-
-        /**
-         *  The value of a cell of a binary result as T. NULL becomes std::nullopt for std::optional<T> and throws
-         *  type_mismatch for a type that cannot hold it.
-         */
-        template<class T>
-        T read_field(const result &queryResult, int row, int column, std::string_view columnName) {
-            using nullable = nullable_traits<T>;
-            using value_type = typename nullable::value_type;
-            if (queryResult.is_null(row, column)) {
-                if constexpr (nullable::is_nullable) {
-                    return nullable::make_null();
-                } else {
-                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
-                                            "column \"" + std::string(columnName) +
-                                                "\": NULL received, the C++ type is not nullable (use std::optional)");
-                }
-            }
-            return nullable::make(type_traits<value_type>::from_binary(queryResult.value(row, column)));
-        }
-    }
-}
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  A column as pg_catalog has it. Types, collations and expressions are the server's own text
-         *  (format_type, pg_get_expr), so two columns declared alike read alike, however they were written (D6).
-         */
-        struct column_description {
-            std::string name;
-            std::string type;
-
-            //  empty for a type without collation
-            std::string collation;
-            bool not_null = false;
-
-            //  attidentity: "a" for ALWAYS, "d" for BY DEFAULT, empty otherwise
-            std::string identity;
-
-            //  attgenerated: "s" for a stored generated column, empty otherwise
-            std::string generated;
-
-            //  the default, or the generation expression of a generated column; empty if none
-            std::string expression;
-
-            //  the columns a generated column reads, as pg_depend has them, in the order of the table: the server
-            //  refuses to change their type while the generated column is there
-            std::vector<std::string> dependencies;
-        };
-
-        /**
-         *  A constraint as pg_constraint has it: PRIMARY KEY ("p"), UNIQUE ("u"), CHECK ("c") or FOREIGN KEY ("f").
-         */
-        struct constraint_description {
-            std::string type;
-            std::string name;
-
-            //  the key, in its order; for a check, the columns it mentions
-            std::vector<std::string> columns;
-
-            //  the expression of a check
-            std::string expression;
-
-            //  of a foreign key: the referenced table and columns, and the actions as confupdtype and confdeltype
-            //  have them ("a" NO ACTION, "r" RESTRICT, "c" CASCADE, "n" SET NULL, "d" SET DEFAULT)
-            std::string referenced_table;
-            std::vector<std::string> referenced_columns;
-            std::string update_action;
-            std::string delete_action;
-        };
-
-        struct table_description {
-            std::vector<column_description> columns;
-            std::vector<constraint_description> constraints;
-        };
-
-        /**
-         *  The names of `"a", "b"`, as quote_identifier writes them: `["a", "b"]`.
-         */
-        inline std::vector<std::string> parse_identifier_list(std::string_view list) {
-            std::vector<std::string> result;
-            std::size_t position = 0;
-            while (position < list.size()) {
-                if (list[position] != '"') {
-                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
-                                            "a list of quoted identifiers expected: " + std::string(list));
-                }
-                std::string name;
-                ++position;
-                while (position < list.size()) {
-                    if (list[position] == '"') {
-                        if (position + 1 < list.size() && list[position + 1] == '"') {
-                            name.push_back('"');
-                            position += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    name.push_back(list[position++]);
-                }
-                if (position == list.size()) {
-                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
-                                            "an unterminated identifier: " + std::string(list));
-                }
-                result.push_back(std::move(name));
-                ++position;
-                if (list.substr(position, 2) == ", ") {
-                    position += 2;
-                }
-            }
-            return result;
-        }
-
-        /**
-         *  `"a", "b"`: the names of the attributes `numbers` of `relation`, in the order of `numbers`, quoted as
-         *  quote_identifier quotes them.
-         */
-        inline std::string attribute_list_sql(std::string_view numbers, std::string_view relation) {
-            return "(SELECT string_agg('\"' || replace(a.attname, '\"', '\"\"') || '\"', ', ' ORDER BY k.n) "
-                   "FROM unnest(" + std::string(numbers) + ") WITH ORDINALITY AS k(attnum, n) "
-                   "JOIN pg_attribute a ON a.attrelid = " + std::string(relation) + " AND a.attnum = k.attnum)";
-        }
-
-        /**
-         *  `"a", "b"`: the other columns of its table the pg_attrdef row `attrdef` reads, quoted as
-         *  quote_identifier quotes them. pg_depend also ties a generation expression to its own column; that one
-         *  is left out.
-         */
-        inline std::string default_dependencies_sql(std::string_view attrdef) {
-            const std::string row(attrdef);
-            return attribute_list_sql("ARRAY(SELECT p.refobjsubid FROM pg_depend p WHERE p.classid = "
-                                      "'pg_attrdef'::regclass AND p.objid = " + row + ".oid AND p.refclassid = "
-                                      "'pg_class'::regclass AND p.refobjid = " + row + ".adrelid AND p.refobjsubid "
-                                      "> 0 AND p.refobjsubid <> " + row + ".adnum ORDER BY p.refobjsubid)",
-                                      row + ".adrelid");
-        }
-
-        /**
-         *  Whether `quotedName` is an ordinary or a partitioned table, found by the search_path of the session.
-         */
-        inline bool table_exists(const executor &queries, const std::string &quotedName) {
-            parameters values;
-            values.add(quotedName);
-            const result found = queries.execute("SELECT EXISTS (SELECT FROM pg_class WHERE oid = to_regclass($1) "
-                                                 "AND relkind IN ('r', 'p'))",
-                                                 values,
-                                                 PGRES_TUPLES_OK);
-            check_column_type<bool>(found, 0, "exists");
-            return read_field<bool>(found, 0, 0, "exists");
-        }
-
-        /**
-         *  The columns and constraints of the table `quotedName` (D6). Not null constraints, which PostgreSQL 18
-         *  keeps in pg_constraint too, are columns' not_null.
-         */
-        inline table_description describe_table(const executor &queries, const std::string &quotedName) {
-            parameters values;
-            values.add(quotedName);
-            table_description description;
-            const result columns = queries.execute(
-                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), coalesce(c.collname::text, ''), "
-                "a.attnotnull, a.attidentity::text, a.attgenerated::text, coalesce(pg_get_expr(d.adbin, d.adrelid), "
-                "''), coalesce(" + default_dependencies_sql("d") +
-                    ", '') FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid = a.attcollation "
-                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
-                    "WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
-                values,
-                PGRES_TUPLES_OK);
-            for (int row = 0; row < columns.rows_count(); ++row) {
-                column_description column;
-                column.name = read_field<std::string>(columns, row, 0, "attname");
-                column.type = read_field<std::string>(columns, row, 1, "format_type");
-                column.collation = read_field<std::string>(columns, row, 2, "collname");
-                column.not_null = read_field<bool>(columns, row, 3, "attnotnull");
-                column.identity = read_field<std::string>(columns, row, 4, "attidentity");
-                column.generated = read_field<std::string>(columns, row, 5, "attgenerated");
-                column.expression = read_field<std::string>(columns, row, 6, "pg_get_expr");
-                column.dependencies = parse_identifier_list(read_field<std::string>(columns, row, 7, "pg_depend"));
-                description.columns.push_back(std::move(column));
-            }
-            const result constraints = queries.execute(
-                "SELECT c.contype::text, c.conname::text, coalesce(" + attribute_list_sql("c.conkey", "c.conrelid") +
-                    ", ''), coalesce(pg_get_expr(c.conbin, c.conrelid), ''), coalesce(r.relname::text, ''), "
-                    "coalesce(" + attribute_list_sql("c.confkey", "c.confrelid") +
-                    ", ''), c.confupdtype::text, c.confdeltype::text FROM pg_constraint c "
-                    "LEFT JOIN pg_class r ON r.oid = c.confrelid "
-                    "WHERE c.conrelid = to_regclass($1) AND c.contype IN ('p', 'u', 'c', 'f') ORDER BY c.conname",
-                values,
-                PGRES_TUPLES_OK);
-            for (int row = 0; row < constraints.rows_count(); ++row) {
-                constraint_description constraint;
-                constraint.type = read_field<std::string>(constraints, row, 0, "contype");
-                constraint.name = read_field<std::string>(constraints, row, 1, "conname");
-                constraint.columns = parse_identifier_list(read_field<std::string>(constraints, row, 2, "conkey"));
-                constraint.expression = read_field<std::string>(constraints, row, 3, "pg_get_expr");
-                constraint.referenced_table = read_field<std::string>(constraints, row, 4, "relname");
-                constraint.referenced_columns =
-                    parse_identifier_list(read_field<std::string>(constraints, row, 5, "confkey"));
-                if (constraint.type == "f") {
-                    constraint.update_action = read_field<std::string>(constraints, row, 6, "confupdtype");
-                    constraint.delete_action = read_field<std::string>(constraints, row, 7, "confdeltype");
-                }
-                description.constraints.push_back(std::move(constraint));
-            }
-            return description;
-        }
-    }
-}
-
 namespace psql_orm {
     namespace internal {
 
@@ -7723,6 +7755,9 @@ namespace psql_orm {
             storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
             storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
+            using storage_base::drop_table;
+            using storage_base::table_exists;
+            
             /**
              *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
              *  `remove_all<User>(where(c(&User::visits) == 0), returning(&User::email))`, returns those columns of
@@ -8074,16 +8109,6 @@ namespace psql_orm {
                 parameters values;
                 std::string sql = upsert_sql(table, object, conflict, values);
                 return this->execute_returning_one<O>(table, std::move(sql), values, returned);
-            }
-            
-            /**
-             *  `CREATE TABLE` for the table of `O` as declared: columns, their constraints and the table constraints
-             *  (D5); constants are written as literals (D7). Tables referenced by foreign keys must exist first.
-             */
-            template<class O>
-            void create_table() {
-                auto &table = find_table_by_object<O>(this->tables);
-                this->get_executor().execute(create_table_sql(this->tables, table), parameters(), PGRES_COMMAND_OK);
             }
             
             /**

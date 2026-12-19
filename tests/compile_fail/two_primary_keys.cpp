@@ -16,5 +16,5 @@ int main() {
                                                        make_column("team_id", &Membership::teamId, primary_key()),
                                                        make_column("user_id", &Membership::userId),
                                                        primary_key(&Membership::teamId, &Membership::userId)));
-    storage.create_table<Membership>();
+    storage.sync_schema();
 }

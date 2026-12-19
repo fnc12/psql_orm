@@ -25,5 +25,5 @@ int main() {
     auto storage = make_storage("",
                                 make_table<Shape>("shapes",
                                                   make_column("origin", &Shape::origin, default_value(Point{}))));
-    storage.create_table<Shape>();
+    storage.sync_schema();
 }
