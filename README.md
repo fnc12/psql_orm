@@ -9,8 +9,8 @@ one feature at a time in the order of its section 11. What works today is the 20
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
 `end`, with the connection and errors of item 2, the parameters and types of item 3, the schema of item 4,
 `sync_schema` of item 5, the writes of item 6: `insert ... RETURNING`, `insert_range`, `upsert` and `returning(...)`,
-and the conditions of item 7: `get_all`, `remove_all` and `update_all` with `where`, `order_by`, `limit` and `offset`
-(below).
+the conditions of item 7: `get_all`, `remove_all` and `update_all` with `where`, `order_by`, `limit` and `offset`,
+and `select` of item 8 with `columns`, aggregates, joins, `group_by` and `having` (below).
 
 ```cpp
 #include <psql_orm/psql_orm.h>
@@ -60,7 +60,7 @@ Errors:
 - `std::system_error` with `psql_orm::orm_error_code` for errors of the library: `not_found`,
   `column_count_mismatch`, `type_mismatch`, `unsupported_server_setting` (a server with
   `standard_conforming_strings = off` is refused when the connection opens), `primary_key_out_of_range`,
-  `nul_in_string_literal`, `column_not_found`.
+  `nul_in_string_literal`, `column_not_found`, `join_without_from`.
 
 ## Parameters and types
 
@@ -274,6 +274,67 @@ write their constants as literals (D7): `check(c(&Task::state).in({"new", "done"
 
 `order_by(expression)` sorts ascending; `.asc()`, `.desc()`, `.nulls_first()` and `.nulls_last()` make it explicit
 (by default PostgreSQL puts NULL after every value when ascending and before when descending).
+
+## Select
+
+`select` reads expressions rather than objects: one expression gives a `std::vector` of its values, `columns(...)` a
+`std::vector` of `std::tuple`s (even of one element). It takes the clauses of `get_all` and `from<T...>()`, joins and
+`group_by(...)`, in any order; the SQL has them in the order `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
+`LIMIT`, `OFFSET`, and the parameters are numbered in that order. Without `from<T>()` the tables of `FROM` are those of
+the columns in the select, the `ON` of its joins, its `where`, `group_by` and `order_by` that are not joined; with none,
+`SELECT $1` has no `FROM`, and a join with no table left for `FROM` (`select(count(), cross_join<Team>())`) throws
+`orm_error_code::join_without_from` before anything is sent. Several tables of `FROM` are joined with `CROSS JOIN`
+rather than a comma, because in PostgreSQL a join binds tighter than a comma and its `ON` could not see the first ones.
+
+```cpp
+std::vector<std::string> emails = storage.select(&User::email, where(c(&User::visits) > 0));
+// SELECT "users"."email" FROM "users" WHERE "users"."visits" > $1
+
+auto rows = storage.select(columns(&User::id, &Department::name),
+                           left_join<Department>(on(c(&User::departmentId) == &Department::id)),
+                           where(c(&User::email).ilike("%@example.com")));
+// std::vector<std::tuple<int64_t, std::optional<std::string>>>
+// SELECT "users"."id", "departments"."name" FROM "users" LEFT JOIN "departments"
+//     ON "users"."department_id" = "departments"."id" WHERE "users"."email" ILIKE $1
+
+auto teams = storage.select(columns(&Department::name, count(), sum(&User::visits)),
+                            inner_join<User>(on(c(&User::departmentId) == &Department::id)),
+                            group_by(&Department::id, &Department::name).having(count() > 3),
+                            order_by(count()).desc());
+// std::vector<std::tuple<std::string, int64_t, std::optional<int64_t>>>
+
+int64_t active = storage.count<User>(where(c(&User::visits) > 0));
+std::optional<double> average = storage.avg(&User::visits);
+std::optional<std::string> first = storage.min(&User::email, where(c(&User::visits) > 0));
+```
+
+Joins: `inner_join<T>`, `left_join<T>`, `right_join<T>`, `full_join<T>` with `on(condition)` or `using_(&T::a, ...)`
+(the columns of that name in both tables), and `cross_join<T>()`. A column that an outer join can leave NULL is read as
+`std::optional`: those of `T` after `LEFT JOIN`, those of the tables before it after `RIGHT JOIN`, both after
+`FULL JOIN`. A table is joined once per select; aliases of a table come later.
+
+The C++ type of each expression is the type the server gives it, so that the binary result (D8) is read exactly:
+
+| Expression | C++ type |
+| --- | --- |
+| a column, a constant | its C++ type |
+| `count()` (`count(*)`), `count(a)` | `int64_t` |
+| `sum(a)` of `smallint` or `integer` | `std::optional<int64_t>` |
+| `sum(a)` of `real` or `double precision` | `std::optional` of that type |
+| `avg(a)` of `real` or `double precision` | `std::optional<double>` |
+| `min(a)`, `max(a)` | `std::optional` of the type of `a` |
+| `cast<T>(a)` (`CAST(a AS type)`) | `T` |
+
+`sum` of `bigint` and `avg` of an integer are `numeric` in PostgreSQL, which arrives with item 11; until then they are
+selected as `cast<std::optional<int64_t>>(sum(...))` and `cast<std::optional<double>>(avg(...))`, and selecting them
+without the cast does not compile. Other expressions (arithmetic, functions) are selected through `cast<T>(...)` as
+well: `cast<int64_t>(c(&User::visits) * 2)`. The aggregates are NULL without rows, `count` is 0. Each takes
+`.filter(where(condition))`: `count().filter(where(c(&User::visits) > 10))` is `count(*) FILTER (WHERE ...)`.
+
+`storage.count<T>(clauses...)`, `count(&T::a, clauses...)`, `sum`, `avg`, `min` and `max` of a column select one
+aggregate; `storage.sum` of a `bigint` column and `storage.avg` of an integer one cast it as above, so a sum that does
+not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`. When the clauses leave no row at all
+(`group_by`, `limit(0)`, `offset`), `count` is 0 and the others `std::nullopt`.
 
 ## Requirements
 

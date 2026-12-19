@@ -11,6 +11,10 @@
 #include "../expressions/operators.hpp"
 #include "../expressions/functions.hpp"
 #include "../expressions/assign.hpp"
+#include "../expressions/aggregates.hpp"
+#include "../expressions/cast.hpp"
+#include "../types/nullable.hpp"
+#include "../types/type_traits.hpp"
 #include "../statements/on_conflict.hpp"
 #include "quote_identifier.hpp"
 
@@ -163,6 +167,35 @@ namespace psql_orm {
                     result += serialize_query_expression(tables, argument, values, false);
                 });
                 return result + ")";
+            }
+        };
+
+        template<class Tables, class Function, class E, class F>
+        struct query_expression_serializer<Tables, aggregate_t<Function, E, F>> {
+            static std::string serialize(const Tables &tables, const aggregate_t<Function, E, F> &aggregate,
+                                         parameters &values, bool) {
+                std::string result = std::string(Function::name) + "(";
+                if constexpr (std::is_same<E, star_t>::value) {
+                    result += "*";
+                } else {
+                    result += serialize_query_expression(tables, aggregate.argument, values, false);
+                }
+                result += ")";
+                if constexpr (!std::is_same<F, no_filter_t>::value) {
+                    result += " FILTER (WHERE " +
+                              serialize_query_expression(tables, aggregate.filter_condition.expression, values, false) +
+                              ")";
+                }
+                return result;
+            }
+        };
+
+        template<class Tables, class T, class E>
+        struct query_expression_serializer<Tables, cast_t<T, E>> {
+            static std::string serialize(const Tables &tables, const cast_t<T, E> &node, parameters &values, bool) {
+                using value_type = typename nullable_traits<T>::value_type;
+                return "CAST(" + serialize_query_expression(tables, node.expression, values, false) + " AS " +
+                       std::string(type_traits<value_type>::sql_type_name) + ")";
             }
         };
 
