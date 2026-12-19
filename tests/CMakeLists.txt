@@ -65,8 +65,10 @@ if(PSQL_ORM_BUILD_TESTS)
         table_traits_tests.cpp
         tests_common.cpp
         tuple_helper_tests.cpp
+        types/numeric_tests.cpp
         types/primary_key_value_tests.cpp
-        types/type_traits_tests.cpp)
+        types/type_traits_tests.cpp
+        types/uuid_tests.cpp)
     target_include_directories(psql_orm_tests PRIVATE mocks)
     target_link_libraries(psql_orm_tests PRIVATE psql_orm::dev Catch2::Catch2WithMain)
 
@@ -97,8 +99,8 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_wheres "one where.*: join the conditions with && or")
     psql_orm_compile_fail(limit_and_offset "one offset.*: alone or in limit.count, offset.n.., not both")
     psql_orm_compile_fail(get_all_not_a_condition "a condition is expected: where")
-    psql_orm_compile_fail(avg_of_integer "avg of an integer is numeric in PostgreSQL: select it as")
-    psql_orm_compile_fail(sum_of_bigint "sum of a bigint is numeric in PostgreSQL: select it as")
+    psql_orm_compile_fail(avg_of_uuid "avg.*takes smallint, integer, bigint, numeric, real or double precision")
+    psql_orm_compile_fail(sum_of_text "sum.*takes smallint, integer, bigint, numeric, real or double precision")
     psql_orm_compile_fail(select_expression_without_cast "the type of this expression is not known: select it as cast")
     psql_orm_compile_fail(join_without_constraint "a join takes on.*or using_")
     psql_orm_compile_fail(select_not_a_clause "a clause of select is expected: from<T>.*, a join")

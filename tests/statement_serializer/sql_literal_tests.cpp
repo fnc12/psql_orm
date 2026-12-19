@@ -1,11 +1,13 @@
 #include <catch2/catch_all.hpp>
 
 #include <cmath>  //  std::ldexp
+#include <cstddef>  //  std::byte
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "psql_orm.hpp"
 #include "statement_serializer/sql_literal.hpp"
@@ -20,10 +22,10 @@ namespace {
 }
 
 namespace psql_orm {
-    //  A type with a text form for constants of the schema, as numeric or uuid will have (D8).
+    //  A type of the user with a text form for constants of the schema (D8).
     template<>
     struct type_traits<Money, void> {
-        static constexpr std::string_view sql_type_name = "numeric";
+        static constexpr std::string_view sql_type_name = "money";
         
         static std::string to_literal(const Money &value) {
             return value.digits;
@@ -107,7 +109,20 @@ TEST_CASE("sql_literal: NaN and the infinities as typed strings") {
 }
 
 TEST_CASE("sql_literal: other types through type_traits<T>::to_literal") {
-    REQUIRE(sql_literal(Money{"12.50"}) == "'12.50'::numeric");
-    REQUIRE(sql_literal(Money{"it's"}) == "'it''s'::numeric");
-    REQUIRE(sql_literal(std::optional<Money>(Money{"1"})) == "'1'::numeric");
+    REQUIRE(sql_literal(Money{"12.50"}) == "'12.50'::money");
+    REQUIRE(sql_literal(Money{"it's"}) == "'it''s'::money");
+    REQUIRE(sql_literal(std::optional<Money>(Money{"1"})) == "'1'::money");
+}
+
+TEST_CASE("sql_literal: numeric, uuid and bytea") {
+    REQUIRE(sql_literal(psql_orm::numeric("12.50")) == "'12.50'::numeric");
+    REQUIRE(sql_literal(psql_orm::numeric("-1e-3")) == "'-0.001'::numeric");
+    REQUIRE(sql_literal(psql_orm::numeric("NaN")) == "'NaN'::numeric");
+    REQUIRE(sql_literal(psql_orm::uuid("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11")) ==
+            "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
+    REQUIRE(sql_literal(std::optional<psql_orm::uuid>()) == "NULL");
+    //  the hex form of bytea; the backslash is an ordinary character of a standard string
+    REQUIRE(sql_literal(std::vector<std::byte>{std::byte(0x00), std::byte(0x0a), std::byte(0xff)}) ==
+            "'\\x000aff'::bytea");
+    REQUIRE(sql_literal(std::vector<std::byte>()) == "'\\x'::bytea");
 }

@@ -83,12 +83,43 @@ storage.get<User>(1);                  // SELECT "id", "name" FROM "users" WHERE
 | `float` | `real` |
 | `double` | `double precision` |
 | `std::string` (read also from `varchar`, `char`, `name`) | `text` |
+| `std::vector<std::byte>` | `bytea` |
+| `psql_orm::numeric` | `numeric` |
+| `psql_orm::uuid` | `uuid` |
 | `std::optional<T>` | `T` or `NULL` |
 
 Unsigned integers do not compile: PostgreSQL has no unsigned types. The type of every result column is checked against
 the C++ field before the rows are read; a column of another type, or a `NULL` into a field that is not
 `std::optional`, is `std::system_error` with `orm_error_code::type_mismatch`. Other types follow in the order of the
 plan; `psql_orm::type_traits<T>` (D8) is where they plug in.
+
+`numeric` is never a `double`, so money is not rounded on the way: `psql_orm::numeric` keeps the decimal text as the
+server prints it and travels in the binary form of the server, base-10000 digits, exact both ways.
+
+```cpp
+struct Payment {
+    psql_orm::uuid id;
+    psql_orm::numeric amount;
+    std::vector<std::byte> receipt;
+};
+psql_orm::numeric price("12.50");  // str() is "12.50", the scale is kept
+psql_orm::numeric("1.5e3").str();  // "1500"; numeric(42) from an integer; NaN, Infinity, -Infinity
+storage.get_all<Payment>(where(c(&Payment::amount) > psql_orm::numeric("10")));
+storage.get<Payment>(psql_orm::uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
+```
+
+- `numeric(text)` takes decimal digits with an optional sign, point and exponent, and `NaN`, `Infinity`, `-Infinity`
+  (also `inf`, in any case), within the limits of the type: 131072 digits before the point, 16383 after it. Other text
+  is `std::system_error` with `orm_error_code::invalid_numeric`. Two values are equal when their texts are: `1.5` and
+  `1.50` differ, as their scales do. `is_nan()` and `is_infinite()` tell the special values.
+- `uuid(text)` takes what the server takes: 32 hexadecimal digits of either case, a hyphen allowed after any group of
+  four, optionally in braces; other text is `orm_error_code::invalid_uuid`. `uuid(bytes)` takes the 16 bytes,
+  `bytes()` gives them, `str()` gives the lower-case form `8-4-4-4-12`. The default value is the nil uuid. Two uuids
+  compare by their bytes (`==`, `!=`, `<`, as the server orders them), and `std::hash<psql_orm::uuid>` is there for
+  unordered containers.
+- `std::vector<std::byte>` is `bytea`, the bytes as they are; every other `std::vector` will be an array (plan item 13).
+- As constants of the schema (`default_value`, `check`) they are written as `'12.50'::numeric`,
+  `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid` and `'\x000aff'::bytea`.
 
 A primary key may have several columns (see Schema): pass one id per key column, in the order of the key, to `get`
 and `remove`; `update` compares all of them.
@@ -320,20 +351,23 @@ The C++ type of each expression is the type the server gives it, so that the bin
 | a column, a constant | its C++ type |
 | `count()` (`count(*)`), `count(a)` | `int64_t` |
 | `sum(a)` of `smallint` or `integer` | `std::optional<int64_t>` |
+| `sum(a)` of `bigint` or `numeric` | `std::optional<numeric>` |
 | `sum(a)` of `real` or `double precision` | `std::optional` of that type |
+| `avg(a)` of an integer or `numeric` | `std::optional<numeric>` |
 | `avg(a)` of `real` or `double precision` | `std::optional<double>` |
 | `min(a)`, `max(a)` | `std::optional` of the type of `a` |
 | `cast<T>(a)` (`CAST(a AS type)`) | `T` |
 
-`sum` of `bigint` and `avg` of an integer are `numeric` in PostgreSQL, which arrives with item 11; until then they are
-selected as `cast<std::optional<int64_t>>(sum(...))` and `cast<std::optional<double>>(avg(...))`, and selecting them
-without the cast does not compile. Other expressions (arithmetic, functions) are selected through `cast<T>(...)` as
-well: `cast<int64_t>(c(&User::visits) * 2)`. The aggregates are NULL without rows, `count` is 0. Each takes
+`sum` of `bigint` and `avg` of an integer are `numeric` in PostgreSQL and are read as `psql_orm::numeric`, exact past
+the range of `bigint`; `cast<std::optional<int64_t>>(sum(...))` and `cast<std::optional<double>>(avg(...))` read them
+as numbers instead. Other expressions (arithmetic, functions) are selected through `cast<T>(...)`:
+`cast<int64_t>(c(&User::visits) * 2)`. The aggregates are NULL without rows, `count` is 0. Each takes
 `.filter(where(condition))`: `count().filter(where(c(&User::visits) > 10))` is `count(*) FILTER (WHERE ...)`.
 
 `storage.count<T>(clauses...)`, `count(&T::a, clauses...)`, `sum`, `avg`, `min` and `max` of a column select one
 aggregate; `storage.sum` of a `bigint` column and `storage.avg` of an integer one cast it as above, so a sum that does
-not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`. When the clauses leave no row at all
+not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`; of a `numeric` column both give
+`std::optional<numeric>`. When the clauses leave no row at all
 (`group_by`, `limit(0)`, `offset`), `count` is 0 and the others `std::nullopt`.
 
 ## Transactions

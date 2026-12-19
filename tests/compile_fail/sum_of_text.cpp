@@ -3,7 +3,7 @@
 
 #include "psql_orm.hpp"
 
-//  Must not compile: sum of a bigint column selected without cast (tests/CMakeLists.txt checks the message).
+//  Must not compile: sum of a text column (tests/CMakeLists.txt checks the message).
 struct User {
     int64_t id = 0;
     std::string name;
@@ -22,5 +22,5 @@ int main() {
                                                  make_column("name", &User::name),
                                                  make_column("visits", &User::visits)),
                                 make_table<Department>("departments", make_column("id", &Department::id)));
-    storage.select(columns(&User::name, sum(&User::id)));
+    storage.select(columns(&User::id, sum(&User::name)));
 }

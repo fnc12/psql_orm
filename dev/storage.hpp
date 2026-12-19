@@ -162,7 +162,8 @@ namespace psql_orm {
             /**
              *  `sum` of a column, std::nullopt without rows: std::int64_t for smallint, integer and bigint (a sum
              *  of bigint, numeric in PostgreSQL, is cast to bigint and an overflow throws pg_error with
-             *  sqlstate::numeric_value_out_of_range), the type itself for real and double precision.
+             *  sqlstate::numeric_value_out_of_range), the type itself for numeric, real and double precision;
+             *  select(sum(&T::m)) of a bigint column gives the numeric as it is.
              */
             template<class M, class ...Args>
             auto sum(M member, const Args &...args) {
@@ -178,11 +179,11 @@ namespace psql_orm {
             }
             
             /**
-             *  `avg` of a column as double, std::nullopt without rows; for an integer column the numeric of
-             *  PostgreSQL is cast to double precision.
+             *  `avg` of a column, std::nullopt without rows: double for smallint, integer and bigint (the numeric
+             *  of PostgreSQL is cast to double precision) and for real and double precision, numeric for numeric.
              */
             template<class M, class ...Args>
-            std::optional<double> avg(M member, const Args &...args) {
+            auto avg(M member, const Args &...args) {
                 static_assert(std::is_member_object_pointer<M>::value,
                               "avg(...) takes a member pointer: avg(&User::visits)");
                 using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;

@@ -123,8 +123,13 @@ TEST_CASE("select: aggregates and their types as the server gives them", "[integ
     REQUIRE(storage.max(&Employee::visits, where(c(&Employee::id) < 3)) == std::optional<int32_t>(3));
     REQUIRE(storage.max(&Employee::name, where(is_null(&Employee::name))) == std::nullopt);
 
-    //  sum of bigint is numeric, cast back to bigint: an overflow is the server's error
+    //  selected as they are, sum of bigint and avg of an integer are numeric, exact past bigint
     execTestSql(connectionString, "UPDATE employees SET salary = 9223372036854775807");
+    REQUIRE(storage.select(columns(sum(&Employee::salary), avg(&Employee::visits)), where(c(&Employee::id) < 3)) ==
+            std::vector<std::tuple<std::optional<numeric>, std::optional<numeric>>>{
+                {numeric("18446744073709551614"), numeric("1.5000000000000000")}});
+
+    //  storage.sum casts the numeric back to bigint: an overflow is the server's error
     try {
         storage.sum(&Employee::salary);
         FAIL("no overflow");

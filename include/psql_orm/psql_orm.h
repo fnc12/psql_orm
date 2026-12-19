@@ -30,6 +30,8 @@ namespace psql_orm {
         transaction_finished,
         nested_transaction_options,
         statement_of_another_storage,
+        invalid_numeric,
+        invalid_uuid,
     };
 
     namespace internal {
@@ -65,6 +67,10 @@ namespace psql_orm {
                         return "Isolation level, access mode and deferrable apply to the outermost transaction only";
                     case orm_error_code::statement_of_another_storage:
                         return "Prepared statement belongs to the connection of another storage";
+                    case orm_error_code::invalid_numeric:
+                        return "Text is not a numeric value";
+                    case orm_error_code::invalid_uuid:
+                        return "Text is not a uuid";
                 }
                 return "Unknown error";
             }
@@ -351,6 +357,317 @@ namespace psql_orm {
     };
 }
 
+// #include "types/numeric.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <cstdint>  //  std::int64_t
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_same
+
+
+namespace psql_orm {
+    namespace internal {
+        inline bool is_decimal_digit(char character) {
+            return character >= '0' && character <= '9';
+        }
+
+        inline bool equals_ignoring_case(std::string_view text, std::string_view lowercase) {
+            if (text.size() != lowercase.size()) {
+                return false;
+            }
+            for (std::size_t index = 0; index < text.size(); ++index) {
+                char character = text[index];
+                if (character >= 'A' && character <= 'Z') {
+                    character = char(character - 'A' + 'a');
+                }
+                if (character != lowercase[index]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [[noreturn]] inline void throw_invalid_numeric(std::string_view text) {
+            throw std::system_error(make_error_code(orm_error_code::invalid_numeric),
+                                    "\"" + std::string(text) + "\"");
+        }
+
+        /**
+         *  The text of a numeric as the server prints it (numeric_out) for the same input (numeric_in): NaN,
+         *  Infinity, -Infinity (also inf, any case); otherwise an optional minus, the integer digits without
+         *  leading zeros and as many fraction digits as the scale of the input, with the exponent applied. The
+         *  input is decimal digits with an optional sign, point and exponent; the limits are those of the numeric
+         *  type, at most 131072 digits before the point and 16383 after it.
+         */
+        inline std::string canonical_numeric(std::string_view text) {
+            std::string_view unsignedText = text;
+            const bool negative = !text.empty() && text.front() == '-';
+            if (!text.empty() && (text.front() == '-' || text.front() == '+')) {
+                unsignedText.remove_prefix(1);
+            }
+            if (equals_ignoring_case(text, "nan")) {
+                return "NaN";
+            }
+            if (equals_ignoring_case(unsignedText, "infinity") || equals_ignoring_case(unsignedText, "inf")) {
+                return negative ? "-Infinity" : "Infinity";
+            }
+            std::string digits;
+            std::size_t fractionDigits = 0;
+            std::size_t position = 0;
+            bool point = false;
+            for (; position < unsignedText.size(); ++position) {
+                const char character = unsignedText[position];
+                if (is_decimal_digit(character)) {
+                    digits.push_back(character);
+                    if (point) {
+                        ++fractionDigits;
+                    }
+                } else if (character == '.' && !point) {
+                    point = true;
+                } else {
+                    break;
+                }
+            }
+            if (digits.empty()) {
+                throw_invalid_numeric(text);
+            }
+            std::int64_t exponent = 0;
+            if (position < unsignedText.size()) {
+                if (unsignedText[position] != 'e' && unsignedText[position] != 'E') {
+                    throw_invalid_numeric(text);
+                }
+                ++position;
+                bool negativeExponent = false;
+                if (position < unsignedText.size() &&
+                    (unsignedText[position] == '-' || unsignedText[position] == '+')) {
+                    negativeExponent = unsignedText[position] == '-';
+                    ++position;
+                }
+                if (position == unsignedText.size()) {
+                    throw_invalid_numeric(text);
+                }
+                for (; position < unsignedText.size(); ++position) {
+                    if (!is_decimal_digit(unsignedText[position])) {
+                        throw_invalid_numeric(text);
+                    }
+                    exponent = exponent * 10 + (unsignedText[position] - '0');
+                    //  far beyond the digits numeric holds either way
+                    if (exponent > 1000000) {
+                        throw_invalid_numeric(text);
+                    }
+                }
+                if (negativeExponent) {
+                    exponent = -exponent;
+                }
+            }
+            //  the point moves by the exponent; the scale never goes below zero
+            const std::int64_t integerDigits = std::int64_t(digits.size() - fractionDigits) + exponent;
+            const std::int64_t fractionScale = std::int64_t(fractionDigits) - exponent;
+            const std::int64_t scale = fractionScale > 0 ? fractionScale : 0;
+            std::string integerPart;
+            std::string fractionPart;
+            if (integerDigits <= 0) {
+                fractionPart = std::string(std::size_t(-integerDigits), '0') + digits;
+            } else if (std::size_t(integerDigits) >= digits.size()) {
+                integerPart = digits + std::string(std::size_t(integerDigits) - digits.size(), '0');
+            } else {
+                integerPart = digits.substr(0, std::size_t(integerDigits));
+                fractionPart = digits.substr(std::size_t(integerDigits));
+            }
+            const std::size_t firstSignificant = integerPart.find_first_not_of('0');
+            integerPart = firstSignificant == std::string::npos ? "0" : integerPart.substr(firstSignificant);
+            if (integerPart.size() > 131072 || scale > 16383) {
+                throw_invalid_numeric(text);
+            }
+            fractionPart.resize(std::size_t(scale), '0');
+            const bool zero = integerPart == "0" && fractionPart.find_first_not_of('0') == std::string::npos;
+            std::string result = negative && !zero ? "-" : "";
+            result += integerPart;
+            if (!fractionPart.empty()) {
+                result += "." + fractionPart;
+            }
+            return result;
+        }
+    }
+
+    /**
+     *  A value of PostgreSQL numeric as its decimal text, never rounded through a binary floating point type (D8).
+     *  The text is kept as the server prints it: numeric("12.50") stays "12.50" on the way there and back, an
+     *  exponent is written out (numeric("1.5e3") is "1500"), leading zeros and a plus go, NaN, Infinity and
+     *  -Infinity are spelled so. Text that is not a number throws std::system_error with
+     *  orm_error_code::invalid_numeric. Two values are equal when their texts are: 1.5 and 1.50 differ, as their
+     *  scales do.
+     */
+    class numeric {
+    public:
+        numeric() = default;
+
+        explicit numeric(std::string_view text) : text(internal::canonical_numeric(text)) {}
+
+        template<class I, std::enable_if_t<std::is_integral<I>::value && !std::is_same<I, bool>::value, bool> = true>
+        explicit numeric(I value) : text(std::to_string(value)) {}
+
+        const std::string &str() const noexcept {
+            return this->text;
+        }
+
+        bool is_nan() const noexcept {
+            return this->text == "NaN";
+        }
+
+        bool is_infinite() const noexcept {
+            return this->text == "Infinity" || this->text == "-Infinity";
+        }
+
+        friend bool operator==(const numeric &lhs, const numeric &rhs) noexcept {
+            return lhs.text == rhs.text;
+        }
+
+        friend bool operator!=(const numeric &lhs, const numeric &rhs) noexcept {
+            return !(lhs == rhs);
+        }
+
+    private:
+        std::string text = "0";
+    };
+}
+
+// #include "types/uuid.hpp"
+
+#include <array>  //  std::array
+#include <cstddef>  //  std::size_t
+#include <cstdint>  //  std::uint8_t
+#include <functional>  //  std::hash
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+
+
+namespace psql_orm {
+    namespace internal {
+        inline int hex_digit_value(char character) {
+            if (character >= '0' && character <= '9') {
+                return character - '0';
+            }
+            if (character >= 'a' && character <= 'f') {
+                return character - 'a' + 10;
+            }
+            if (character >= 'A' && character <= 'F') {
+                return character - 'A' + 10;
+            }
+            return -1;
+        }
+
+        /**
+         *  The 16 bytes of a uuid in any text form the server reads (uuid_in): 32 hexadecimal digits of either case,
+         *  a hyphen allowed after any group of four of them, the whole optionally in braces.
+         */
+        inline std::array<std::uint8_t, 16> parse_uuid(std::string_view text) {
+            const auto invalid = [text] {
+                return std::system_error(make_error_code(orm_error_code::invalid_uuid),
+                                         "\"" + std::string(text) + "\"");
+            };
+            std::string_view digits = text;
+            if (!digits.empty() && digits.front() == '{') {
+                if (digits.size() < 2 || digits.back() != '}') {
+                    throw invalid();
+                }
+                digits = digits.substr(1, digits.size() - 2);
+            }
+            std::array<std::uint8_t, 16> bytes{};
+            std::size_t position = 0;
+            for (std::size_t index = 0; index < bytes.size(); ++index) {
+                if (position + 2 > digits.size()) {
+                    throw invalid();
+                }
+                const int high = hex_digit_value(digits[position]);
+                const int low = hex_digit_value(digits[position + 1]);
+                if (high < 0 || low < 0) {
+                    throw invalid();
+                }
+                bytes[index] = std::uint8_t(high * 16 + low);
+                position += 2;
+                if (index % 2 == 1 && index < 15 && position < digits.size() && digits[position] == '-') {
+                    ++position;
+                }
+            }
+            if (position != digits.size()) {
+                throw invalid();
+            }
+            return bytes;
+        }
+    }
+
+    /**
+     *  A value of PostgreSQL uuid: its 16 bytes. Made from the bytes or from text as the server reads it
+     *  (`a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, upper case, without hyphens, in braces); text that is not a uuid
+     *  throws std::system_error with orm_error_code::invalid_uuid. str() gives the form the server prints: lower
+     *  case, hyphens 8-4-4-4-12. The default value is the nil uuid, all zeros.
+     */
+    class uuid {
+    public:
+        using bytes_type = std::array<std::uint8_t, 16>;
+
+        uuid() = default;
+
+        explicit uuid(const bytes_type &bytes) : value(bytes) {}
+
+        explicit uuid(std::string_view text) : value(internal::parse_uuid(text)) {}
+
+        const bytes_type &bytes() const noexcept {
+            return this->value;
+        }
+
+        std::string str() const {
+            constexpr std::string_view hex = "0123456789abcdef";
+            std::string result;
+            result.reserve(36);
+            for (std::size_t index = 0; index < this->value.size(); ++index) {
+                if (index == 4 || index == 6 || index == 8 || index == 10) {
+                    result.push_back('-');
+                }
+                result.push_back(hex[this->value[index] >> 4]);
+                result.push_back(hex[this->value[index] & 0x0F]);
+            }
+            return result;
+        }
+
+        friend bool operator==(const uuid &lhs, const uuid &rhs) noexcept {
+            return lhs.value == rhs.value;
+        }
+
+        friend bool operator!=(const uuid &lhs, const uuid &rhs) noexcept {
+            return !(lhs == rhs);
+        }
+
+        /**
+         *  The order of the server: byte by byte, as unsigned.
+         */
+        friend bool operator<(const uuid &lhs, const uuid &rhs) noexcept {
+            return lhs.value < rhs.value;
+        }
+
+    private:
+        bytes_type value{};
+    };
+}
+
+namespace std {
+    template<>
+    struct hash<psql_orm::uuid> {
+        std::size_t operator()(const psql_orm::uuid &value) const noexcept {
+            //  FNV-1a over the bytes
+            std::size_t result = std::size_t(14695981039346656037ULL);
+            for (const std::uint8_t byte: value.bytes()) {
+                result = (result ^ byte) * std::size_t(1099511628211ULL);
+            }
+            return result;
+        }
+    };
+}
+
 // #include "types/type_traits.hpp"
 
 #include <cstddef>  //  std::size_t
@@ -361,6 +678,7 @@ namespace psql_orm {
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
 #include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same
+#include <vector>  //  std::vector
 
 
 // #include "libpq_api.hpp"
@@ -555,6 +873,140 @@ namespace psql_orm {
                 return out;
             }
         };
+
+        //  the sign word of the binary numeric (numeric_send)
+        constexpr std::uint16_t numeric_positive = 0x0000;
+        constexpr std::uint16_t numeric_negative = 0x4000;
+        constexpr std::uint16_t numeric_nan = 0xC000;
+        constexpr std::uint16_t numeric_infinity = 0xD000;
+        constexpr std::uint16_t numeric_negative_infinity = 0xF000;
+
+        inline void append_numeric_header(std::size_t digitCount,
+                                          int weight,
+                                          std::uint16_t sign,
+                                          std::size_t scale,
+                                          std::string &out) {
+            append_big_endian(std::uint16_t(digitCount), out);
+            append_big_endian(std::uint16_t(std::int16_t(weight)), out);
+            append_big_endian(sign, out);
+            append_big_endian(std::uint16_t(scale), out);
+        }
+
+        /**
+         *  The binary numeric: the count of base-10000 digits, the weight of the first one (its power of 10000),
+         *  the sign and the scale (digits after the point), then the digits without leading and trailing zero ones.
+         *  The text is canonical (numeric), so it is never more than the server takes.
+         */
+        inline std::string numeric_to_binary(const std::string &text) {
+            std::string out;
+            if (text == "NaN" || text == "Infinity" || text == "-Infinity") {
+                const std::uint16_t sign = text == "NaN"        ? numeric_nan
+                                           : text == "Infinity" ? numeric_infinity
+                                                                : numeric_negative_infinity;
+                append_numeric_header(0, 0, sign, 0, out);
+                return out;
+            }
+            const bool negative = text.front() == '-';
+            const std::string_view value = std::string_view(text).substr(negative ? 1 : 0);
+            const std::size_t point = value.find('.');
+            std::string integerPart(value.substr(0, point));
+            std::string fractionPart(point == std::string_view::npos ? std::string_view() : value.substr(point + 1));
+            const std::size_t scale = fractionPart.size();
+            integerPart.insert(0, (4 - integerPart.size() % 4) % 4, '0');
+            fractionPart.append((4 - fractionPart.size() % 4) % 4, '0');
+            const std::string digits = integerPart + fractionPart;
+            std::vector<std::uint16_t> groups;
+            for (std::size_t index = 0; index < digits.size(); index += 4) {
+                std::uint16_t group = 0;
+                for (std::size_t offset = index; offset < index + 4; ++offset) {
+                    group = std::uint16_t(group * 10 + (digits[offset] - '0'));
+                }
+                groups.push_back(group);
+            }
+            int weight = int(integerPart.size() / 4) - 1;
+            std::size_t first = 0;
+            while (first < groups.size() && groups[first] == 0) {
+                ++first;
+                --weight;
+            }
+            std::size_t last = groups.size();
+            while (last > first && groups[last - 1] == 0) {
+                --last;
+            }
+            if (first == last) {
+                append_numeric_header(0, 0, numeric_positive, scale, out);
+                return out;
+            }
+            append_numeric_header(last - first, weight, negative ? numeric_negative : numeric_positive, scale, out);
+            for (std::size_t index = first; index < last; ++index) {
+                append_big_endian(groups[index], out);
+            }
+            return out;
+        }
+
+        inline std::string numeric_from_binary(std::string_view data) {
+            const auto mismatch = [](std::string detail) {
+                return std::system_error(make_error_code(orm_error_code::type_mismatch), "numeric: " + detail);
+            };
+            if (data.size() < 8) {
+                throw mismatch(std::to_string(data.size()) + " bytes received, at least 8 expected");
+            }
+            const std::size_t digitCount = read_big_endian<std::uint16_t>(data.substr(0, 2));
+            const int weight = std::int16_t(read_big_endian<std::uint16_t>(data.substr(2, 2)));
+            const std::uint16_t sign = read_big_endian<std::uint16_t>(data.substr(4, 2));
+            const std::size_t scale = read_big_endian<std::uint16_t>(data.substr(6, 2));
+            if (data.size() != 8 + 2 * digitCount) {
+                throw mismatch(std::to_string(data.size()) + " bytes received, " +
+                               std::to_string(8 + 2 * digitCount) + " expected");
+            }
+            switch (sign) {
+                case numeric_nan:
+                    return "NaN";
+                case numeric_infinity:
+                    return "Infinity";
+                case numeric_negative_infinity:
+                    return "-Infinity";
+                case numeric_positive:
+                case numeric_negative:
+                    break;
+                default:
+                    throw mismatch("sign " + std::to_string(sign) + " is not known");
+            }
+            std::vector<std::uint16_t> groups(digitCount);
+            for (std::size_t index = 0; index < digitCount; ++index) {
+                groups[index] = read_big_endian<std::uint16_t>(data.substr(8 + 2 * index, 2));
+                if (groups[index] > 9999) {
+                    throw mismatch("digit " + std::to_string(groups[index]) + " is not below 10000");
+                }
+            }
+            //  the base-10000 digit of the power `power`, zero outside of those sent
+            const auto group = [&groups, weight](int power) -> std::uint16_t {
+                const int index = weight - power;
+                return index >= 0 && std::size_t(index) < groups.size() ? groups[std::size_t(index)] : 0;
+            };
+            const auto fourDigits = [](std::uint16_t value) {
+                std::string result = std::to_string(value);
+                return std::string(4 - result.size(), '0') + result;
+            };
+            std::string integerPart;
+            for (int power = weight; power >= 0; --power) {
+                integerPart += fourDigits(group(power));
+            }
+            const std::size_t firstSignificant = integerPart.find_first_not_of('0');
+            integerPart = firstSignificant == std::string::npos ? "0" : integerPart.substr(firstSignificant);
+            std::string fractionPart;
+            for (int power = -1; fractionPart.size() < scale; --power) {
+                fractionPart += fourDigits(group(power));
+            }
+            fractionPart.resize(scale);
+            const bool zero = integerPart == "0" && fractionPart.find_first_not_of('0') == std::string::npos;
+            std::string result = sign == numeric_negative && !zero ? "-" : "";
+            result += integerPart;
+            if (!fractionPart.empty()) {
+                result += "." + fractionPart;
+            }
+            return result;
+        }
     }
 
     /**
@@ -671,6 +1123,85 @@ namespace psql_orm {
 
         static std::string from_binary(std::string_view data) {
             return std::string(data);
+        }
+    };
+
+    /**
+     *  bytea: the bytes as they are. The literal for constants of the schema is the hex form, `'\x0aff'::bytea`.
+     */
+    template<>
+    struct type_traits<std::vector<std::byte>, void> {
+        static constexpr std::string_view sql_type_name = "bytea";
+        static constexpr Oid oid = 17;
+
+        static std::string to_binary(const std::vector<std::byte> &value) {
+            std::string out(value.size(), '\0');
+            if (!value.empty()) {
+                std::memcpy(&out[0], value.data(), value.size());
+            }
+            return out;
+        }
+
+        static std::vector<std::byte> from_binary(std::string_view data) {
+            std::vector<std::byte> value(data.size());
+            if (!data.empty()) {
+                std::memcpy(value.data(), data.data(), data.size());
+            }
+            return value;
+        }
+
+        static std::string to_literal(const std::vector<std::byte> &value) {
+            constexpr std::string_view hex = "0123456789abcdef";
+            std::string result = "\\x";
+            for (const std::byte byte: value) {
+                result.push_back(hex[std::to_integer<unsigned>(byte) >> 4]);
+                result.push_back(hex[std::to_integer<unsigned>(byte) & 0x0F]);
+            }
+            return result;
+        }
+    };
+
+    /**
+     *  numeric in the binary form of the server, base-10000 digits, exact both ways (D8).
+     */
+    template<>
+    struct type_traits<numeric, void> {
+        static constexpr std::string_view sql_type_name = "numeric";
+        static constexpr Oid oid = 1700;
+
+        static std::string to_binary(const numeric &value) {
+            return internal::numeric_to_binary(value.str());
+        }
+
+        static numeric from_binary(std::string_view data) {
+            return numeric(internal::numeric_from_binary(data));
+        }
+
+        static std::string to_literal(const numeric &value) {
+            return value.str();
+        }
+    };
+
+    template<>
+    struct type_traits<uuid, void> {
+        static constexpr std::string_view sql_type_name = "uuid";
+        static constexpr Oid oid = 2950;
+
+        static std::string to_binary(const uuid &value) {
+            std::string out(value.bytes().size(), '\0');
+            std::memcpy(&out[0], value.bytes().data(), out.size());
+            return out;
+        }
+
+        static uuid from_binary(std::string_view data) {
+            internal::check_binary_length(data, 16, sql_type_name);
+            uuid::bytes_type bytes{};
+            std::memcpy(bytes.data(), data.data(), bytes.size());
+            return uuid(bytes);
+        }
+
+        static std::string to_literal(const uuid &value) {
+            return value.str();
         }
     };
 }
@@ -3171,8 +3702,8 @@ namespace psql_orm {
 
 #include <cstdint>  //  std::int64_t
 #include <optional>  //  std::optional
-#include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::integral_constant,
-                        //  std::conditional_t
+#include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::is_floating_point,
+                        //  std::integral_constant, std::conditional_t
 
 
 // #include "expressions/aggregates.hpp"
@@ -3375,29 +3906,39 @@ namespace psql_orm {
             using type = std::int64_t;
         };
 
+        /**
+         *  The types sum(...) and avg(...) take: the integers, numeric, real and double precision.
+         */
+        template<class T>
+        struct is_summable
+            : std::integral_constant<bool, is_small_integer<T>::value || std::is_same<T, std::int64_t>::value ||
+                                               std::is_same<T, numeric>::value || std::is_same<T, float>::value ||
+                                               std::is_same<T, double>::value> {};
+
+        /**
+         *  sum of smallint and integer is bigint, of bigint and numeric numeric, of real and double precision the
+         *  type itself.
+         */
         template<class E, class F>
         struct expression_type<aggregate_t<sum_function, E, F>> {
             using value_type = aggregated_type_t<E>;
-            static_assert(!std::is_same<value_type, std::int64_t>::value,
-                          "sum of a bigint is numeric in PostgreSQL: select it as "
-                          "cast<std::optional<int64_t>>(sum(...))");
-            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
-                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
-                          "sum(...) takes smallint, integer, bigint, real or double precision");
+            static_assert(is_summable<value_type>::value,
+                          "sum(...) takes smallint, integer, bigint, numeric, real or double precision");
+            using sum_type = std::conditional_t<std::is_same<value_type, std::int64_t>::value, numeric, value_type>;
             using type =
-                std::optional<std::conditional_t<is_small_integer<value_type>::value, std::int64_t, value_type>>;
+                std::optional<std::conditional_t<is_small_integer<value_type>::value, std::int64_t, sum_type>>;
         };
 
+        /**
+         *  avg of the integers and numeric is numeric, of real and double precision double precision.
+         */
         template<class E, class F>
         struct expression_type<aggregate_t<avg_function, E, F>> {
             using value_type = aggregated_type_t<E>;
-            static_assert(!std::is_integral<value_type>::value,
-                          "avg of an integer is numeric in PostgreSQL: select it as "
-                          "cast<std::optional<double>>(avg(...))");
-            static_assert(is_small_integer<value_type>::value || std::is_same<value_type, std::int64_t>::value ||
-                              std::is_same<value_type, float>::value || std::is_same<value_type, double>::value,
-                          "avg(...) takes smallint, integer, bigint, real or double precision");
-            using type = std::optional<double>;
+            static_assert(is_summable<value_type>::value,
+                          "avg(...) takes smallint, integer, bigint, numeric, real or double precision");
+            using type =
+                std::optional<std::conditional_t<std::is_floating_point<value_type>::value, double, numeric>>;
         };
 
         template<class E, class F>
@@ -7262,7 +7803,8 @@ namespace psql_orm {
             /**
              *  `sum` of a column, std::nullopt without rows: std::int64_t for smallint, integer and bigint (a sum
              *  of bigint, numeric in PostgreSQL, is cast to bigint and an overflow throws pg_error with
-             *  sqlstate::numeric_value_out_of_range), the type itself for real and double precision.
+             *  sqlstate::numeric_value_out_of_range), the type itself for numeric, real and double precision;
+             *  select(sum(&T::m)) of a bigint column gives the numeric as it is.
              */
             template<class M, class ...Args>
             auto sum(M member, const Args &...args) {
@@ -7278,11 +7820,11 @@ namespace psql_orm {
             }
             
             /**
-             *  `avg` of a column as double, std::nullopt without rows; for an integer column the numeric of
-             *  PostgreSQL is cast to double precision.
+             *  `avg` of a column, std::nullopt without rows: double for smallint, integer and bigint (the numeric
+             *  of PostgreSQL is cast to double precision) and for real and double precision, numeric for numeric.
              */
             template<class M, class ...Args>
-            std::optional<double> avg(M member, const Args &...args) {
+            auto avg(M member, const Args &...args) {
                 static_assert(std::is_member_object_pointer<M>::value,
                               "avg(...) takes a member pointer: avg(&User::visits)");
                 using value_type = typename nullable_traits<member_field_type_t<M>>::value_type;

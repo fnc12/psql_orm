@@ -26,6 +26,8 @@ TEST_CASE("orm_error_code") {
             "Join without a table in FROM: name it with from<T>()");
     REQUIRE(std::error_code(orm_error_code::statement_of_another_storage).message() ==
             "Prepared statement belongs to the connection of another storage");
+    REQUIRE(std::error_code(orm_error_code::invalid_numeric).message() == "Text is not a numeric value");
+    REQUIRE(std::error_code(orm_error_code::invalid_uuid).message() == "Text is not a uuid");
     REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
     REQUIRE(code != sqlstate::unique_violation);
     

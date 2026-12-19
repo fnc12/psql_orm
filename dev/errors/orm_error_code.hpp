@@ -23,6 +23,8 @@ namespace psql_orm {
         transaction_finished,
         nested_transaction_options,
         statement_of_another_storage,
+        invalid_numeric,
+        invalid_uuid,
     };
 
     namespace internal {
@@ -58,6 +60,10 @@ namespace psql_orm {
                         return "Isolation level, access mode and deferrable apply to the outermost transaction only";
                     case orm_error_code::statement_of_another_storage:
                         return "Prepared statement belongs to the connection of another storage";
+                    case orm_error_code::invalid_numeric:
+                        return "Text is not a numeric value";
+                    case orm_error_code::invalid_uuid:
+                        return "Text is not a uuid";
                 }
                 return "Unknown error";
             }
