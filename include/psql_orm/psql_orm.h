@@ -32,6 +32,8 @@ namespace psql_orm {
         statement_of_another_storage,
         invalid_numeric,
         invalid_uuid,
+        connection_busy,
+        trying_to_dereference_null_iterator,
     };
 
     namespace internal {
@@ -71,6 +73,10 @@ namespace psql_orm {
                         return "Text is not a numeric value";
                     case orm_error_code::invalid_uuid:
                         return "Text is not a uuid";
+                    case orm_error_code::connection_busy:
+                        return "Connection is busy with an iteration: finish it before the next query";
+                    case orm_error_code::trying_to_dereference_null_iterator:
+                        return "Trying to dereference null iterator";
                 }
                 return "Unknown error";
             }
@@ -1779,6 +1785,9 @@ namespace psql_orm {
             //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
             //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
             std::vector<std::string> statements_to_close;
+
+            //  an iteration (D14) is reading the results of its query: until it ends, nothing else is sent
+            bool busy = false;
         };
 
         /**
@@ -1877,9 +1886,11 @@ namespace psql_orm {
             }
 
             /**
-             *  Reconnects with the same parameters (PQreset). Without a connection it opens one.
+             *  Reconnects with the same parameters (PQreset). Without a connection it opens one. During an
+             *  iteration it throws std::system_error(orm_error_code::connection_busy), as every query does.
              */
             void reset() {
+                this->check_not_busy();
                 if (this->open()) {
                     return;
                 }
@@ -1900,6 +1911,7 @@ namespace psql_orm {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->busy = false;
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
@@ -1910,7 +1922,8 @@ namespace psql_orm {
              *  transaction is over: after `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`.
              */
             void close_pending_statements() noexcept {
-                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty()) {
+                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty() ||
+                    this->connectionLink->busy) {
                     return;
                 }
                 if (this->libpqApi.PQtransactionStatus(this->conn) == PQTRANS_INERROR) {
@@ -1937,8 +1950,19 @@ namespace psql_orm {
                 return this->libpqApi;
             }
 
+            /**
+             *  The executor of the connection; std::system_error(orm_error_code::connection_busy) while an iteration
+             *  reads the results of its query (D14).
+             */
             executor get_executor() const {
+                this->check_not_busy();
                 return {this->libpqApi, this->conn};
+            }
+
+            void check_not_busy() const {
+                if (this->connectionLink && this->connectionLink->busy) {
+                    throw std::system_error(make_error_code(orm_error_code::connection_busy));
+                }
             }
 
             const std::shared_ptr<connection_link> &link() const noexcept {
@@ -5334,8 +5358,9 @@ namespace psql_orm {
              *  Closes the statement in the session it was prepared in, if it is still open: PQclosePrepared with
              *  libpq 17, which the server takes in an aborted transaction too, `DEALLOCATE` with an older libpq. The
              *  server refuses `DEALLOCATE` in an aborted transaction: there the name is left to the storage, which
-             *  sends it on its next operation after the transaction (connection_link::statements_to_close). An
-             *  error is not reported, the server drops the statement with the session anyway.
+             *  sends it on its next operation after the transaction (connection_link::statements_to_close). So it
+             *  does during an iteration (D14), when the connection takes no other query. An error is not reported,
+             *  the server drops the statement with the session anyway.
              */
             void close() noexcept {
                 if (!this->is_prepared_in_session()) {
@@ -5343,15 +5368,15 @@ namespace psql_orm {
                 }
                 connection_link &link = *this->connectionLink;
                 const libpq_api &api = *link.api;
-                if (api.PQclosePrepared) {
-                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
-                    if (handle) {
-                        api.PQclear(handle);
-                    }
-                } else if (api.PQtransactionStatus(link.conn) == PQTRANS_INERROR) {
+                if (link.busy || (!api.PQclosePrepared && api.PQtransactionStatus(link.conn) == PQTRANS_INERROR)) {
                     try {
                         link.statements_to_close.push_back(this->statementName);
                     } catch (...) {
+                    }
+                } else if (api.PQclosePrepared) {
+                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
+                    if (handle) {
+                        api.PQclear(handle);
                     }
                 } else {
                     deallocate_quietly(api, link.conn, this->statementName);

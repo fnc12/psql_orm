@@ -27,6 +27,9 @@ namespace psql_orm {
             //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
             //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
             std::vector<std::string> statements_to_close;
+
+            //  an iteration (D14) is reading the results of its query: until it ends, nothing else is sent
+            bool busy = false;
         };
 
         /**
