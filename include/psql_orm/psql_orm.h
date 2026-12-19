@@ -2052,7 +2052,6 @@ namespace psql_orm {
 // #include "statements/conditions.hpp"
 
 #include <cstdint>  //  std::int64_t
-#include <optional>  //  std::optional
 #include <string_view>  //  std::string_view
 #include <tuple>  //  std::tuple
 #include <type_traits>  //  std::false_type, std::true_type, std::conjunction
@@ -2132,11 +2131,19 @@ namespace psql_orm {
         };
 
         /**
-         *  `LIMIT $n [OFFSET $m]`: both numbers are parameters, as every value of a query (D7).
+         *  `LIMIT $n`: the number is a parameter, as every value of a query (D7).
          */
         struct limit_t {
             std::int64_t count;
-            std::optional<std::int64_t> offset;
+        };
+
+        /**
+         *  `LIMIT $n OFFSET $m` of limit(count, offset(n)): a type of its own, so that only it takes the place of
+         *  offset(...).
+         */
+        struct limit_offset_t {
+            std::int64_t count;
+            std::int64_t offset;
         };
 
         /**
@@ -2174,9 +2181,14 @@ namespace psql_orm {
             static constexpr int orders = 1;
         };
 
-        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
         template<>
         struct condition_traits<limit_t> : condition_traits_base {
+            static constexpr int limits = 1;
+        };
+
+        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
+        template<>
+        struct condition_traits<limit_offset_t> : condition_traits_base {
             static constexpr int limits = 1;
             static constexpr int offsets = 1;
         };
@@ -2251,10 +2263,10 @@ namespace psql_orm {
      *  `LIMIT $n`: at most this many rows; `limit(20, offset(40))` is the third page of twenty.
      */
     inline internal::limit_t limit(std::int64_t count) {
-        return {count, std::nullopt};
+        return {count};
     }
 
-    inline internal::limit_t limit(std::int64_t count, internal::offset_t skipped) {
+    inline internal::limit_offset_t limit(std::int64_t count, internal::offset_t skipped) {
         return {count, skipped.count};
     }
 }
@@ -2937,11 +2949,9 @@ namespace psql_orm {
             });
             iterate_tuple(conditions, [&values, &result](auto &condition) {
                 using C = std::decay_t<decltype(condition)>;
-                if constexpr (std::is_same<C, limit_t>::value) {
-                    if (condition.offset) {
-                        values.add(*condition.offset);
-                        result += " OFFSET " + parameter_placeholder(values.size());
-                    }
+                if constexpr (std::is_same<C, limit_offset_t>::value) {
+                    values.add(condition.offset);
+                    result += " OFFSET " + parameter_placeholder(values.size());
                 } else if constexpr (std::is_same<C, offset_t>::value) {
                     values.add(condition.count);
                     result += " OFFSET " + parameter_placeholder(values.size());

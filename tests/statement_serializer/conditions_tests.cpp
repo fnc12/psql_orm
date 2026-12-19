@@ -53,6 +53,18 @@ TEST_CASE("conditions: WHERE, ORDER BY, LIMIT, OFFSET in this order, the paramet
     REQUIRE(values.value(5) == binary("\0\0\0\0\0\0\0\x28"));
 }
 
+TEST_CASE("conditions: limit(...) and offset(...) side by side, in either order") {
+    parameters values;
+    REQUIRE(serialize(values, limit(20), offset(40)) == " LIMIT $1 OFFSET $2");
+    REQUIRE(serialize(values, offset(40), limit(20)) == " LIMIT $3 OFFSET $4");
+    REQUIRE(values.size() == 4);
+    REQUIRE(values.oids() == std::vector<Oid>{20, 20, 20, 20});
+    REQUIRE(values.value(0) == binary("\0\0\0\0\0\0\0\x14"));
+    REQUIRE(values.value(1) == binary("\0\0\0\0\0\0\0\x28"));
+    REQUIRE(values.value(2) == binary("\0\0\0\0\0\0\0\x14"));
+    REQUIRE(values.value(3) == binary("\0\0\0\0\0\0\0\x28"));
+}
+
 TEST_CASE("conditions: order_by with a direction and the place of NULL, several terms with multi_order_by") {
     parameters values;
     REQUIRE(serialize(values, order_by(&User::id)) == " ORDER BY \"users\".\"id\"");

@@ -85,11 +85,9 @@ namespace psql_orm {
             });
             iterate_tuple(conditions, [&values, &result](auto &condition) {
                 using C = std::decay_t<decltype(condition)>;
-                if constexpr (std::is_same<C, limit_t>::value) {
-                    if (condition.offset) {
-                        values.add(*condition.offset);
-                        result += " OFFSET " + parameter_placeholder(values.size());
-                    }
+                if constexpr (std::is_same<C, limit_offset_t>::value) {
+                    values.add(condition.offset);
+                    result += " OFFSET " + parameter_placeholder(values.size());
                 } else if constexpr (std::is_same<C, offset_t>::value) {
                     values.add(condition.count);
                     result += " OFFSET " + parameter_placeholder(values.size());

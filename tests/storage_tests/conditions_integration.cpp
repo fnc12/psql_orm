@@ -119,6 +119,7 @@ TEST_CASE("get_all: order_by, NULL first or last, limit and offset", "[integrati
             std::vector<int64_t>{3, 4});
     REQUIRE(ids(storage, order_by(&Person::id), limit(2, offset(1))) == std::vector<int64_t>{2, 3});
     REQUIRE(ids(storage, offset(3), order_by(&Person::id)) == std::vector<int64_t>{4, 5});
+    REQUIRE(ids(storage, order_by(&Person::id), offset(1), limit(2)) == std::vector<int64_t>{2, 3});
     REQUIRE(ids(storage, where(c(&Person::visits) > 0), order_by(&Person::id).desc(), limit(10, offset(1))) ==
             std::vector<int64_t>{4, 3, 1});
     REQUIRE(ids(storage, order_by(&Person::id), limit(0)).empty());
