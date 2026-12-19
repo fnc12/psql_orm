@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>  //  std::string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
@@ -11,6 +12,7 @@
 #include "../errors/connection_error.hpp"
 #include "../errors/orm_error_code.hpp"
 #include "../executor/executor.hpp"
+#include "connection_link.hpp"
 #include "connection_params.hpp"
 
 namespace psql_orm {
@@ -18,19 +20,30 @@ namespace psql_orm {
 
         /**
          *  Owns the PGconn of a storage. Nothing is connected until open(); a failed open leaves no handle behind,
-         *  so the next open() tries again. Movable, not copyable, like the PGconn it owns.
+         *  so the next open() tries again. Movable, not copyable, like the PGconn it owns. The prepared statements
+         *  of the storage see the connection through link(), which follows the holder when it is moved.
          */
         class connection_holder {
         public:
             connection_holder(std::string conninfo, libpq_api libpqApi) :
-                source(std::move(conninfo)), libpqApi(std::move(libpqApi)) {}
+                source(std::move(conninfo)), libpqApi(std::move(libpqApi)),
+                connectionLink(std::make_shared<connection_link>()) {
+                this->connectionLink->api = &this->libpqApi;
+            }
 
             connection_holder(connection_params params, libpq_api libpqApi) :
-                source(std::move(params)), libpqApi(std::move(libpqApi)) {}
+                source(std::move(params)), libpqApi(std::move(libpqApi)),
+                connectionLink(std::make_shared<connection_link>()) {
+                this->connectionLink->api = &this->libpqApi;
+            }
 
             connection_holder(connection_holder &&other) noexcept :
                 source(std::move(other.source)), libpqApi(std::move(other.libpqApi)),
-                conn(std::exchange(other.conn, nullptr)) {}
+                conn(std::exchange(other.conn, nullptr)), connectionLink(std::move(other.connectionLink)) {
+                if (this->connectionLink) {
+                    this->connectionLink->api = &this->libpqApi;
+                }
+            }
 
             connection_holder &operator=(connection_holder &&other) noexcept {
                 if (this != &other) {
@@ -38,6 +51,10 @@ namespace psql_orm {
                     this->source = std::move(other.source);
                     this->libpqApi = std::move(other.libpqApi);
                     this->conn = std::exchange(other.conn, nullptr);
+                    this->connectionLink = std::move(other.connectionLink);
+                    if (this->connectionLink) {
+                        this->connectionLink->api = &this->libpqApi;
+                    }
                 }
                 return *this;
             }
@@ -47,6 +64,9 @@ namespace psql_orm {
 
             ~connection_holder() {
                 this->close();
+                if (this->connectionLink) {
+                    this->connectionLink->api = nullptr;
+                }
             }
 
             /**
@@ -67,6 +87,8 @@ namespace psql_orm {
                     throw connection_error(message);
                 }
                 this->conn = handle;
+                this->connectionLink->conn = handle;
+                ++this->connectionLink->session;
                 this->check_server_settings();
                 return true;
             }
@@ -84,11 +106,16 @@ namespace psql_orm {
                     this->close();
                     throw connection_error(message);
                 }
+                //  a new session: the statements prepared in the old one are gone with it
+                ++this->connectionLink->session;
                 this->check_server_settings();
             }
 
             void close() noexcept {
                 if (this->conn) {
+                    if (this->connectionLink) {
+                        this->connectionLink->conn = nullptr;
+                    }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
             }
@@ -110,6 +137,10 @@ namespace psql_orm {
 
             executor get_executor() const {
                 return {this->libpqApi, this->conn};
+            }
+
+            const std::shared_ptr<connection_link> &link() const noexcept {
+                return this->connectionLink;
             }
 
         private:
@@ -143,6 +174,7 @@ namespace psql_orm {
             std::variant<std::string, connection_params> source;
             libpq_api libpqApi;
             PGconn *conn = nullptr;
+            std::shared_ptr<connection_link> connectionLink;
         };
     }
 }
