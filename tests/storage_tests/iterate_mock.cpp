@@ -527,6 +527,93 @@ TEST_CASE("iterate: rollback() of a transaction guard after the loop that it fai
     REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
 }
 
+TEST_CASE("iterate: a transaction guard destroyed during the loop, the iteration rolls back when it ends") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+    LibpqFake::replies.push_back(statusReply(PQTRANS_INTRANS));
+    std::optional<decltype(storage.transaction_guard())> guard;
+    guard.emplace(storage.transaction_guard());
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    LibpqFake::replies.push_back(endOfResults());
+    LibpqFake::replies.push_back(statusReply(PQTRANS_IDLE));
+    for (const User &user : storage.iterate<User>()) {
+        REQUIRE(user.id == 1);
+        guard.reset();
+        REQUIRE(connectionCalls() == std::vector<LibpqProxy::Call>{sent(usersSql), singleRowMode(), getResult()});
+    }
+    REQUIRE(connectionCalls() == std::vector<LibpqProxy::Call>{sent(usersSql),
+                                                               singleRowMode(),
+                                                               getResult(),
+                                                               getResult(),
+                                                               getResult(),
+                                                               execCall("ROLLBACK")});
+    REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
+    requireConnectionReady(storage);
+}
+
+TEST_CASE("iterate: a savepoint guard destroyed during the loop, the outer transaction commits after it") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+    LibpqFake::replies.push_back(statusReply(PQTRANS_INTRANS));
+    auto outer = storage.transaction_guard();
+    std::optional<decltype(storage.transaction_guard())> savepoint;
+    savepoint.emplace(storage.transaction_guard());
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    for (const User &user : storage.iterate<User>()) {
+        REQUIRE(user.id == 1);
+        savepoint.reset();
+    }
+    LibpqFake::replies.push_back(statusReply(PQTRANS_IDLE));
+    outer.commit();
+    REQUIRE(connectionCalls() ==
+            std::vector<LibpqProxy::Call>{sent(usersSql),
+                                          singleRowMode(),
+                                          getResult(),
+                                          getResult(),
+                                          getResult(),
+                                          execCall("ROLLBACK TO SAVEPOINT \"psql_orm_transaction\""),
+                                          execCall("RELEASE SAVEPOINT \"psql_orm_transaction\""),
+                                          execCall("COMMIT")});
+    REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
+}
+
+TEST_CASE("iterate: transaction(f) with an iterator kept after f, connection_busy, rolled back when the iterator "
+          "is destroyed") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+    LibpqProxy::calls.clear();
+
+    std::optional<decltype(storage.iterate<User>().begin())> kept;
+    LibpqFake::replies.push_back(statusReply(PQTRANS_INTRANS));
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    REQUIRE_THROWS_MATCHES(storage.transaction([&] {
+        kept.emplace(storage.iterate<User>().begin());
+        return true;
+    }),
+                           std::system_error,
+                           isOrmError(orm_error_code::connection_busy));
+    REQUIRE(connectionCalls() ==
+            std::vector<LibpqProxy::Call>{execCall("BEGIN"), sent(usersSql), singleRowMode(), getResult()});
+
+    LibpqProxy::calls.clear();
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    LibpqFake::replies.push_back(endOfResults());
+    LibpqFake::replies.push_back(statusReply(PQTRANS_IDLE));
+    kept.reset();
+    REQUIRE(connectionCalls() == std::vector<LibpqProxy::Call>{getResult(), getResult(), execCall("ROLLBACK")});
+    REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
+    requireConnectionReady(storage);
+}
+
 TEST_CASE("iterate: an iterator of an iteration over, destroyed during the next one, leaves it busy") {
     LibpqFake::reset();
     auto storage = makeIterateStorage();

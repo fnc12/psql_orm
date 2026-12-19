@@ -1387,6 +1387,7 @@ namespace psql_orm {
 
 // #include "transactions/transaction_guard.hpp"
 
+#include <memory>  //  std::shared_ptr
 #include <string>  //  std::string
 #include <system_error>  //  std::system_error
 #include <utility>  //  std::move, std::exchange
@@ -1823,20 +1824,44 @@ namespace psql_orm {
 
             //  an iteration (D14) is reading the results of its query: until it ends, nothing else is sent
             bool busy = false;
+
+            //  the rollbacks of the transaction guards destroyed during an iteration, in the order they were due:
+            //  the iteration sends them when it frees the connection
+            std::vector<std::string> deferred_rollbacks;
         };
 
         /**
-         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         *  Executes `sql` (PQexec); an error is not reported.
          */
-        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+        inline void execute_quietly(const libpq_api &api, PGconn *conn, const std::string &sql) noexcept {
             try {
-                const std::string sql = "DEALLOCATE " + quote_identifier(name);
                 PGresult *handle = api.PQexec(conn, sql.c_str());
                 if (handle) {
                     api.PQclear(handle);
                 }
             } catch (...) {
             }
+        }
+
+        /**
+         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         */
+        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+            try {
+                execute_quietly(api, conn, "DEALLOCATE " + quote_identifier(name));
+            } catch (...) {
+            }
+        }
+
+        /**
+         *  Sends the rollbacks deferred by an iteration (connection_link::deferred_rollbacks), once it is over;
+         *  an error is not reported, as in the destructor of a transaction guard.
+         */
+        inline void send_deferred_rollbacks(connection_link &link, const libpq_api &api, PGconn *conn) noexcept {
+            for (const std::string &sql: link.deferred_rollbacks) {
+                execute_quietly(api, conn, sql);
+            }
+            link.deferred_rollbacks.clear();
         }
     }
 }
@@ -1916,6 +1941,7 @@ namespace psql_orm {
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
                 return true;
             }
@@ -1938,6 +1964,7 @@ namespace psql_orm {
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
             }
 
@@ -1946,6 +1973,7 @@ namespace psql_orm {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->deferred_rollbacks.clear();
                         this->connectionLink->busy = false;
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
@@ -2088,10 +2116,27 @@ namespace psql_orm {
         }
 
         /**
+         *  Leaves the rollback of a transaction (a savepoint) to the iteration that keeps the connection busy:
+         *  connection_link::deferred_rollbacks, sent when the iteration ends. The transaction status is not known
+         *  until then, and `ROLLBACK` outside a transaction is only a warning of the server.
+         */
+        inline void defer_rollback(connection_link &link, const std::string &savepointName) {
+            if (savepointName.empty()) {
+                link.deferred_rollbacks.push_back("ROLLBACK");
+                return;
+            }
+            const std::string savepoint = quote_identifier(savepointName);
+            link.deferred_rollbacks.push_back("ROLLBACK TO SAVEPOINT " + savepoint);
+            link.deferred_rollbacks.push_back("RELEASE SAVEPOINT " + savepoint);
+        }
+
+        /**
          *  A transaction (or a savepoint, in a transaction already open) begun by storage.transaction_guard():
          *  commit() commits it, rollback() rolls it back, and the destructor rolls it back if neither was called.
          *  An error of the rollback in the destructor is not thrown: the destructor runs while an exception
          *  unwinds the stack, and a transaction the server could not roll back ends with the connection anyway.
+         *  A guard destroyed during an iteration (D14) leaves its rollback to the iteration, which sends it when
+         *  the rows are over (storage.transaction(f) with an iterator kept after f, for example).
          *
          *  The guard refers to the storage and must not outlive it; it is movable, not copyable.
          */
@@ -2109,12 +2154,22 @@ namespace psql_orm {
             transaction_guard_t &operator=(transaction_guard_t &&) = delete;
 
             ~transaction_guard_t() {
-                if (this->active) {
-                    this->active = false;
+                if (!this->active) {
+                    return;
+                }
+                this->active = false;
+                const std::shared_ptr<connection_link> &link = this->connection->link();
+                if (link && link->busy) {
+                    //  an iteration reads its rows: the rollback is sent when it frees the connection
                     try {
-                        end_transaction(*this->connection, this->savepointName, false);
+                        defer_rollback(*link, this->savepointName);
                     } catch (...) {
                     }
+                    return;
+                }
+                try {
+                    end_transaction(*this->connection, this->savepointName, false);
+                } catch (...) {
                 }
             }
 
@@ -2210,9 +2265,10 @@ namespace psql_orm {
          *
          *  While the rows are read, the connection takes no other query: the stream marks it busy
          *  (connection_link::busy) from the moment the query is sent until the last result is read, an error is
-         *  thrown or the stream is destroyed. The destructor reads and drops the results left, so that the
-         *  connection is ready for the next query; the query is not cancelled, since a cancel would abort the
-         *  transaction it runs in.
+         *  thrown or the stream is destroyed; then it sends the rollbacks of the transaction guards destroyed
+         *  meanwhile (connection_link::deferred_rollbacks). The destructor reads and drops the results left, so
+         *  that the connection is ready for the next query; the query is not cancelled, since a cancel would abort
+         *  the transaction it runs in.
          *
          *  The stream copies the libpq of the storage: a result it holds is cleared even after the storage is gone.
          *  Neither copyable nor movable, the results it holds refer to it.
@@ -2335,6 +2391,7 @@ namespace psql_orm {
                 this->finished = true;
                 if (this->is_connected()) {
                     this->connectionLink->busy = false;
+                    send_deferred_rollbacks(*this->connectionLink, this->libpqApi, this->conn);
                 }
             }
 

@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -172,6 +173,26 @@ TEST_CASE("iterate: rollback() of a transaction guard inside the loop, connectio
     REQUIRE(guard.is_active());
     REQUIRE(storage.transaction_status() == PQTRANS_INTRANS);
     guard.rollback();
+    REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
+    REQUIRE(storage.count<Visitor>() == 1000);
+}
+
+TEST_CASE("iterate: transaction(f) with an iterator kept after f, rolled back when the iterator is destroyed",
+          "[integration]") {
+    const std::string connectionString = testConnectionString();
+    recreateVisitors(connectionString);
+    auto storage = makeIterateStorage(connectionString);
+
+    std::optional<decltype(storage.iterate<Visitor>().begin())> kept;
+    REQUIRE_THROWS_MATCHES(storage.transaction([&] {
+        storage.insert(Visitor{0, "new@example.com", 0});
+        kept.emplace(storage.iterate<Visitor>().begin());
+        return true;
+    }),
+                           std::system_error,
+                           isOrmError(orm_error_code::connection_busy));
+    REQUIRE(storage.transaction_status() == PQTRANS_ACTIVE);  // the query of the iteration is still running
+    kept.reset();
     REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
     REQUIRE(storage.count<Visitor>() == 1000);
 }

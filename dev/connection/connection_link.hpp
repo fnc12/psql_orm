@@ -30,20 +30,44 @@ namespace psql_orm {
 
             //  an iteration (D14) is reading the results of its query: until it ends, nothing else is sent
             bool busy = false;
+
+            //  the rollbacks of the transaction guards destroyed during an iteration, in the order they were due:
+            //  the iteration sends them when it frees the connection
+            std::vector<std::string> deferred_rollbacks;
         };
 
         /**
-         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         *  Executes `sql` (PQexec); an error is not reported.
          */
-        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+        inline void execute_quietly(const libpq_api &api, PGconn *conn, const std::string &sql) noexcept {
             try {
-                const std::string sql = "DEALLOCATE " + quote_identifier(name);
                 PGresult *handle = api.PQexec(conn, sql.c_str());
                 if (handle) {
                     api.PQclear(handle);
                 }
             } catch (...) {
             }
+        }
+
+        /**
+         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         */
+        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+            try {
+                execute_quietly(api, conn, "DEALLOCATE " + quote_identifier(name));
+            } catch (...) {
+            }
+        }
+
+        /**
+         *  Sends the rollbacks deferred by an iteration (connection_link::deferred_rollbacks), once it is over;
+         *  an error is not reported, as in the destructor of a transaction guard.
+         */
+        inline void send_deferred_rollbacks(connection_link &link, const libpq_api &api, PGconn *conn) noexcept {
+            for (const std::string &sql: link.deferred_rollbacks) {
+                execute_quietly(api, conn, sql);
+            }
+            link.deferred_rollbacks.clear();
         }
     }
 }

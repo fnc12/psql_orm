@@ -90,6 +90,7 @@ namespace psql_orm {
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
                 return true;
             }
@@ -112,6 +113,7 @@ namespace psql_orm {
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
             }
 
@@ -120,6 +122,7 @@ namespace psql_orm {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->deferred_rollbacks.clear();
                         this->connectionLink->busy = false;
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));

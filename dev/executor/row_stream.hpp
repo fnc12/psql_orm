@@ -22,9 +22,10 @@ namespace psql_orm {
          *
          *  While the rows are read, the connection takes no other query: the stream marks it busy
          *  (connection_link::busy) from the moment the query is sent until the last result is read, an error is
-         *  thrown or the stream is destroyed. The destructor reads and drops the results left, so that the
-         *  connection is ready for the next query; the query is not cancelled, since a cancel would abort the
-         *  transaction it runs in.
+         *  thrown or the stream is destroyed; then it sends the rollbacks of the transaction guards destroyed
+         *  meanwhile (connection_link::deferred_rollbacks). The destructor reads and drops the results left, so
+         *  that the connection is ready for the next query; the query is not cancelled, since a cancel would abort
+         *  the transaction it runs in.
          *
          *  The stream copies the libpq of the storage: a result it holds is cleared even after the storage is gone.
          *  Neither copyable nor movable, the results it holds refer to it.
@@ -147,6 +148,7 @@ namespace psql_orm {
                 this->finished = true;
                 if (this->is_connected()) {
                     this->connectionLink->busy = false;
+                    send_deferred_rollbacks(*this->connectionLink, this->libpqApi, this->conn);
                 }
             }
 

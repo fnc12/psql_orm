@@ -478,6 +478,9 @@ every `begin()` sends it again.
 - While the rows are read, the connection is busy. Any other query on the same storage, one inside the loop
   included, throws `std::system_error` with `orm_error_code::connection_busy`; so do `reset()` and a second
   iteration. Read what the loop needs into memory first, or use a second storage.
+- `commit()` and `rollback()` of a transaction guard throw `connection_busy` inside the loop too, and send nothing:
+  the guard is still active, end it after the loop. A guard destroyed during the loop (`storage.transaction(f)` with
+  an iterator kept after `f`) leaves its rollback to the iteration, which sends it once the rows are over.
 - Leaving the loop early (`break`, an exception) reads and drops the rows left, so the connection is ready for the
   next query. The query is not cancelled: a cancel would abort the transaction it runs in.
 - An error of the server in the middle of the rows (`division by zero` at row 500) throws `pg_error` from `++` of the
