@@ -32,6 +32,11 @@ libpq_api LibpqProxy::make() {
     result.PQerrorMessage = LibpqProxy::PQerrorMessage;
     result.PQexec = LibpqProxy::PQexec;
     result.PQexecParams = LibpqProxy::PQexecParams;
+    result.PQprepare = LibpqProxy::PQprepare;
+    result.PQexecPrepared = LibpqProxy::PQexecPrepared;
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+    result.PQclosePrepared = LibpqProxy::PQclosePrepared;
+#endif
     result.PQresultStatus = LibpqProxy::PQresultStatus;
     result.PQresultErrorField = LibpqProxy::PQresultErrorField;
     result.PQclear = LibpqProxy::PQclear;
@@ -108,6 +113,57 @@ PGresult* LibpqProxy::PQexecParams(PGconn *conn,
     call.resultFormat = resultFormat;
     calls.push_back(std::move(call));
     return ::PQexecParams(conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat);
+}
+
+PGresult* LibpqProxy::PQprepare(PGconn *conn,
+                                const char *stmtName,
+                                const char *query,
+                                int nParams,
+                                const Oid *paramTypes) {
+    PQprepareCall call;
+    call.conn = conn;
+    call.stmtName = StirngFromCString(stmtName);
+    call.query = StirngFromCString(query);
+    for (int index = 0; index < nParams; ++index) {
+        call.paramTypes.push_back(paramTypes ? paramTypes[index] : 0);
+    }
+    calls.push_back(std::move(call));
+    return ::PQprepare(conn, stmtName, query, nParams, paramTypes);
+}
+
+PGresult* LibpqProxy::PQexecPrepared(PGconn *conn,
+                                     const char *stmtName,
+                                     int nParams,
+                                     const char *const *paramValues,
+                                     const int *paramLengths,
+                                     const int *paramFormats,
+                                     int resultFormat) {
+    PQexecPreparedCall call;
+    call.conn = conn;
+    call.stmtName = StirngFromCString(stmtName);
+    for (int index = 0; index < nParams; ++index) {
+        const int format = paramFormats ? paramFormats[index] : 0;
+        call.paramFormats.push_back(format);
+        if (!paramValues[index]) {
+            call.paramValues.emplace_back(std::nullopt);
+        } else if (format == 1) {
+            call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));
+        } else {
+            call.paramValues.emplace_back(std::string(paramValues[index]));
+        }
+    }
+    call.resultFormat = resultFormat;
+    calls.push_back(std::move(call));
+    return ::PQexecPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat);
+}
+
+PGresult* LibpqProxy::PQclosePrepared(PGconn *conn, const char *stmtName) {
+    calls.push_back(PQclosePreparedCall{conn, StirngFromCString(stmtName)});
+#ifdef LIBPQ_HAS_CLOSE_PREPARED
+    return ::PQclosePrepared(conn, stmtName);
+#else
+    return nullptr;
+#endif
 }
 
 ExecStatusType LibpqProxy::PQresultStatus(const PGresult *res) {
@@ -233,6 +289,30 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &e
            << PrintableValue(execParamsCall.paramValues[index]) << "]";
     }
     os << ", " << execParamsCall.resultFormat << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQprepareCall &prepareCall) {
+    os << "PQprepareCall(" << prepareCall.conn << ", " << prepareCall.stmtName << ", " << prepareCall.query;
+    for (const Oid type : prepareCall.paramTypes) {
+        os << ", " << type;
+    }
+    os << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecPreparedCall &execPreparedCall) {
+    os << "PQexecPreparedCall(" << execPreparedCall.conn << ", " << execPreparedCall.stmtName;
+    for (std::size_t index = 0; index < execPreparedCall.paramValues.size(); ++index) {
+        os << ", [" << execPreparedCall.paramFormats[index] << " "
+           << PrintableValue(execPreparedCall.paramValues[index]) << "]";
+    }
+    os << ", " << execPreparedCall.resultFormat << ")";
+    return os;
+}
+
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclosePreparedCall &closePreparedCall) {
+    os << "PQclosePreparedCall(" << closePreparedCall.conn << ", " << closePreparedCall.stmtName << ")";
     return os;
 }
 
