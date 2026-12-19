@@ -15,3 +15,6 @@
 #include "expressions/expression.hpp"
 #include "expressions/operators.hpp"
 #include "expressions/functions.hpp"
+#include "expressions/assign.hpp"
+#include "statements/on_conflict.hpp"
+#include "statements/returning.hpp"

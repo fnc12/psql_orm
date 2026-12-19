@@ -35,6 +35,7 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqProxy.cpp
         schema/create_table_tests.cpp
         schema/table_tests.cpp
+        statement_serializer/query_expression_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
         statement_serializer/sql_literal_tests.cpp
         storage_tests/begin_end.cpp
@@ -47,6 +48,8 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/sync_schema_integration.cpp
         storage_tests/sync_schema_mock.cpp
         storage_tests/types_integration.cpp
+        storage_tests/writes_integration.cpp
+        storage_tests/writes_mock.cpp
         sync_schema/declare_table_tests.cpp
         sync_schema/table_plan_tests.cpp
         table_traits_tests.cpp
@@ -76,4 +79,7 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_primary_keys "on columns or with primary_key.* on the table, not both")
     psql_orm_compile_fail(generated_not_stored "make_column takes primary_key")
     psql_orm_compile_fail(constant_without_literal "type_traits<T>::to_literal is needed")
+    psql_orm_compile_fail(do_update_without_target "ON CONFLICT DO UPDATE needs a target")
+    psql_orm_compile_fail(upsert_without_action "upsert needs on_conflict.*do_nothing.*or on_conflict.*do_update")
+    psql_orm_compile_fail(returning_other_table "returning.*names columns of the written table")
 endif()

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <string>  //  std::string
+#include <string>  //  std::string, std::to_string
 #include <utility>  //  std::move
 #include <vector>  //  std::vector
 
@@ -10,6 +10,13 @@
 
 namespace psql_orm {
     namespace internal {
+
+        /**
+         *  `$n`, the placeholder of the n-th parameter.
+         */
+        inline std::string parameter_placeholder(int number) {
+            return "$" + std::to_string(number);
+        }
 
         /**
          *  Values of $1, $2, ... in the order they are added, each with the OID of its type and in the binary format
