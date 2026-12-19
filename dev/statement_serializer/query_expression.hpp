@@ -94,6 +94,61 @@ namespace psql_orm {
             }
         };
 
+        template<class Tables, class E, class ...Vs>
+        struct query_expression_serializer<Tables, in_t<E, Vs...>> {
+            static std::string serialize(const Tables &tables, const in_t<E, Vs...> &node, parameters &values,
+                                         bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_query_expression(tables, value, values, false);
+                });
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E, class T>
+        struct query_expression_serializer<Tables, in_values_t<E, T>> {
+            static std::string serialize(const Tables &tables, const in_values_t<E, T> &node, parameters &values,
+                                         bool nested) {
+                if (node.values.empty()) {
+                    return node.negated ? "TRUE" : "FALSE";
+                }
+                std::string result = serialize_query_expression(tables, node.operand, values, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                for (const T &value : node.values) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    values.add(value);
+                    result += parameter_placeholder(values.size());
+                }
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E, class Low, class High>
+        struct query_expression_serializer<Tables, between_t<E, Low, High>> {
+            static std::string serialize(const Tables &tables, const between_t<E, Low, High> &node,
+                                         parameters &values, bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true);
+                result += node.negated ? " NOT BETWEEN " : " BETWEEN ";
+                result += serialize_query_expression(tables, node.low, values, true);
+                result += " AND ";
+                result += serialize_query_expression(tables, node.high, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
         template<class Tables, class ...Args>
         struct query_expression_serializer<Tables, function_call_t<Args...>> {
             static std::string serialize(const Tables &tables, const function_call_t<Args...> &call,

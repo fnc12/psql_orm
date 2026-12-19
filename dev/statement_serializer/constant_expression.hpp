@@ -76,6 +76,56 @@ namespace psql_orm {
             }
         };
 
+        template<class Table, class E, class ...Vs>
+        struct constant_expression_serializer<Table, in_t<E, Vs...>> {
+            static std::string serialize(const Table &table, const in_t<E, Vs...> &node, bool nested) {
+                std::string result = serialize_constant_expression(table, node.operand, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                iterate_tuple(node.values, [&table, &result, &first](auto &value) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_constant_expression(table, value, false);
+                });
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Table, class E, class T>
+        struct constant_expression_serializer<Table, in_values_t<E, T>> {
+            static std::string serialize(const Table &table, const in_values_t<E, T> &node, bool nested) {
+                if (node.values.empty()) {
+                    return node.negated ? "TRUE" : "FALSE";
+                }
+                std::string result = serialize_constant_expression(table, node.operand, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                for (const T &value : node.values) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += sql_literal(value);
+                }
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Table, class E, class Low, class High>
+        struct constant_expression_serializer<Table, between_t<E, Low, High>> {
+            static std::string serialize(const Table &table, const between_t<E, Low, High> &node, bool nested) {
+                std::string result = serialize_constant_expression(table, node.operand, true) +
+                                     (node.negated ? " NOT BETWEEN " : " BETWEEN ") +
+                                     serialize_constant_expression(table, node.low, true) + " AND " +
+                                     serialize_constant_expression(table, node.high, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
         template<class Table, class ...Args>
         struct constant_expression_serializer<Table, function_call_t<Args...>> {
             static std::string serialize(const Table &table, const function_call_t<Args...> &call, bool) {
