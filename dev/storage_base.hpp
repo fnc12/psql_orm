@@ -1,13 +1,20 @@
 #pragma once
 
+#include <cstddef>  //  std::size_t
 #include <functional>  //  std::function
 #include <string>
-#include <utility>  //  std::move
+#include <system_error>  //  std::system_error
+#include <tuple>  //  std::forward_as_tuple, std::get
+#include <type_traits>  //  std::is_same
+#include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
 #include "libpq_api.hpp"
 #include "connection/connection_holder.hpp"
 #include "connection/connection_params.hpp"
+#include "errors/orm_error_code.hpp"
 #include "executor/executor.hpp"
+#include "transactions/transaction_guard.hpp"
+#include "transactions/transaction_options.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -53,8 +60,83 @@ namespace psql_orm {
              */
             void set_config(const std::string &name, const std::string &value);
             
-            void begin();
-            void end();
+            /**
+             *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
+             *  returns false or throws (the exception is rethrown). Returns what the function returned.
+             *
+             *      storage.transaction([&] {
+             *          storage.insert(user);
+             *          return true;
+             *      });
+             *      storage.transaction(isolation::serializable, access::read_only, deferrable(), [&] { ... });
+             *
+             *  The options before the function are the modes of `BEGIN`, in any order, each at most once. In a
+             *  transaction already open, transaction(...) runs in a savepoint of it instead of `BEGIN` (which the
+             *  server would only warn about): false or an exception rolls back what the function did, true keeps it
+             *  for the outer transaction to commit. A nested transaction cannot have options of its own:
+             *  std::system_error(orm_error_code::nested_transaction_options).
+             *
+             *  A transaction aborted by an error the function caught is not committed:
+             *  std::system_error(orm_error_code::transaction_aborted) after the rollback. Serialization failures are
+             *  not retried, since a retry runs the function again; `pg_error::is_serialization_failure()` makes the
+             *  loop one line.
+             */
+            template<class ...Args>
+            bool transaction(Args &&...args) {
+                static_assert(sizeof...(Args) >= 1, "transaction takes a function, after the options if any");
+                return this->transaction_from(std::forward_as_tuple(std::forward<Args>(args)...),
+                                              std::make_index_sequence<sizeof...(Args) - 1>{});
+            }
+            
+            /**
+             *  Begins a transaction (a savepoint, in a transaction already open) with the options of transaction(...)
+             *  and returns its guard: `guard.commit()` commits it, the destructor of the guard rolls it back.
+             */
+            template<class ...Os>
+            transaction_guard_t transaction_guard(const Os &...options) {
+                const transaction_options transactionOptions = make_transaction_options(options...);
+                const executor queries = this->get_executor();
+                if (this->transaction_status() == PQTRANS_IDLE) {
+                    queries.execute(begin_sql(transactionOptions), PGRES_COMMAND_OK);
+                    return {this->connection, std::string()};
+                }
+                if (!transactionOptions.empty()) {
+                    throw std::system_error(make_error_code(orm_error_code::nested_transaction_options));
+                }
+                queries.execute("SAVEPOINT " + quote_identifier(nested_transaction_savepoint), PGRES_COMMAND_OK);
+                return {this->connection, nested_transaction_savepoint};
+            }
+            
+            /**
+             *  Runs `function` in `SAVEPOINT "name"` of the transaction open: `RELEASE SAVEPOINT` if it returns true,
+             *  `ROLLBACK TO SAVEPOINT` (and `RELEASE SAVEPOINT`) if it returns false or throws. The rest of the
+             *  transaction is kept either way. Outside a transaction the server refuses a savepoint: pg_error with
+             *  sqlstate::no_active_sql_transaction.
+             */
+            template<class F>
+            bool savepoint(const std::string &name, F &&function) {
+                this->get_executor().execute("SAVEPOINT " + quote_identifier(name), PGRES_COMMAND_OK);
+                return run_transaction(transaction_guard_t(this->connection, name), function);
+            }
+            
+            /**
+             *  `BEGIN` with the options of transaction(...), for a transaction ended by commit() or rollback().
+             */
+            template<class ...Os>
+            void begin_transaction(const Os &...options) {
+                this->get_executor().execute(begin_sql(make_transaction_options(options...)), PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  `COMMIT`. A transaction aborted by an error is rolled back instead and
+             *  std::system_error(orm_error_code::transaction_aborted) is thrown.
+             */
+            void commit();
+            
+            /**
+             *  `ROLLBACK`.
+             */
+            void rollback();
             
         protected:
             const libpq_api &libpqApi() const {
@@ -72,6 +154,27 @@ namespace psql_orm {
              *  Calls on_open; if it throws, the connection is closed, so the next use connects and calls it again.
              */
             void notify_open();
+            
+            template<class Tuple, std::size_t ...Is>
+            bool transaction_from(Tuple &&args, std::index_sequence<Is...>) {
+                return run_transaction(this->transaction_guard(std::get<Is>(args)...),
+                                       std::get<sizeof...(Is)>(args));
+            }
+            
+            template<class F>
+            static bool run_transaction(transaction_guard_t guard, F &function) {
+                static_assert(std::is_same<decltype(function()), bool>::value,
+                              "the function of a transaction returns bool: true commits, false rolls back");
+                const bool committed = function();
+                if (committed) {
+                    guard.commit();
+                } else {
+                    guard.rollback();
+                }
+                return committed;
+            }
+            
+            static constexpr const char *nested_transaction_savepoint = "psql_orm_transaction";
             
             connection_holder connection;
         };
@@ -125,12 +228,13 @@ namespace psql_orm {
             this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
         }
     
-        inline void storage_base::begin() {
-            this->get_executor().execute("BEGIN", PGRES_COMMAND_OK);
+        inline void storage_base::commit() {
+            this->open_connection();
+            end_transaction(this->connection, std::string(), true);
         }
     
-        inline void storage_base::end() {
-            this->get_executor().execute("END", PGRES_COMMAND_OK);
+        inline void storage_base::rollback() {
+            this->get_executor().execute("ROLLBACK", PGRES_COMMAND_OK);
         }
 
         inline executor storage_base::get_executor() {

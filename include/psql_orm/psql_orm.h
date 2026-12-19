@@ -26,6 +26,9 @@ namespace psql_orm {
         nul_in_string_literal,
         column_not_found,
         join_without_from,
+        transaction_aborted,
+        transaction_finished,
+        nested_transaction_options,
     };
 
     namespace internal {
@@ -53,6 +56,12 @@ namespace psql_orm {
                         return "Member pointer is not mapped to a column of any table";
                     case orm_error_code::join_without_from:
                         return "Join without a table in FROM: name it with from<T>()";
+                    case orm_error_code::transaction_aborted:
+                        return "Transaction was aborted by an earlier error and is rolled back, not committed";
+                    case orm_error_code::transaction_finished:
+                        return "Transaction of the guard is already committed or rolled back";
+                    case orm_error_code::nested_transaction_options:
+                        return "Isolation level, access mode and deferrable apply to the outermost transaction only";
                 }
                 return "Unknown error";
             }
@@ -642,28 +651,164 @@ namespace psql_orm {
     };
 }
 
-// #include "storage.hpp"
+// #include "transactions/transaction_options.hpp"
 
-#include <cstdint>  //  std::int64_t
-#include <functional>  //  std::invoke
-#include <iterator>  //  std::make_move_iterator
-#include <map>  //  std::map
-#include <optional>  //  std::optional, std::nullopt
-#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
-#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
-                        //  std::is_member_object_pointer, std::is_integral
-#include <vector>   //  std::vector
-#include <string>   //  std::string, std::to_string
-#include <string_view>  //  std::string_view
+#include <optional>  //  std::optional
+#include <string>  //  std::string
+#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::decay_t
+
+namespace psql_orm {
+
+    /**
+     *  `ISOLATION LEVEL` of a transaction. PostgreSQL accepts read_uncommitted and runs it as read_committed.
+     */
+    enum class isolation {
+        read_uncommitted,
+        read_committed,
+        repeatable_read,
+        serializable,
+    };
+
+    /**
+     *  `READ WRITE` or `READ ONLY`.
+     */
+    enum class access {
+        read_write,
+        read_only,
+    };
+
+    namespace internal {
+        struct deferrable_t {
+            bool value = true;
+        };
+    }
+
+    /**
+     *  `DEFERRABLE`, or `NOT DEFERRABLE` with false: a serializable read only deferrable transaction waits for a
+     *  snapshot that cannot fail with a serialization failure.
+     */
+    inline internal::deferrable_t deferrable(bool value = true) {
+        return {value};
+    }
+
+    namespace internal {
+        template<class T>
+        struct is_transaction_option : std::false_type {};
+
+        template<>
+        struct is_transaction_option<isolation> : std::true_type {};
+
+        template<>
+        struct is_transaction_option<access> : std::true_type {};
+
+        template<>
+        struct is_transaction_option<deferrable_t> : std::true_type {};
+
+        /**
+         *  What the arguments before the function of transaction(...) are: how many of each option there are.
+         */
+        template<class ...Os>
+        struct transaction_options_check {
+            static constexpr bool all_options = true;
+            static constexpr int isolations = 0;
+            static constexpr int accesses = 0;
+            static constexpr int deferrables = 0;
+        };
+
+        template<class O, class ...Os>
+        struct transaction_options_check<O, Os...> {
+            using rest = transaction_options_check<Os...>;
+
+            static constexpr bool all_options = is_transaction_option<O>::value && rest::all_options;
+            static constexpr int isolations = int(std::is_same<O, isolation>::value) + rest::isolations;
+            static constexpr int accesses = int(std::is_same<O, access>::value) + rest::accesses;
+            static constexpr int deferrables = int(std::is_same<O, deferrable_t>::value) + rest::deferrables;
+        };
+
+        /**
+         *  The modes of `BEGIN`; an empty one is the default of the server (default_transaction_isolation and the
+         *  other settings of the session).
+         */
+        struct transaction_options {
+            std::optional<isolation> isolationLevel;
+            std::optional<access> accessMode;
+            std::optional<bool> deferrable;
+
+            bool empty() const {
+                return !this->isolationLevel && !this->accessMode && !this->deferrable;
+            }
+
+            void set(isolation value) {
+                this->isolationLevel = value;
+            }
+
+            void set(access value) {
+                this->accessMode = value;
+            }
+
+            void set(deferrable_t value) {
+                this->deferrable = value.value;
+            }
+        };
+
+        template<class ...Os>
+        transaction_options make_transaction_options(const Os &...options) {
+            using check = transaction_options_check<std::decay_t<Os>...>;
+            static_assert(check::all_options,
+                          "a transaction takes isolation::..., access::... and deferrable(), then the function");
+            static_assert(check::isolations <= 1 && check::accesses <= 1 && check::deferrables <= 1,
+                          "one isolation::..., one access::... and one deferrable() at most");
+            transaction_options result;
+            (result.set(options), ...);
+            return result;
+        }
+
+        inline const char *isolation_sql(isolation value) {
+            switch (value) {
+                case isolation::read_uncommitted:
+                    return "READ UNCOMMITTED";
+                case isolation::read_committed:
+                    return "READ COMMITTED";
+                case isolation::repeatable_read:
+                    return "REPEATABLE READ";
+                case isolation::serializable:
+                    return "SERIALIZABLE";
+            }
+            return "";
+        }
+
+        /**
+         *  `BEGIN`, or `BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE` with the modes given, always in
+         *  this order.
+         */
+        inline std::string begin_sql(const transaction_options &options) {
+            std::string result = "BEGIN";
+            const char *separator = " ";
+            if (options.isolationLevel) {
+                result += separator;
+                result += "ISOLATION LEVEL ";
+                result += isolation_sql(*options.isolationLevel);
+                separator = ", ";
+            }
+            if (options.accessMode) {
+                result += separator;
+                result += *options.accessMode == access::read_only ? "READ ONLY" : "READ WRITE";
+                separator = ", ";
+            }
+            if (options.deferrable) {
+                result += separator;
+                result += *options.deferrable ? "DEFERRABLE" : "NOT DEFERRABLE";
+            }
+            return result;
+        }
+    }
+}
+
+// #include "transactions/transaction_guard.hpp"
+
+#include <string>  //  std::string
 #include <system_error>  //  std::system_error
-#include <utility>  //  std::index_sequence, std::make_index_sequence
-
-
-// #include "storage_base.hpp"
-
-#include <functional>  //  std::function
-#include <string>
-#include <utility>  //  std::move
+#include <utility>  //  std::move, std::exchange
 
 
 // #include "connection/connection_holder.hpp"
@@ -1084,6 +1229,179 @@ namespace psql_orm {
     }
 }
 
+// #include "statement_serializer/quote_identifier.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
+         *  identifier psql_orm writes goes through it.
+         */
+        inline std::string quote_identifier(std::string_view identifier) {
+            std::string result;
+            result.reserve(identifier.size() + 2);
+            result.push_back('"');
+            for (const char character : identifier) {
+                if (character == '"') {
+                    result.push_back('"');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Ends what was begun on the connection: a transaction (`COMMIT` / `ROLLBACK`) or, with a savepoint name,
+         *  a savepoint (`RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT`, so that a rolled
+         *  back savepoint does not stay on the stack of the transaction).
+         *
+         *  A transaction aborted by an error the server reported is never committed: PostgreSQL answers `COMMIT`
+         *  of such a transaction by rolling it back without an error. commit() rolls it back and throws
+         *  std::system_error(orm_error_code::transaction_aborted) instead.
+         */
+        inline void end_transaction(const connection_holder &connection, const std::string &savepointName,
+                                    bool commit) {
+            const executor queries = connection.get_executor();
+            const std::string savepoint = savepointName.empty() ? std::string() : quote_identifier(savepointName);
+            const PGTransactionStatusType status = connection.api().PQtransactionStatus(connection.get());
+            auto rollbackSavepoint = [&queries, &savepoint] {
+                queries.execute("ROLLBACK TO SAVEPOINT " + savepoint, PGRES_COMMAND_OK);
+                queries.execute("RELEASE SAVEPOINT " + savepoint, PGRES_COMMAND_OK);
+            };
+            if (commit && status != PQTRANS_INERROR) {
+                if (savepoint.empty()) {
+                    //  a failed COMMIT ends the transaction on the server: there is nothing left to roll back
+                    queries.execute("COMMIT", PGRES_COMMAND_OK);
+                    return;
+                }
+                try {
+                    queries.execute("RELEASE SAVEPOINT " + savepoint, PGRES_COMMAND_OK);
+                } catch (const pg_error &) {
+                    rollbackSavepoint();
+                    throw;
+                }
+                return;
+            }
+            if (savepoint.empty()) {
+                if (status != PQTRANS_IDLE) {
+                    queries.execute("ROLLBACK", PGRES_COMMAND_OK);
+                }
+            } else {
+                rollbackSavepoint();
+            }
+            if (commit) {
+                throw std::system_error(make_error_code(orm_error_code::transaction_aborted));
+            }
+        }
+
+        /**
+         *  A transaction (or a savepoint, in a transaction already open) begun by storage.transaction_guard():
+         *  commit() commits it, rollback() rolls it back, and the destructor rolls it back if neither was called.
+         *  An error of the rollback in the destructor is not thrown: the destructor runs while an exception
+         *  unwinds the stack, and a transaction the server could not roll back ends with the connection anyway.
+         *
+         *  The guard refers to the storage and must not outlive it; it is movable, not copyable.
+         */
+        class transaction_guard_t {
+        public:
+            transaction_guard_t(const connection_holder &connection, std::string savepointName) :
+                connection(&connection), savepointName(std::move(savepointName)) {}
+
+            transaction_guard_t(transaction_guard_t &&other) noexcept :
+                connection(other.connection), savepointName(std::move(other.savepointName)),
+                active(std::exchange(other.active, false)) {}
+
+            transaction_guard_t(const transaction_guard_t &) = delete;
+            transaction_guard_t &operator=(const transaction_guard_t &) = delete;
+            transaction_guard_t &operator=(transaction_guard_t &&) = delete;
+
+            ~transaction_guard_t() {
+                if (this->active) {
+                    this->active = false;
+                    try {
+                        end_transaction(*this->connection, this->savepointName, false);
+                    } catch (...) {
+                    }
+                }
+            }
+
+            /**
+             *  `COMMIT`, or `RELEASE SAVEPOINT` for a savepoint. If the server fails it (a deferred constraint, a
+             *  serialization failure), pg_error is thrown and the transaction (the savepoint) is rolled back. Either
+             *  way the guard is done after it, as after rollback().
+             */
+            void commit() {
+                this->finish(true);
+            }
+
+            /**
+             *  `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` for a savepoint.
+             */
+            void rollback() {
+                this->finish(false);
+            }
+
+            /**
+             *  Neither commit() nor rollback() has been called yet.
+             */
+            bool is_active() const noexcept {
+                return this->active;
+            }
+
+        private:
+            void finish(bool commit) {
+                if (!this->active) {
+                    throw std::system_error(make_error_code(orm_error_code::transaction_finished));
+                }
+                this->active = false;
+                end_transaction(*this->connection, this->savepointName, commit);
+            }
+
+            const connection_holder *connection = nullptr;
+            std::string savepointName;
+            bool active = true;
+        };
+    }
+}
+
+// #include "storage.hpp"
+
+#include <cstdint>  //  std::int64_t
+#include <functional>  //  std::invoke
+#include <iterator>  //  std::make_move_iterator
+#include <map>  //  std::map
+#include <optional>  //  std::optional, std::nullopt
+#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
+#include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
+                        //  std::is_member_object_pointer, std::is_integral
+#include <vector>   //  std::vector
+#include <string>   //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::index_sequence, std::make_index_sequence
+
+
+// #include "storage_base.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <functional>  //  std::function
+#include <string>
+#include <system_error>  //  std::system_error
+#include <tuple>  //  std::forward_as_tuple, std::get
+#include <type_traits>  //  std::is_same
+#include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
+
+
 namespace psql_orm {
     namespace internal {
         struct storage_base {
@@ -1128,8 +1446,83 @@ namespace psql_orm {
              */
             void set_config(const std::string &name, const std::string &value);
             
-            void begin();
-            void end();
+            /**
+             *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
+             *  returns false or throws (the exception is rethrown). Returns what the function returned.
+             *
+             *      storage.transaction([&] {
+             *          storage.insert(user);
+             *          return true;
+             *      });
+             *      storage.transaction(isolation::serializable, access::read_only, deferrable(), [&] { ... });
+             *
+             *  The options before the function are the modes of `BEGIN`, in any order, each at most once. In a
+             *  transaction already open, transaction(...) runs in a savepoint of it instead of `BEGIN` (which the
+             *  server would only warn about): false or an exception rolls back what the function did, true keeps it
+             *  for the outer transaction to commit. A nested transaction cannot have options of its own:
+             *  std::system_error(orm_error_code::nested_transaction_options).
+             *
+             *  A transaction aborted by an error the function caught is not committed:
+             *  std::system_error(orm_error_code::transaction_aborted) after the rollback. Serialization failures are
+             *  not retried, since a retry runs the function again; `pg_error::is_serialization_failure()` makes the
+             *  loop one line.
+             */
+            template<class ...Args>
+            bool transaction(Args &&...args) {
+                static_assert(sizeof...(Args) >= 1, "transaction takes a function, after the options if any");
+                return this->transaction_from(std::forward_as_tuple(std::forward<Args>(args)...),
+                                              std::make_index_sequence<sizeof...(Args) - 1>{});
+            }
+            
+            /**
+             *  Begins a transaction (a savepoint, in a transaction already open) with the options of transaction(...)
+             *  and returns its guard: `guard.commit()` commits it, the destructor of the guard rolls it back.
+             */
+            template<class ...Os>
+            transaction_guard_t transaction_guard(const Os &...options) {
+                const transaction_options transactionOptions = make_transaction_options(options...);
+                const executor queries = this->get_executor();
+                if (this->transaction_status() == PQTRANS_IDLE) {
+                    queries.execute(begin_sql(transactionOptions), PGRES_COMMAND_OK);
+                    return {this->connection, std::string()};
+                }
+                if (!transactionOptions.empty()) {
+                    throw std::system_error(make_error_code(orm_error_code::nested_transaction_options));
+                }
+                queries.execute("SAVEPOINT " + quote_identifier(nested_transaction_savepoint), PGRES_COMMAND_OK);
+                return {this->connection, nested_transaction_savepoint};
+            }
+            
+            /**
+             *  Runs `function` in `SAVEPOINT "name"` of the transaction open: `RELEASE SAVEPOINT` if it returns true,
+             *  `ROLLBACK TO SAVEPOINT` (and `RELEASE SAVEPOINT`) if it returns false or throws. The rest of the
+             *  transaction is kept either way. Outside a transaction the server refuses a savepoint: pg_error with
+             *  sqlstate::no_active_sql_transaction.
+             */
+            template<class F>
+            bool savepoint(const std::string &name, F &&function) {
+                this->get_executor().execute("SAVEPOINT " + quote_identifier(name), PGRES_COMMAND_OK);
+                return run_transaction(transaction_guard_t(this->connection, name), function);
+            }
+            
+            /**
+             *  `BEGIN` with the options of transaction(...), for a transaction ended by commit() or rollback().
+             */
+            template<class ...Os>
+            void begin_transaction(const Os &...options) {
+                this->get_executor().execute(begin_sql(make_transaction_options(options...)), PGRES_COMMAND_OK);
+            }
+            
+            /**
+             *  `COMMIT`. A transaction aborted by an error is rolled back instead and
+             *  std::system_error(orm_error_code::transaction_aborted) is thrown.
+             */
+            void commit();
+            
+            /**
+             *  `ROLLBACK`.
+             */
+            void rollback();
             
         protected:
             const libpq_api &libpqApi() const {
@@ -1147,6 +1540,27 @@ namespace psql_orm {
              *  Calls on_open; if it throws, the connection is closed, so the next use connects and calls it again.
              */
             void notify_open();
+            
+            template<class Tuple, std::size_t ...Is>
+            bool transaction_from(Tuple &&args, std::index_sequence<Is...>) {
+                return run_transaction(this->transaction_guard(std::get<Is>(args)...),
+                                       std::get<sizeof...(Is)>(args));
+            }
+            
+            template<class F>
+            static bool run_transaction(transaction_guard_t guard, F &function) {
+                static_assert(std::is_same<decltype(function()), bool>::value,
+                              "the function of a transaction returns bool: true commits, false rolls back");
+                const bool committed = function();
+                if (committed) {
+                    guard.commit();
+                } else {
+                    guard.rollback();
+                }
+                return committed;
+            }
+            
+            static constexpr const char *nested_transaction_savepoint = "psql_orm_transaction";
             
             connection_holder connection;
         };
@@ -1200,12 +1614,13 @@ namespace psql_orm {
             this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
         }
     
-        inline void storage_base::begin() {
-            this->get_executor().execute("BEGIN", PGRES_COMMAND_OK);
+        inline void storage_base::commit() {
+            this->open_connection();
+            end_transaction(this->connection, std::string(), true);
         }
     
-        inline void storage_base::end() {
-            this->get_executor().execute("END", PGRES_COMMAND_OK);
+        inline void storage_base::rollback() {
+            this->get_executor().execute("ROLLBACK", PGRES_COMMAND_OK);
         }
 
         inline executor storage_base::get_executor() {
@@ -3294,34 +3709,6 @@ namespace psql_orm {
      */
     inline auto now() {
         return internal::make_function_call("now");
-    }
-}
-
-// #include "statement_serializer/quote_identifier.hpp"
-
-#include <string>  //  std::string
-#include <string_view>  //  std::string_view
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
-         *  identifier psql_orm writes goes through it.
-         */
-        inline std::string quote_identifier(std::string_view identifier) {
-            std::string result;
-            result.reserve(identifier.size() + 2);
-            result.push_back('"');
-            for (const char character : identifier) {
-                if (character == '"') {
-                    result.push_back('"');
-                }
-                result.push_back(character);
-            }
-            result.push_back('"');
-            return result;
-        }
     }
 }
 

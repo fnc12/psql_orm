@@ -24,6 +24,9 @@ struct LibpqFake {
         //  PQexec returns nullptr
         bool noResult = false;
         
+        //  PQtransactionStatus after this reply, as the server reports it: PQTRANS_INTRANS after BEGIN
+        std::optional<PGTransactionStatusType> transactionStatus;
+        
         //  a result with rows: the OID of every column and the binary values, std::nullopt for NULL
         std::vector<Oid> columnTypes;
         std::vector<std::vector<std::optional<std::string>>> rows;

@@ -103,6 +103,9 @@ PGresult *LibpqFake::takeReply() {
     if (currentReply.losesConnection) {
         status = CONNECTION_BAD;
     }
+    if (currentReply.transactionStatus) {
+        transactionStatus = *currentReply.transactionStatus;
+    }
     if (currentReply.noResult) {
         return nullptr;
     }

@@ -6,6 +6,8 @@
 #include "errors/connection_error.hpp"
 #include "connection/connection_params.hpp"
 #include "types/type_traits.hpp"
+#include "transactions/transaction_options.hpp"
+#include "transactions/transaction_guard.hpp"
 #include "storage.hpp"
 #include "sync_schema/sync_schema_result.hpp"
 #include "schema/table.hpp"

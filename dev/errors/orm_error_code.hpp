@@ -19,6 +19,9 @@ namespace psql_orm {
         nul_in_string_literal,
         column_not_found,
         join_without_from,
+        transaction_aborted,
+        transaction_finished,
+        nested_transaction_options,
     };
 
     namespace internal {
@@ -46,6 +49,12 @@ namespace psql_orm {
                         return "Member pointer is not mapped to a column of any table";
                     case orm_error_code::join_without_from:
                         return "Join without a table in FROM: name it with from<T>()";
+                    case orm_error_code::transaction_aborted:
+                        return "Transaction was aborted by an earlier error and is rolled back, not committed";
+                    case orm_error_code::transaction_finished:
+                        return "Transaction of the guard is already committed or rolled back";
+                    case orm_error_code::nested_transaction_options:
+                        return "Isolation level, access mode and deferrable apply to the outermost transaction only";
                 }
                 return "Unknown error";
             }
