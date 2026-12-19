@@ -152,7 +152,8 @@ namespace psql_orm {
             void open_connection();
             
             /**
-             *  Calls on_open; if it throws, the connection is closed, so the next use connects and calls it again.
+             *  Calls on_open, then looks up the OIDs of the types without a fixed one that the storage declares; if
+             *  either throws, the connection is closed, so the next use connects and does both again.
              */
             void notify_open();
             
@@ -251,11 +252,11 @@ namespace psql_orm {
         }
 
         inline void storage_base::notify_open() {
-            if (!this->on_open) {
-                return;
-            }
             try {
-                this->on_open(this->connection.get());
+                if (this->on_open) {
+                    this->on_open(this->connection.get());
+                }
+                this->connection.look_up_types();
             } catch (...) {
                 this->connection.close();
                 throw;

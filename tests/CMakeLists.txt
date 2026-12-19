@@ -45,6 +45,7 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/conditions_integration.cpp
         storage_tests/conditions_mock.cpp
         storage_tests/crud.cpp
+        storage_tests/named_types_mock.cpp
         storage_tests/non_crud.cpp
         storage_tests/prepared_integration.cpp
         storage_tests/prepared_mock.cpp
@@ -61,6 +62,7 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/writes_integration.cpp
         storage_tests/writes_mock.cpp
         sync_schema/declare_table_tests.cpp
+        sync_schema/enum_plan_tests.cpp
         sync_schema/table_plan_tests.cpp
         table_traits_tests.cpp
         tests_common.cpp
@@ -109,4 +111,6 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_isolations "one isolation::.*, one access::.*and one deferrable.* at most")
     psql_orm_compile_fail(get_beyond_values "get<N>.statement.: N must be less than the number of values of the statement")
     psql_orm_compile_fail(prepared_remove_all_with_limit "remove_all takes where.*: DELETE of PostgreSQL has no ORDER BY")
+    psql_orm_compile_fail(array_of_arrays "arrays of arrays are not supported: a std::vector of std::vector")
+    psql_orm_compile_fail(enum_without_make_enum "a column of an enum type needs make_enum<E>.name, labels.")
 endif()

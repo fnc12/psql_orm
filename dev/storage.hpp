@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>  //  std::find
+#include <cstddef>  //  std::byte, std::size_t
 #include <cstdint>  //  std::int64_t
 #include <functional>  //  std::invoke
 #include <iterator>  //  std::make_move_iterator
@@ -22,6 +24,7 @@
 #include "tuple_helper.hpp"
 #include "column_traits.hpp"
 #include "schema/constraints.hpp"
+#include "schema/enum.hpp"
 #include "statements/on_conflict.hpp"
 #include "statements/returning.hpp"
 #include "statements/conditions.hpp"
@@ -37,6 +40,7 @@
 #include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "sync_schema/declare_table.hpp"
+#include "sync_schema/enum_plan.hpp"
 #include "sync_schema/sync_schema_result.hpp"
 #include "sync_schema/table_description.hpp"
 #include "sync_schema/table_plan.hpp"
@@ -70,17 +74,118 @@ namespace psql_orm {
         struct last_is_returning<A, Args...>
             : std::conditional_t<sizeof...(Args) == 0, is_returning<A>, last_is_returning<Args...>> {};
         
+        template<class T>
+        struct is_storage_table : std::negation<is_enum_declaration<T>> {};
+        
+        template<template<class> class Predicate, class T>
+        auto select_element(T &element) {
+            if constexpr (Predicate<T>::value) {
+                return std::make_tuple(std::move(element));
+            } else {
+                return std::tuple<>();
+            }
+        }
+        
+        /**
+         *  The elements of make_storage for which Predicate holds, in their order, moved out of `elements`.
+         */
+        template<template<class> class Predicate, class ...Ts, std::size_t ...Is>
+        auto select_elements(std::tuple<Ts...> &elements, std::index_sequence<Is...>) {
+            return std::tuple_cat(select_element<Predicate>(std::get<Is>(elements))...);
+        }
+        
+        template<template<class> class Predicate, class ...Ts>
+        auto select_elements(std::tuple<Ts...> &elements) {
+            return select_elements<Predicate>(elements, std::make_index_sequence<sizeof...(Ts)>{});
+        }
+        
+        /**
+         *  A column of type V (or of arrays of V) is allowed by the enums of the storage: V is not an enum of
+         *  make_enum, or the storage declares it.
+         */
+        template<class V, class Enums, class SFINAE = void>
+        struct enum_declared_in : std::true_type {};
+        
+        template<class E, class Enums>
+        struct enum_declared_in<E, Enums, std::enable_if_t<is_declared_enum<E>::value>>
+            : tuple_contains<enum_t<E>, Enums> {};
+        
+        template<class T, class Enums>
+        struct enum_declared_in<std::vector<T>, Enums, std::enable_if_t<!std::is_same<T, std::byte>::value>>
+            : enum_declared_in<typename nullable_traits<T>::value_type, Enums> {};
+        
+        template<class Enums, class Element>
+        struct element_enums_declared : std::true_type {};
+        
+        template<class Enums, class M, class ...Opts>
+        struct element_enums_declared<Enums, column_t<M, Opts...>>
+            : enum_declared_in<typename nullable_traits<typename column_t<M, Opts...>::field_type>::value_type,
+                               Enums> {};
+        
+        template<class Enums, class Table>
+        struct table_enums_declared : std::true_type {};
+        
+        template<class Enums, class O, class ...Es>
+        struct table_enums_declared<Enums, table_t<O, Es...>>
+            : std::conjunction<element_enums_declared<Enums, Es>...> {};
+        
+        template<class Enums, class Tables>
+        struct tables_enums_declared;
+        
+        template<class Enums, class ...Tables>
+        struct tables_enums_declared<Enums, std::tuple<Tables...>>
+            : std::conjunction<table_enums_declared<Enums, Tables>...> {};
+        
+        inline void add_type_name(std::vector<std::string> &names, std::string name) {
+            if (std::find(names.begin(), names.end(), name) == names.end()) {
+                names.push_back(std::move(name));
+            }
+        }
+        
+        /**
+         *  The names of the types without a fixed OID that a value of V needs: V itself, the element of an array.
+         */
+        template<class V>
+        void add_type_names(std::vector<std::string> &names) {
+            using traits = type_traits<V>;
+            using element_traits = typename element_traits_of<traits>::type;
+            if constexpr (traits::oid == 0) {
+                add_type_name(names, std::string(std::string_view(traits::sql_type_name)));
+            }
+            if constexpr (!std::is_void<element_traits>::value) {
+                if constexpr (element_traits::oid == 0) {
+                    add_type_name(names, std::string(std::string_view(element_traits::sql_type_name)));
+                }
+            }
+        }
+        
+        /**
+         *  The tables and the enums (make_enum) of a storage, in any order among the arguments of make_storage.
+         */
         template<class ...Ts>
         struct storage_t : storage_base {
-            using tables_type = std::tuple<Ts...>;
+            using elements_type = std::tuple<Ts...>;
+            using tables_type = decltype(select_elements<is_storage_table>(std::declval<elements_type &>()));
+            using enums_type = decltype(select_elements<is_enum_declaration>(std::declval<elements_type &>()));
+            
+            static_assert(tables_enums_declared<enums_type, tables_type>::value,
+                          "a column of an enum type needs make_enum<E>(name, labels) among the arguments of "
+                          "make_storage");
             
             tables_type tables;
+            enums_type enums;
             
-            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionString), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), enums(select_elements<is_enum_declaration>(elements)) {
+                this->declare_type_names();
+            }
             
-            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(connection_params connectionParams, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), enums(select_elements<is_enum_declaration>(elements)) {
+                this->declare_type_names();
+            }
             
             /**
              *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
@@ -888,13 +993,49 @@ namespace psql_orm {
                 return result;
             }
             
+            /**
+             *  The types without a fixed OID that the storage needs, for the connection to look up when it opens:
+             *  those of the columns and the enums with their arrays.
+             */
+            void declare_type_names() {
+                std::vector<std::string> names;
+                iterate_tuple(this->tables, [&names](auto &table) {
+                    table.for_each_column([&names](auto &column) {
+                        using field_type = typename std::decay_t<decltype(column)>::field_type;
+                        add_type_names<typename nullable_traits<field_type>::value_type>(names);
+                    });
+                });
+                iterate_tuple(this->enums, [&names](auto &declaration) {
+                    using E = typename std::decay_t<decltype(declaration)>::enum_type;
+                    add_type_names<E>(names);
+                    add_type_names<std::vector<E>>(names);
+                });
+                this->connection.link()->type_names = std::move(names);
+            }
+            
+            /**
+             *  Creates the enums of the storage that the database does not have and adds the labels they miss,
+             *  before the tables, which may use them.
+             */
+            void sync_enums(const executor &queries) {
+                iterate_tuple(this->enums, [&queries](auto &declaration) {
+                    const std::string quotedName = quote_identifier(declaration.name);
+                    std::vector<std::string> labels;
+                    for (const auto &label: declaration.labels) {
+                        labels.push_back(label.second);
+                    }
+                    execute_all(queries, plan_enum(quotedName, labels, describe_enum(queries, quotedName)));
+                });
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
+                std::map<std::string, sync_schema_result> results;
                 try {
+                    this->sync_enums(queries);
                     std::vector<table_plan> plans;
-                    std::map<std::string, sync_schema_result> results;
                     iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
                         const std::string quotedName = quote_identifier(table.name);
@@ -927,7 +1068,6 @@ namespace psql_orm {
                     } else {
                         rollback_sync(queries, inTransaction);
                     }
-                    return results;
                 } catch (...) {
                     try {
                         rollback_sync(queries, inTransaction);
@@ -936,6 +1076,15 @@ namespace psql_orm {
                     }
                     throw;
                 }
+                //  the enums created have OIDs now
+                if (apply && !enums_empty()) {
+                    this->connection.look_up_types();
+                }
+                return results;
+            }
+            
+            static constexpr bool enums_empty() {
+                return std::tuple_size<enums_type>::value == 0;
             }
             
             static void rollback_sync(const executor &queries, bool inTransaction) {
