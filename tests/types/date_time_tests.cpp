@@ -158,15 +158,15 @@ TEST_CASE("date: std::chrono::year_month_day and sys_days of C++20") {
                            isError(orm_error_code::invalid_date,
                                    "-infinity has no calendar date: Not a date PostgreSQL keeps"));
     REQUIRE(year_month_day(date(32767, 12, 31)) == year_month_day(year(32767), month(12), day(31)));
-    REQUIRE(year_month_day(date(-32767, 1, 1)) == year_month_day(year(-32767), month(1), day(1)));
+    REQUIRE(year_month_day(date(-4713, 11, 24)) == year_month_day(year(-4713), month(11), day(24)));
     REQUIRE_THROWS_MATCHES(year_month_day(date(32768, 1, 1)),
                            std::system_error,
                            isError(orm_error_code::invalid_date,
                                    "32768-01-01 is out of the range of std::chrono::year: Not a date PostgreSQL keeps"));
-    REQUIRE_THROWS_MATCHES(year_month_day(date(-32768, 12, 31)),
+    REQUIRE_THROWS_MATCHES(year_month_day(date(5874897, 12, 31)),
                            std::system_error,
                            isError(orm_error_code::invalid_date,
-                                   "32769-12-31 BC is out of the range of std::chrono::year: Not a date PostgreSQL keeps"));
+                                   "5874897-12-31 is out of the range of std::chrono::year: Not a date PostgreSQL keeps"));
     REQUIRE(sys_days(date(32768, 1, 1)) == sys_days(year_month_day(year(32767), month(12), day(31))) + days(1));
 }
 #endif
