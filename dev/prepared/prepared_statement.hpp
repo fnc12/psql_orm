@@ -123,7 +123,7 @@ namespace psql_orm {
     auto &get(internal::prepared_statement_t<S> &statement) {
         using values_type = decltype(internal::bound_values_of(statement.expression));
         static_assert(N >= 0 && std::size_t(N) < std::tuple_size<values_type>::value,
-                      "get<N>(statement): N is less than the number of values of the statement");
+                      "get<N>(statement): N must be less than the number of values of the statement");
         return std::get<std::size_t(N)>(internal::bound_values_of(statement.expression));
     }
 
