@@ -448,7 +448,9 @@ TEST_CASE("iterate: a prepared statement destroyed during an iteration is closed
                                           executed(usersSql)});
 }
 
-TEST_CASE("iterate: the storage destroyed during an iteration, connection_error from the increment") {
+//  single-row mode: every increment fetches and sees the closed connection. In chunked rows mode an increment inside
+//  the chunk read already does not fetch, and the iterator must not outlive the storage (README)
+TEST_CASE("iterate: the storage destroyed during an iteration, connection_error from the increment that fetches") {
     LibpqFake::reset();
     std::optional<decltype(makeIterateStorage())> storage;
     storage.emplace(makeIterateStorage());
