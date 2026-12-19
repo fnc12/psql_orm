@@ -41,6 +41,7 @@ if(PSQL_ORM_BUILD_TESTS)
         statement_serializer/sql_literal_tests.cpp
         storage_tests/begin_end.cpp
         storage_tests/composite_key.cpp
+        storage_tests/conditions_mock.cpp
         storage_tests/crud.cpp
         storage_tests/non_crud.cpp
         storage_tests/result_types_mock.cpp
@@ -83,4 +84,9 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(do_update_without_target "ON CONFLICT DO UPDATE needs a target")
     psql_orm_compile_fail(upsert_without_action "upsert needs on_conflict.*do_nothing.*or on_conflict.*do_update")
     psql_orm_compile_fail(returning_other_table "returning.*names columns of the written table")
+    psql_orm_compile_fail(remove_all_with_limit "DELETE of PostgreSQL has no ORDER BY, LIMIT or OFFSET")
+    psql_orm_compile_fail(update_all_with_order_by "UPDATE of PostgreSQL has no ORDER BY, LIMIT or OFFSET")
+    psql_orm_compile_fail(two_wheres "one where.*: join the conditions with && or")
+    psql_orm_compile_fail(limit_and_offset "one offset.*: alone or in limit.count, offset.n.., not both")
+    psql_orm_compile_fail(get_all_not_a_condition "a condition is expected: where")
 endif()

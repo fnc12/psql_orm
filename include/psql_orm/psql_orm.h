@@ -645,12 +645,13 @@ namespace psql_orm {
 #include <iterator>  //  std::make_move_iterator
 #include <map>  //  std::map
 #include <optional>  //  std::optional, std::nullopt
-#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple
+#include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
 #include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
+#include <utility>  //  std::index_sequence, std::make_index_sequence
 
 
 // #include "storage_base.hpp"
@@ -2048,6 +2049,909 @@ namespace psql_orm {
     }
 }
 
+// #include "statements/conditions.hpp"
+
+#include <cstdint>  //  std::int64_t
+#include <optional>  //  std::optional
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `WHERE condition`.
+         */
+        template<class E>
+        struct where_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        /**
+         *  `ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST]`; an empty direction or nulls order is left
+         *  to the server: ascending, NULL after every value when ascending and before when descending.
+         */
+        template<class E>
+        struct order_by_t {
+            using expression_type = E;
+
+            explicit order_by_t(E expression) : expression(std::move(expression)) {}
+
+            order_by_t asc() const {
+                order_by_t result = *this;
+                result.direction = "ASC";
+                return result;
+            }
+
+            order_by_t desc() const {
+                order_by_t result = *this;
+                result.direction = "DESC";
+                return result;
+            }
+
+            order_by_t nulls_first() const {
+                order_by_t result = *this;
+                result.nulls = "NULLS FIRST";
+                return result;
+            }
+
+            order_by_t nulls_last() const {
+                order_by_t result = *this;
+                result.nulls = "NULLS LAST";
+                return result;
+            }
+
+            E expression;
+            std::string_view direction;
+            std::string_view nulls;
+        };
+
+        template<class T>
+        struct is_order_by : std::false_type {};
+
+        template<class E>
+        struct is_order_by<order_by_t<E>> : std::true_type {};
+
+        /**
+         *  `ORDER BY a, b DESC`: the terms in the order they are written.
+         */
+        template<class ...Os>
+        struct multi_order_by_t {
+            using terms_type = std::tuple<Os...>;
+
+            terms_type terms;
+        };
+
+        struct offset_t {
+            std::int64_t count;
+        };
+
+        /**
+         *  `LIMIT $n [OFFSET $m]`: both numbers are parameters, as every value of a query (D7).
+         */
+        struct limit_t {
+            std::int64_t count;
+            std::optional<std::int64_t> offset;
+        };
+
+        /**
+         *  What a condition of get_all, remove_all and update_all is; each clause is taken once.
+         */
+        template<class T>
+        struct condition_traits {
+            static constexpr bool is_condition = false;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+        };
+
+        struct condition_traits_base {
+            static constexpr bool is_condition = true;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+        };
+
+        template<class E>
+        struct condition_traits<where_t<E>> : condition_traits_base {
+            static constexpr int wheres = 1;
+        };
+
+        template<class E>
+        struct condition_traits<order_by_t<E>> : condition_traits_base {
+            static constexpr int orders = 1;
+        };
+
+        template<class ...Os>
+        struct condition_traits<multi_order_by_t<Os...>> : condition_traits_base {
+            static constexpr int orders = 1;
+        };
+
+        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
+        template<>
+        struct condition_traits<limit_t> : condition_traits_base {
+            static constexpr int limits = 1;
+            static constexpr int offsets = 1;
+        };
+
+        template<>
+        struct condition_traits<offset_t> : condition_traits_base {
+            static constexpr int offsets = 1;
+        };
+
+        /**
+         *  The sums of condition_traits over the arguments (recursion, not a fold: Visual Studio 2017 takes no
+         *  fold expression in the initializer of a static member).
+         */
+        template<class ...Cs>
+        struct conditions_check {
+            static constexpr bool all_conditions = true;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+            static constexpr bool where_only = true;
+        };
+
+        template<class C, class ...Cs>
+        struct conditions_check<C, Cs...> {
+            using rest = conditions_check<Cs...>;
+            using traits = condition_traits<C>;
+
+            static constexpr bool all_conditions = traits::is_condition && rest::all_conditions;
+            static constexpr int wheres = traits::wheres + rest::wheres;
+            static constexpr int orders = traits::orders + rest::orders;
+            static constexpr int limits = traits::limits + rest::limits;
+            static constexpr int offsets = traits::offsets + rest::offsets;
+            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
+        };
+    }
+
+    /**
+     *  The condition of a query: `where(c(&User::age) >= 18 && c(&User::email).ilike("%@example.com"))`.
+     */
+    template<class E>
+    internal::where_t<internal::operand_t<E>> where(E expression) {
+        return {internal::make_operand(std::move(expression))};
+    }
+
+    /**
+     *  `order_by(&User::name)`, `order_by(c(&User::visits) * 2).desc().nulls_last()`.
+     */
+    template<class E>
+    internal::order_by_t<internal::operand_t<E>> order_by(E expression) {
+        return internal::order_by_t<internal::operand_t<E>>(internal::make_operand(std::move(expression)));
+    }
+
+    /**
+     *  Several terms of ORDER BY: `multi_order_by(order_by(&User::name), order_by(&User::id).desc())`.
+     */
+    template<class O, class ...Os>
+    internal::multi_order_by_t<O, Os...> multi_order_by(O term, Os ...terms) {
+        static_assert(std::conjunction<internal::is_order_by<O>, internal::is_order_by<Os>...>::value,
+                      "multi_order_by(...) takes order_by(...) terms");
+        return {{std::move(term), std::move(terms)...}};
+    }
+
+    /**
+     *  `OFFSET $n`: rows skipped before the first returned one; alone or in limit(count, offset(n)).
+     */
+    inline internal::offset_t offset(std::int64_t count) {
+        return {count};
+    }
+
+    /**
+     *  `LIMIT $n`: at most this many rows; `limit(20, offset(40))` is the third page of twenty.
+     */
+    inline internal::limit_t limit(std::int64_t count) {
+        return {count, std::nullopt};
+    }
+
+    inline internal::limit_t limit(std::int64_t count, internal::offset_t skipped) {
+        return {count, skipped.count};
+    }
+}
+
+// #include "statement_serializer/conditions.hpp"
+
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::decay_t, std::is_same
+
+
+// #include "statement_serializer/query_expression.hpp"
+
+#include <string>  //  std::string
+#include <type_traits>  //  std::is_same, std::decay_t
+
+
+// #include "expressions/operators.hpp"
+
+#include <initializer_list>  //  std::initializer_list
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::enable_if_t, std::decay_t
+#include <utility>  //  std::move
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `lhs sign rhs`: comparison, logical and arithmetic operators, LIKE, ILIKE, `~`, IS DISTINCT FROM.
+         */
+        template<class L, class R>
+        struct binary_operator_t : expression_tag, condition_methods<binary_operator_t<L, R>> {
+            binary_operator_t(L lhs, std::string_view sign, R rhs) :
+            lhs(std::move(lhs)), sign(sign), rhs(std::move(rhs)) {}
+
+            L lhs;
+            std::string_view sign;
+            R rhs;
+        };
+
+        /**
+         *  `sign operand`: NOT and the unary minus.
+         */
+        template<class E>
+        struct prefix_operator_t : expression_tag, condition_methods<prefix_operator_t<E>> {
+            prefix_operator_t(std::string_view sign, E operand) : sign(sign), operand(std::move(operand)) {}
+
+            std::string_view sign;
+            E operand;
+        };
+
+        /**
+         *  `operand sign`: IS NULL and IS NOT NULL.
+         */
+        template<class E>
+        struct postfix_operator_t : expression_tag {
+            postfix_operator_t(E operand, std::string_view sign) : operand(std::move(operand)), sign(sign) {}
+
+            E operand;
+            std::string_view sign;
+        };
+
+        /**
+         *  `operand [NOT] IN (v1, v2, ...)` over operands written in the code: constants, columns, expressions.
+         */
+        template<class E, class ...Vs>
+        struct in_t : expression_tag {
+            using values_type = std::tuple<Vs...>;
+
+            in_t(E operand, bool negated, Vs ...values) :
+            operand(std::move(operand)), negated(negated), values(std::move(values)...) {}
+
+            E operand;
+            bool negated;
+            values_type values;
+        };
+
+        /**
+         *  `operand [NOT] IN ($1, $2, ...)` over a list known at run time, one parameter per element. An empty list
+         *  is `FALSE` (`TRUE` for NOT IN), as PostgreSQL has no `IN ()`.
+         */
+        template<class E, class T>
+        struct in_values_t : expression_tag {
+            in_values_t(E operand, std::vector<T> values, bool negated) :
+            operand(std::move(operand)), values(std::move(values)), negated(negated) {}
+
+            E operand;
+            std::vector<T> values;
+            bool negated;
+        };
+
+        /**
+         *  `operand [NOT] BETWEEN low AND high`.
+         */
+        template<class E, class Low, class High>
+        struct between_t : expression_tag {
+            between_t(E operand, bool negated, Low low, High high) :
+            operand(std::move(operand)), negated(negated), low(std::move(low)), high(std::move(high)) {}
+
+            E operand;
+            bool negated;
+            Low low;
+            High high;
+        };
+
+        /**
+         *  At least one of the operands is a node of an expression; `c(&User::id) > 3` is, `&User::id > 3` is not.
+         */
+        template<class L, class R>
+        using enable_if_operands_t = std::enable_if_t<is_expression<std::decay_t<L>>::value ||
+                                                          is_expression<std::decay_t<R>>::value,
+                                                      bool>;
+
+        template<class L, class R>
+        binary_operator_t<operand_t<L>, operand_t<R>> make_binary_operator(L lhs, std::string_view sign, R rhs) {
+            return {make_operand(std::move(lhs)), sign, make_operand(std::move(rhs))};
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator==(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "=", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator!=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<>", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator<(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator<=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<=", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator>(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), ">", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator>=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), ">=", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator&&(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "AND", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator||(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "OR", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator+(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "+", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator-(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "-", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator*(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "*", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator/(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "/", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator%(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "%", std::move(rhs));
+        }
+
+        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
+        prefix_operator_t<E> operator!(E operand) {
+            return {"NOT", std::move(operand)};
+        }
+
+        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
+        prefix_operator_t<E> operator-(E operand) {
+            return {"-", std::move(operand)};
+        }
+    }
+
+    template<class T>
+    internal::postfix_operator_t<internal::operand_t<T>> is_null(T operand) {
+        return {internal::make_operand(std::move(operand)), "IS NULL"};
+    }
+
+    template<class T>
+    internal::postfix_operator_t<internal::operand_t<T>> is_not_null(T operand) {
+        return {internal::make_operand(std::move(operand)), "IS NOT NULL"};
+    }
+
+    template<class L, class R>
+    auto like(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "LIKE", std::move(pattern));
+    }
+
+    template<class L, class R>
+    auto not_like(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "NOT LIKE", std::move(pattern));
+    }
+
+    /**
+     *  `operand ILIKE pattern`: LIKE ignoring case.
+     */
+    template<class L, class R>
+    auto ilike(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "ILIKE", std::move(pattern));
+    }
+
+    template<class L, class R>
+    auto not_ilike(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "NOT ILIKE", std::move(pattern));
+    }
+
+    /**
+     *  `operand ~ pattern`: the POSIX regular expression matches somewhere in the text.
+     */
+    template<class L, class R>
+    auto regex_match(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "~", std::move(pattern));
+    }
+
+    /**
+     *  `operand ~* pattern`: regex_match ignoring case.
+     */
+    template<class L, class R>
+    auto iregex_match(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "~*", std::move(pattern));
+    }
+
+    /**
+     *  `lhs IS DISTINCT FROM rhs`: `<>` where NULL is a value like any other, never unknown.
+     */
+    template<class L, class R>
+    auto is_distinct_from(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "IS DISTINCT FROM", std::move(rhs));
+    }
+
+    template<class L, class R>
+    auto is_not_distinct_from(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "IS NOT DISTINCT FROM", std::move(rhs));
+    }
+
+    /**
+     *  `lhs || rhs`: concatenation of text; the operator || of C++ is OR.
+     */
+    template<class L, class R>
+    auto conc(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "||", std::move(rhs));
+    }
+
+    /**
+     *  `operand IN (...)`: `in(&User::id, std::vector<int64_t>{1, 2})` and `in(&User::id, {1, 2})` take a list
+     *  of constants, one parameter each; `in(&User::id, 1, c(&User::ownerId))` takes operands as they are written.
+     */
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
+                                                                               const std::vector<T> &values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), false};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
+                                                                               std::initializer_list<T> values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), false};
+    }
+
+    template<class L, class V, class ...Vs>
+    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> in(L operand,
+                                                                                                 V value,
+                                                                                                 Vs ...values) {
+        return {internal::make_operand(std::move(operand)),
+                false,
+                internal::make_operand(std::move(value)),
+                internal::make_operand(std::move(values))...};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
+                                                                                   const std::vector<T> &values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), true};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
+                                                                                   std::initializer_list<T> values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), true};
+    }
+
+    template<class L, class V, class ...Vs>
+    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> not_in(L operand,
+                                                                                                     V value,
+                                                                                                     Vs ...values) {
+        return {internal::make_operand(std::move(operand)),
+                true,
+                internal::make_operand(std::move(value)),
+                internal::make_operand(std::move(values))...};
+    }
+
+    /**
+     *  `operand BETWEEN low AND high`, both ends included.
+     */
+    template<class E, class Low, class High>
+    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
+    between(E operand, Low low, High high) {
+        return {internal::make_operand(std::move(operand)),
+                false,
+                internal::make_operand(std::move(low)),
+                internal::make_operand(std::move(high))};
+    }
+
+    template<class E, class Low, class High>
+    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
+    not_between(E operand, Low low, High high) {
+        return {internal::make_operand(std::move(operand)),
+                true,
+                internal::make_operand(std::move(low)),
+                internal::make_operand(std::move(high))};
+    }
+}
+
+// #include "expressions/functions.hpp"
+
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `name(arguments...)`, a call of a function of the server.
+         */
+        template<class ...Args>
+        struct function_call_t : expression_tag, condition_methods<function_call_t<Args...>> {
+            using arguments_type = std::tuple<Args...>;
+
+            explicit function_call_t(std::string_view name, Args ...arguments) :
+            name(name), arguments(std::move(arguments)...) {}
+
+            std::string_view name;
+            arguments_type arguments;
+        };
+
+        template<class ...Args>
+        function_call_t<operand_t<Args>...> make_function_call(std::string_view name, Args ...arguments) {
+            return function_call_t<operand_t<Args>...>(name, make_operand(std::move(arguments))...);
+        }
+    }
+
+    /**
+     *  `length(text)`: the number of characters.
+     */
+    template<class T>
+    auto length(T text) {
+        return internal::make_function_call("length", std::move(text));
+    }
+
+    template<class T>
+    auto lower(T text) {
+        return internal::make_function_call("lower", std::move(text));
+    }
+
+    template<class T>
+    auto upper(T text) {
+        return internal::make_function_call("upper", std::move(text));
+    }
+
+    /**
+     *  `now()`: the start time of the current transaction, a timestamptz.
+     */
+    inline auto now() {
+        return internal::make_function_call("now");
+    }
+}
+
+// #include "statement_serializer/quote_identifier.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
+         *  identifier psql_orm writes goes through it.
+         */
+        inline std::string quote_identifier(std::string_view identifier) {
+            std::string result;
+            result.reserve(identifier.size() + 2);
+            result.push_back('"');
+            for (const char character : identifier) {
+                if (character == '"') {
+                    result.push_back('"');
+                }
+                result.push_back(character);
+            }
+            result.push_back('"');
+            return result;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  An expression of a query (D7): every constant becomes the next parameter of `values`, `$n`; a column is
+         *  qualified with the name of its table, `"users"."email"`, so it is never ambiguous with `excluded` or a
+         *  joined table. Operators nest in parentheses as in serialize_constant_expression.
+         */
+        template<class Tables, class E>
+        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
+                                               bool nested);
+
+        template<class Tables, class E>
+        struct query_expression_serializer;
+
+        template<class Tables, class M>
+        struct query_expression_serializer<Tables, column_pointer_t<M>> {
+            static std::string serialize(const Tables &tables, const column_pointer_t<M> &column, parameters &,
+                                         bool) {
+                std::string result;
+                with_table_column(tables, column.member_pointer, [&result](auto &table, auto &found) {
+                    result = quote_identifier(table.name) + "." + quote_identifier(found.name);
+                });
+                return result;
+            }
+        };
+
+        template<class Tables, class M>
+        struct query_expression_serializer<Tables, excluded_t<M>> {
+            static std::string serialize(const Tables &tables, const excluded_t<M> &column, parameters &, bool) {
+                std::string result;
+                with_table_column(tables, column.member_pointer, [&result](auto &, auto &found) {
+                    result = "excluded." + quote_identifier(found.name);
+                });
+                return result;
+            }
+        };
+
+        template<class Tables, class T>
+        struct query_expression_serializer<Tables, literal_t<T>> {
+            static std::string serialize(const Tables &, const literal_t<T> &literal, parameters &values, bool) {
+                values.add(literal.value);
+                return parameter_placeholder(values.size());
+            }
+        };
+
+        template<class Tables, class L, class R>
+        struct query_expression_serializer<Tables, binary_operator_t<L, R>> {
+            static std::string serialize(const Tables &tables, const binary_operator_t<L, R> &node,
+                                         parameters &values, bool nested) {
+                //  one statement each: the operands of + are evaluated in no set order, the parameters are numbered
+                //  from left to right
+                std::string result = serialize_query_expression(tables, node.lhs, values, true);
+                result += " " + std::string(node.sign) + " ";
+                result += serialize_query_expression(tables, node.rhs, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, prefix_operator_t<E>> {
+            static std::string serialize(const Tables &tables, const prefix_operator_t<E> &node, parameters &values,
+                                         bool nested) {
+                //  a space after NOT, none after the minus
+                std::string result = std::string(node.sign) + (node.sign == "-" ? "" : " ") +
+                                     serialize_query_expression(tables, node.operand, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, postfix_operator_t<E>> {
+            static std::string serialize(const Tables &tables, const postfix_operator_t<E> &node,
+                                         parameters &values, bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true) + " " +
+                                     std::string(node.sign);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E, class ...Vs>
+        struct query_expression_serializer<Tables, in_t<E, Vs...>> {
+            static std::string serialize(const Tables &tables, const in_t<E, Vs...> &node, parameters &values,
+                                         bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_query_expression(tables, value, values, false);
+                });
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E, class T>
+        struct query_expression_serializer<Tables, in_values_t<E, T>> {
+            static std::string serialize(const Tables &tables, const in_values_t<E, T> &node, parameters &values,
+                                         bool nested) {
+                if (node.values.empty()) {
+                    return node.negated ? "TRUE" : "FALSE";
+                }
+                std::string result = serialize_query_expression(tables, node.operand, values, true) +
+                                     (node.negated ? " NOT IN (" : " IN (");
+                bool first = true;
+                for (const T &value : node.values) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    values.add(value);
+                    result += parameter_placeholder(values.size());
+                }
+                result += ")";
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class E, class Low, class High>
+        struct query_expression_serializer<Tables, between_t<E, Low, High>> {
+            static std::string serialize(const Tables &tables, const between_t<E, Low, High> &node,
+                                         parameters &values, bool nested) {
+                std::string result = serialize_query_expression(tables, node.operand, values, true);
+                result += node.negated ? " NOT BETWEEN " : " BETWEEN ";
+                result += serialize_query_expression(tables, node.low, values, true);
+                result += " AND ";
+                result += serialize_query_expression(tables, node.high, values, true);
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        template<class Tables, class ...Args>
+        struct query_expression_serializer<Tables, function_call_t<Args...>> {
+            static std::string serialize(const Tables &tables, const function_call_t<Args...> &call,
+                                         parameters &values, bool) {
+                std::string result = std::string(call.name) + "(";
+                bool first = true;
+                iterate_tuple(call.arguments, [&tables, &values, &result, &first](auto &argument) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_query_expression(tables, argument, values, false);
+                });
+                return result + ")";
+            }
+        };
+
+        template<class Tables, class E>
+        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
+                                               bool nested) {
+            return query_expression_serializer<Tables, E>::serialize(tables, expression, values, nested);
+        }
+
+        /**
+         *  `"a" = value, "b" = value` of `SET` for a row of `table`: the column assigned unqualified, as PostgreSQL
+         *  requires, the value as an expression of a query.
+         */
+        template<class Tables, class Table, class ...As>
+        std::string serialize_set(const Tables &tables, const Table &table, const set_t<As...> &assigns,
+                                  parameters &values) {
+            std::string result;
+            iterate_tuple(assigns.assigns, [&tables, &table, &values, &result](auto &assign) {
+                using Assign = std::decay_t<decltype(assign)>;
+                using Left = typename Assign::left_type;
+                static_assert(std::is_same<member_object_type_t<typename Left::member_pointer_t>,
+                                           typename Table::object_type>::value,
+                              "set(...) assigns columns of the table that is written");
+                if (!result.empty()) {
+                    result += ", ";
+                }
+                table.with_column(assign.lhs.member_pointer, [&result](auto &column) {
+                    result += quote_identifier(column.name);
+                });
+                result += " = " + serialize_query_expression(tables, assign.rhs, values, false);
+            });
+            return result;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class Tables, class E>
+        std::string serialize_order_by_term(const Tables &tables, const order_by_t<E> &term, parameters &values) {
+            std::string result = serialize_query_expression(tables, term.expression, values, false);
+            if (!term.direction.empty()) {
+                result += " " + std::string(term.direction);
+            }
+            if (!term.nulls.empty()) {
+                result += " " + std::string(term.nulls);
+            }
+            return result;
+        }
+
+        template<class Tables, class E>
+        std::string serialize_order_by(const Tables &tables, const order_by_t<E> &term, parameters &values) {
+            return serialize_order_by_term(tables, term, values);
+        }
+
+        template<class Tables, class ...Os>
+        std::string serialize_order_by(const Tables &tables, const multi_order_by_t<Os...> &terms,
+                                       parameters &values) {
+            std::string result;
+            iterate_tuple(terms.terms, [&tables, &values, &result](auto &term) {
+                if (!result.empty()) {
+                    result += ", ";
+                }
+                result += serialize_order_by_term(tables, term, values);
+            });
+            return result;
+        }
+
+        template<class Tuple>
+        struct tuple_conditions_check;
+
+        template<class ...Cs>
+        struct tuple_conditions_check<std::tuple<Cs...>> : conditions_check<std::decay_t<Cs>...> {};
+
+        /**
+         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m` of a tuple of conditions, in this order whatever the order
+         *  of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
+         */
+        template<class Tables, class Conditions>
+        std::string serialize_conditions(const Tables &tables, const Conditions &conditions, parameters &values) {
+            using check = tuple_conditions_check<Conditions>;
+            static_assert(check::all_conditions,
+                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...) or "
+                          "offset(...)");
+            static_assert(check::wheres <= 1, "one where(...): join the conditions with && or ||");
+            static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
+            static_assert(check::limits <= 1, "one limit(...)");
+            static_assert(check::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+
+            std::string result;
+            iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::wheres > 0) {
+                    result += " WHERE " + serialize_query_expression(tables, condition.expression, values, false);
+                }
+            });
+            iterate_tuple(conditions, [&tables, &values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::orders > 0) {
+                    result += " ORDER BY " + serialize_order_by(tables, condition, values);
+                }
+            });
+            iterate_tuple(conditions, [&values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::limits > 0) {
+                    values.add(condition.count);
+                    result += " LIMIT " + parameter_placeholder(values.size());
+                }
+            });
+            iterate_tuple(conditions, [&values, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (std::is_same<C, limit_t>::value) {
+                    if (condition.offset) {
+                        values.add(*condition.offset);
+                        result += " OFFSET " + parameter_placeholder(values.size());
+                    }
+                } else if constexpr (std::is_same<C, offset_t>::value) {
+                    values.add(condition.count);
+                    result += " OFFSET " + parameter_placeholder(values.size());
+                }
+            });
+            return result;
+        }
+    }
+}
+
 // #include "statement_serializer/create_table.hpp"
 
 #include <string>  //  std::string
@@ -2591,410 +3495,6 @@ namespace psql_orm {
 #include <type_traits>  //  std::is_same
 
 
-// #include "expressions/operators.hpp"
-
-#include <initializer_list>  //  std::initializer_list
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::enable_if_t, std::decay_t
-#include <utility>  //  std::move
-#include <vector>  //  std::vector
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `lhs sign rhs`: comparison, logical and arithmetic operators, LIKE, ILIKE, `~`, IS DISTINCT FROM.
-         */
-        template<class L, class R>
-        struct binary_operator_t : expression_tag, condition_methods<binary_operator_t<L, R>> {
-            binary_operator_t(L lhs, std::string_view sign, R rhs) :
-            lhs(std::move(lhs)), sign(sign), rhs(std::move(rhs)) {}
-
-            L lhs;
-            std::string_view sign;
-            R rhs;
-        };
-
-        /**
-         *  `sign operand`: NOT and the unary minus.
-         */
-        template<class E>
-        struct prefix_operator_t : expression_tag, condition_methods<prefix_operator_t<E>> {
-            prefix_operator_t(std::string_view sign, E operand) : sign(sign), operand(std::move(operand)) {}
-
-            std::string_view sign;
-            E operand;
-        };
-
-        /**
-         *  `operand sign`: IS NULL and IS NOT NULL.
-         */
-        template<class E>
-        struct postfix_operator_t : expression_tag {
-            postfix_operator_t(E operand, std::string_view sign) : operand(std::move(operand)), sign(sign) {}
-
-            E operand;
-            std::string_view sign;
-        };
-
-        /**
-         *  `operand [NOT] IN (v1, v2, ...)` over operands written in the code: constants, columns, expressions.
-         */
-        template<class E, class ...Vs>
-        struct in_t : expression_tag {
-            using values_type = std::tuple<Vs...>;
-
-            in_t(E operand, bool negated, Vs ...values) :
-            operand(std::move(operand)), negated(negated), values(std::move(values)...) {}
-
-            E operand;
-            bool negated;
-            values_type values;
-        };
-
-        /**
-         *  `operand [NOT] IN ($1, $2, ...)` over a list known at run time, one parameter per element. An empty list
-         *  is `FALSE` (`TRUE` for NOT IN), as PostgreSQL has no `IN ()`.
-         */
-        template<class E, class T>
-        struct in_values_t : expression_tag {
-            in_values_t(E operand, std::vector<T> values, bool negated) :
-            operand(std::move(operand)), values(std::move(values)), negated(negated) {}
-
-            E operand;
-            std::vector<T> values;
-            bool negated;
-        };
-
-        /**
-         *  `operand [NOT] BETWEEN low AND high`.
-         */
-        template<class E, class Low, class High>
-        struct between_t : expression_tag {
-            between_t(E operand, bool negated, Low low, High high) :
-            operand(std::move(operand)), negated(negated), low(std::move(low)), high(std::move(high)) {}
-
-            E operand;
-            bool negated;
-            Low low;
-            High high;
-        };
-
-        /**
-         *  At least one of the operands is a node of an expression; `c(&User::id) > 3` is, `&User::id > 3` is not.
-         */
-        template<class L, class R>
-        using enable_if_operands_t = std::enable_if_t<is_expression<std::decay_t<L>>::value ||
-                                                          is_expression<std::decay_t<R>>::value,
-                                                      bool>;
-
-        template<class L, class R>
-        binary_operator_t<operand_t<L>, operand_t<R>> make_binary_operator(L lhs, std::string_view sign, R rhs) {
-            return {make_operand(std::move(lhs)), sign, make_operand(std::move(rhs))};
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator==(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator!=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<>", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator<(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator<=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator>(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), ">", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator>=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), ">=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator&&(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "AND", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator||(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "OR", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator+(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "+", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator-(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "-", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator*(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "*", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator/(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "/", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator%(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "%", std::move(rhs));
-        }
-
-        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
-        prefix_operator_t<E> operator!(E operand) {
-            return {"NOT", std::move(operand)};
-        }
-
-        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
-        prefix_operator_t<E> operator-(E operand) {
-            return {"-", std::move(operand)};
-        }
-    }
-
-    template<class T>
-    internal::postfix_operator_t<internal::operand_t<T>> is_null(T operand) {
-        return {internal::make_operand(std::move(operand)), "IS NULL"};
-    }
-
-    template<class T>
-    internal::postfix_operator_t<internal::operand_t<T>> is_not_null(T operand) {
-        return {internal::make_operand(std::move(operand)), "IS NOT NULL"};
-    }
-
-    template<class L, class R>
-    auto like(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "LIKE", std::move(pattern));
-    }
-
-    template<class L, class R>
-    auto not_like(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "NOT LIKE", std::move(pattern));
-    }
-
-    /**
-     *  `operand ILIKE pattern`: LIKE ignoring case.
-     */
-    template<class L, class R>
-    auto ilike(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "ILIKE", std::move(pattern));
-    }
-
-    template<class L, class R>
-    auto not_ilike(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "NOT ILIKE", std::move(pattern));
-    }
-
-    /**
-     *  `operand ~ pattern`: the POSIX regular expression matches somewhere in the text.
-     */
-    template<class L, class R>
-    auto regex_match(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "~", std::move(pattern));
-    }
-
-    /**
-     *  `operand ~* pattern`: regex_match ignoring case.
-     */
-    template<class L, class R>
-    auto iregex_match(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "~*", std::move(pattern));
-    }
-
-    /**
-     *  `lhs IS DISTINCT FROM rhs`: `<>` where NULL is a value like any other, never unknown.
-     */
-    template<class L, class R>
-    auto is_distinct_from(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "IS DISTINCT FROM", std::move(rhs));
-    }
-
-    template<class L, class R>
-    auto is_not_distinct_from(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "IS NOT DISTINCT FROM", std::move(rhs));
-    }
-
-    /**
-     *  `lhs || rhs`: concatenation of text; the operator || of C++ is OR.
-     */
-    template<class L, class R>
-    auto conc(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "||", std::move(rhs));
-    }
-
-    /**
-     *  `operand IN (...)`: `in(&User::id, std::vector<int64_t>{1, 2})` and `in(&User::id, {1, 2})` take a list
-     *  of constants, one parameter each; `in(&User::id, 1, c(&User::ownerId))` takes operands as they are written.
-     */
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
-                                                                               const std::vector<T> &values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), false};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
-                                                                               std::initializer_list<T> values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), false};
-    }
-
-    template<class L, class V, class ...Vs>
-    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> in(L operand,
-                                                                                                 V value,
-                                                                                                 Vs ...values) {
-        return {internal::make_operand(std::move(operand)),
-                false,
-                internal::make_operand(std::move(value)),
-                internal::make_operand(std::move(values))...};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
-                                                                                   const std::vector<T> &values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), true};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
-                                                                                   std::initializer_list<T> values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), true};
-    }
-
-    template<class L, class V, class ...Vs>
-    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> not_in(L operand,
-                                                                                                     V value,
-                                                                                                     Vs ...values) {
-        return {internal::make_operand(std::move(operand)),
-                true,
-                internal::make_operand(std::move(value)),
-                internal::make_operand(std::move(values))...};
-    }
-
-    /**
-     *  `operand BETWEEN low AND high`, both ends included.
-     */
-    template<class E, class Low, class High>
-    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
-    between(E operand, Low low, High high) {
-        return {internal::make_operand(std::move(operand)),
-                false,
-                internal::make_operand(std::move(low)),
-                internal::make_operand(std::move(high))};
-    }
-
-    template<class E, class Low, class High>
-    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
-    not_between(E operand, Low low, High high) {
-        return {internal::make_operand(std::move(operand)),
-                true,
-                internal::make_operand(std::move(low)),
-                internal::make_operand(std::move(high))};
-    }
-}
-
-// #include "expressions/functions.hpp"
-
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `name(arguments...)`, a call of a function of the server.
-         */
-        template<class ...Args>
-        struct function_call_t : expression_tag, condition_methods<function_call_t<Args...>> {
-            using arguments_type = std::tuple<Args...>;
-
-            explicit function_call_t(std::string_view name, Args ...arguments) :
-            name(name), arguments(std::move(arguments)...) {}
-
-            std::string_view name;
-            arguments_type arguments;
-        };
-
-        template<class ...Args>
-        function_call_t<operand_t<Args>...> make_function_call(std::string_view name, Args ...arguments) {
-            return function_call_t<operand_t<Args>...>(name, make_operand(std::move(arguments))...);
-        }
-    }
-
-    /**
-     *  `length(text)`: the number of characters.
-     */
-    template<class T>
-    auto length(T text) {
-        return internal::make_function_call("length", std::move(text));
-    }
-
-    template<class T>
-    auto lower(T text) {
-        return internal::make_function_call("lower", std::move(text));
-    }
-
-    template<class T>
-    auto upper(T text) {
-        return internal::make_function_call("upper", std::move(text));
-    }
-
-    /**
-     *  `now()`: the start time of the current transaction, a timestamptz.
-     */
-    inline auto now() {
-        return internal::make_function_call("now");
-    }
-}
-
-// #include "statement_serializer/quote_identifier.hpp"
-
-#include <string>  //  std::string
-#include <string_view>  //  std::string_view
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `"name"` with every `"` inside doubled: the rule of PQescapeIdentifier, without a connection (D7). Every
-         *  identifier psql_orm writes goes through it.
-         */
-        inline std::string quote_identifier(std::string_view identifier) {
-            std::string result;
-            result.reserve(identifier.size() + 2);
-            result.push_back('"');
-            for (const char character : identifier) {
-                if (character == '"') {
-                    result.push_back('"');
-                }
-                result.push_back(character);
-            }
-            result.push_back('"');
-            return result;
-        }
-    }
-}
-
 // #include "statement_serializer/sql_literal.hpp"
 
 #include <charconv>  //  std::to_chars, __cpp_lib_to_chars
@@ -3447,197 +3947,6 @@ namespace psql_orm {
         std::string create_table_sql(const Tables &tables, const Table &table) {
             return "CREATE TABLE " + quote_identifier(table.name) + " " +
                    table_elements_sql(tables, table, definition_parts::all);
-        }
-    }
-}
-
-// #include "statement_serializer/query_expression.hpp"
-
-#include <string>  //  std::string
-#include <type_traits>  //  std::is_same, std::decay_t
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  An expression of a query (D7): every constant becomes the next parameter of `values`, `$n`; a column is
-         *  qualified with the name of its table, `"users"."email"`, so it is never ambiguous with `excluded` or a
-         *  joined table. Operators nest in parentheses as in serialize_constant_expression.
-         */
-        template<class Tables, class E>
-        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
-                                               bool nested);
-
-        template<class Tables, class E>
-        struct query_expression_serializer;
-
-        template<class Tables, class M>
-        struct query_expression_serializer<Tables, column_pointer_t<M>> {
-            static std::string serialize(const Tables &tables, const column_pointer_t<M> &column, parameters &,
-                                         bool) {
-                std::string result;
-                with_table_column(tables, column.member_pointer, [&result](auto &table, auto &found) {
-                    result = quote_identifier(table.name) + "." + quote_identifier(found.name);
-                });
-                return result;
-            }
-        };
-
-        template<class Tables, class M>
-        struct query_expression_serializer<Tables, excluded_t<M>> {
-            static std::string serialize(const Tables &tables, const excluded_t<M> &column, parameters &, bool) {
-                std::string result;
-                with_table_column(tables, column.member_pointer, [&result](auto &, auto &found) {
-                    result = "excluded." + quote_identifier(found.name);
-                });
-                return result;
-            }
-        };
-
-        template<class Tables, class T>
-        struct query_expression_serializer<Tables, literal_t<T>> {
-            static std::string serialize(const Tables &, const literal_t<T> &literal, parameters &values, bool) {
-                values.add(literal.value);
-                return parameter_placeholder(values.size());
-            }
-        };
-
-        template<class Tables, class L, class R>
-        struct query_expression_serializer<Tables, binary_operator_t<L, R>> {
-            static std::string serialize(const Tables &tables, const binary_operator_t<L, R> &node,
-                                         parameters &values, bool nested) {
-                //  one statement each: the operands of + are evaluated in no set order, the parameters are numbered
-                //  from left to right
-                std::string result = serialize_query_expression(tables, node.lhs, values, true);
-                result += " " + std::string(node.sign) + " ";
-                result += serialize_query_expression(tables, node.rhs, values, true);
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class E>
-        struct query_expression_serializer<Tables, prefix_operator_t<E>> {
-            static std::string serialize(const Tables &tables, const prefix_operator_t<E> &node, parameters &values,
-                                         bool nested) {
-                //  a space after NOT, none after the minus
-                std::string result = std::string(node.sign) + (node.sign == "-" ? "" : " ") +
-                                     serialize_query_expression(tables, node.operand, values, true);
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class E>
-        struct query_expression_serializer<Tables, postfix_operator_t<E>> {
-            static std::string serialize(const Tables &tables, const postfix_operator_t<E> &node,
-                                         parameters &values, bool nested) {
-                std::string result = serialize_query_expression(tables, node.operand, values, true) + " " +
-                                     std::string(node.sign);
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class E, class ...Vs>
-        struct query_expression_serializer<Tables, in_t<E, Vs...>> {
-            static std::string serialize(const Tables &tables, const in_t<E, Vs...> &node, parameters &values,
-                                         bool nested) {
-                std::string result = serialize_query_expression(tables, node.operand, values, true) +
-                                     (node.negated ? " NOT IN (" : " IN (");
-                bool first = true;
-                iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
-                    if (!first) {
-                        result += ", ";
-                    }
-                    first = false;
-                    result += serialize_query_expression(tables, value, values, false);
-                });
-                result += ")";
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class E, class T>
-        struct query_expression_serializer<Tables, in_values_t<E, T>> {
-            static std::string serialize(const Tables &tables, const in_values_t<E, T> &node, parameters &values,
-                                         bool nested) {
-                if (node.values.empty()) {
-                    return node.negated ? "TRUE" : "FALSE";
-                }
-                std::string result = serialize_query_expression(tables, node.operand, values, true) +
-                                     (node.negated ? " NOT IN (" : " IN (");
-                bool first = true;
-                for (const T &value : node.values) {
-                    if (!first) {
-                        result += ", ";
-                    }
-                    first = false;
-                    values.add(value);
-                    result += parameter_placeholder(values.size());
-                }
-                result += ")";
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class E, class Low, class High>
-        struct query_expression_serializer<Tables, between_t<E, Low, High>> {
-            static std::string serialize(const Tables &tables, const between_t<E, Low, High> &node,
-                                         parameters &values, bool nested) {
-                std::string result = serialize_query_expression(tables, node.operand, values, true);
-                result += node.negated ? " NOT BETWEEN " : " BETWEEN ";
-                result += serialize_query_expression(tables, node.low, values, true);
-                result += " AND ";
-                result += serialize_query_expression(tables, node.high, values, true);
-                return nested ? "(" + result + ")" : result;
-            }
-        };
-
-        template<class Tables, class ...Args>
-        struct query_expression_serializer<Tables, function_call_t<Args...>> {
-            static std::string serialize(const Tables &tables, const function_call_t<Args...> &call,
-                                         parameters &values, bool) {
-                std::string result = std::string(call.name) + "(";
-                bool first = true;
-                iterate_tuple(call.arguments, [&tables, &values, &result, &first](auto &argument) {
-                    if (!first) {
-                        result += ", ";
-                    }
-                    first = false;
-                    result += serialize_query_expression(tables, argument, values, false);
-                });
-                return result + ")";
-            }
-        };
-
-        template<class Tables, class E>
-        std::string serialize_query_expression(const Tables &tables, const E &expression, parameters &values,
-                                               bool nested) {
-            return query_expression_serializer<Tables, E>::serialize(tables, expression, values, nested);
-        }
-
-        /**
-         *  `"a" = value, "b" = value` of `SET` for a row of `table`: the column assigned unqualified, as PostgreSQL
-         *  requires, the value as an expression of a query.
-         */
-        template<class Tables, class Table, class ...As>
-        std::string serialize_set(const Tables &tables, const Table &table, const set_t<As...> &assigns,
-                                  parameters &values) {
-            std::string result;
-            iterate_tuple(assigns.assigns, [&tables, &table, &values, &result](auto &assign) {
-                using Assign = std::decay_t<decltype(assign)>;
-                using Left = typename Assign::left_type;
-                static_assert(std::is_same<member_object_type_t<typename Left::member_pointer_t>,
-                                           typename Table::object_type>::value,
-                              "set(...) assigns columns of the table that is written");
-                if (!result.empty()) {
-                    result += ", ";
-                }
-                table.with_column(assign.lhs.member_pointer, [&result](auto &column) {
-                    result += quote_identifier(column.name);
-                });
-                result += " = " + serialize_query_expression(tables, assign.rhs, values, false);
-            });
-            return result;
         }
     }
 }
@@ -4544,36 +4853,46 @@ namespace psql_orm {
             storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
             storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
             
-            template<class O>
-            void remove_all() {
+            /**
+             *  Deletes the rows that match `where(...)`, every row without it. With `returning(...)` last,
+             *  `remove_all<User>(where(c(&User::visits) == 0), returning(&User::email))`, returns those columns of
+             *  each deleted row, in the order the server deleted them.
+             */
+            template<class O, class ...Args>
+            auto remove_all(const Args &...args) {
                 auto &table = find_table_by_object<O>(this->tables);
+                constexpr bool withReturning = last_is_returning<Args...>::value;
+                const auto arguments = std::forward_as_tuple(args...);
+                const auto conditions =
+                    first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
+                static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
+                              "remove_all takes where(...), then returning(...): DELETE of PostgreSQL has no ORDER BY, "
+                              "LIMIT or OFFSET");
                 
-                const std::string sql = "DELETE FROM " + quote_identifier(table.name);
-                this->get_executor().execute(sql, parameters(), PGRES_COMMAND_OK);
+                parameters values;
+                std::string sql = "DELETE FROM " + quote_identifier(table.name) +
+                                  serialize_conditions(this->tables, conditions, values);
+                if constexpr (withReturning) {
+                    return this->execute_returning_all(table, std::move(sql), values,
+                                                       std::get<sizeof...(Args) - 1>(arguments));
+                } else {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                }
             }
             
             /**
-             *  Deletes every row and returns the columns of `returned` of each, in the order the server deleted them.
+             *  The objects of the rows that match the conditions: `where(...)`, `order_by(...)` or
+             *  `multi_order_by(...)`, `limit(...)`, `offset(...)`, each at most once, in any order; every row
+             *  without them.
              */
-            template<class O, class ...Ms>
-            std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
-            remove_all(const returning_t<Ms...> &returned) {
-                auto &table = find_table_by_object<O>(this->tables);
-                check_returning<O, Ms...>();
-                
-                std::vector<std::string> names;
-                const std::string sql = "DELETE FROM " + quote_identifier(table.name) +
-                                        returning_sql(table, returned, names);
-                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
-                return read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names);
-            }
-            
-            template<class O>
-            std::vector<O> get_all() {
+            template<class O, class ...Conditions>
+            std::vector<O> get_all(const Conditions &...conditions) {
                 auto &table = find_table_by_object<O>(this->tables);
                 
-                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name);
-                auto queryResult = this->get_executor().execute(sql, parameters(), PGRES_TUPLES_OK);
+                parameters values;
+                const std::string sql = "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                                        serialize_conditions(this->tables, std::forward_as_tuple(conditions...), values);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
                 check_columns(table, queryResult);
                 const int rowsCount = queryResult.rows_count();
                 std::vector<O> objects;
@@ -4582,6 +4901,37 @@ namespace psql_orm {
                     objects.push_back(read_object<O>(table, queryResult, row));
                 }
                 return objects;
+            }
+            
+            /**
+             *  Sets the columns of `set(...)` in the rows that match `where(...)`, in every row without it:
+             *  `update_all(set(c(&User::visits) = c(&User::visits) + 1), where(c(&User::id) == id))`. The table is
+             *  the one of the assigned columns. With `returning(...)` last, returns those columns of each updated
+             *  row, as they are after the update.
+             */
+            template<class ...As, class ...Args>
+            auto update_all(const set_t<As...> &assigns, const Args &...args) {
+                using First = std::tuple_element_t<0, std::tuple<As...>>;
+                using O = member_object_type_t<typename First::left_type::member_pointer_t>;
+                auto &table = find_table_by_object<O>(this->tables);
+                constexpr bool withReturning = last_is_returning<Args...>::value;
+                const auto arguments = std::forward_as_tuple(args...);
+                const auto conditions =
+                    first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
+                static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
+                              "update_all takes set(...), where(...), then returning(...): UPDATE of PostgreSQL has no "
+                              "ORDER BY, LIMIT or OFFSET");
+                
+                parameters values;
+                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
+                                  serialize_set(this->tables, table, assigns, values);
+                sql += serialize_conditions(this->tables, conditions, values);
+                if constexpr (withReturning) {
+                    return this->execute_returning_all(table, std::move(sql), values,
+                                                       std::get<sizeof...(Args) - 1>(arguments));
+                } else {
+                    this->get_executor().execute(sql, values, PGRES_COMMAND_OK);
+                }
             }
             
             /**
@@ -5113,6 +5463,29 @@ namespace psql_orm {
                 return {};
             }
             
+            /**
+             *  `sql` with ` RETURNING ...` of `returned`, for a statement that writes any number of rows.
+             */
+            template<class Table, class ...Ms>
+            std::vector<row_type_t<std::tuple<member_field_type_t<Ms>...>>>
+            execute_returning_all(const Table &table,
+                                  std::string sql,
+                                  const parameters &values,
+                                  const returning_t<Ms...> &returned) {
+                std::vector<std::string> names;
+                sql += returning_sql(table, returned, names);
+                auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
+                return read_rows<typename returning_t<Ms...>::fields_type>(queryResult, names);
+            }
+            
+            /**
+             *  References to the first elements of `arguments`, those before returning(...).
+             */
+            template<class Tuple, std::size_t ...Is>
+            static auto first_arguments(const Tuple &arguments, std::index_sequence<Is...>) {
+                return std::forward_as_tuple(std::get<Is>(arguments)...);
+            }
+            
             template<class Row>
             static std::optional<Row> first_row(std::vector<Row> rows) {
                 if (rows.empty()) {
@@ -5306,215 +5679,5 @@ namespace psql_orm {
                                                    libpq_api libpqApi,
                                                    Ts ...tables) {
         return {std::move(connectionParams), std::move(libpqApi), std::make_tuple(std::forward<Ts>(tables)...)};
-    }
-}
-
-// #include "statements/conditions.hpp"
-
-#include <cstdint>  //  std::int64_t
-#include <optional>  //  std::optional
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `WHERE condition`.
-         */
-        template<class E>
-        struct where_t {
-            using expression_type = E;
-
-            E expression;
-        };
-
-        /**
-         *  `ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST]`; an empty direction or nulls order is left
-         *  to the server: ascending, NULL after every value when ascending and before when descending.
-         */
-        template<class E>
-        struct order_by_t {
-            using expression_type = E;
-
-            explicit order_by_t(E expression) : expression(std::move(expression)) {}
-
-            order_by_t asc() const {
-                order_by_t result = *this;
-                result.direction = "ASC";
-                return result;
-            }
-
-            order_by_t desc() const {
-                order_by_t result = *this;
-                result.direction = "DESC";
-                return result;
-            }
-
-            order_by_t nulls_first() const {
-                order_by_t result = *this;
-                result.nulls = "NULLS FIRST";
-                return result;
-            }
-
-            order_by_t nulls_last() const {
-                order_by_t result = *this;
-                result.nulls = "NULLS LAST";
-                return result;
-            }
-
-            E expression;
-            std::string_view direction;
-            std::string_view nulls;
-        };
-
-        template<class T>
-        struct is_order_by : std::false_type {};
-
-        template<class E>
-        struct is_order_by<order_by_t<E>> : std::true_type {};
-
-        /**
-         *  `ORDER BY a, b DESC`: the terms in the order they are written.
-         */
-        template<class ...Os>
-        struct multi_order_by_t {
-            using terms_type = std::tuple<Os...>;
-
-            terms_type terms;
-        };
-
-        struct offset_t {
-            std::int64_t count;
-        };
-
-        /**
-         *  `LIMIT $n [OFFSET $m]`: both numbers are parameters, as every value of a query (D7).
-         */
-        struct limit_t {
-            std::int64_t count;
-            std::optional<std::int64_t> offset;
-        };
-
-        /**
-         *  What a condition of get_all, remove_all and update_all is; each clause is taken once.
-         */
-        template<class T>
-        struct condition_traits {
-            static constexpr bool is_condition = false;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-        };
-
-        struct condition_traits_base {
-            static constexpr bool is_condition = true;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-        };
-
-        template<class E>
-        struct condition_traits<where_t<E>> : condition_traits_base {
-            static constexpr int wheres = 1;
-        };
-
-        template<class E>
-        struct condition_traits<order_by_t<E>> : condition_traits_base {
-            static constexpr int orders = 1;
-        };
-
-        template<class ...Os>
-        struct condition_traits<multi_order_by_t<Os...>> : condition_traits_base {
-            static constexpr int orders = 1;
-        };
-
-        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
-        template<>
-        struct condition_traits<limit_t> : condition_traits_base {
-            static constexpr int limits = 1;
-            static constexpr int offsets = 1;
-        };
-
-        template<>
-        struct condition_traits<offset_t> : condition_traits_base {
-            static constexpr int offsets = 1;
-        };
-
-        /**
-         *  The sums of condition_traits over the arguments (recursion, not a fold: Visual Studio 2017 takes no
-         *  fold expression in the initializer of a static member).
-         */
-        template<class ...Cs>
-        struct conditions_check {
-            static constexpr bool all_conditions = true;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-            static constexpr bool where_only = true;
-        };
-
-        template<class C, class ...Cs>
-        struct conditions_check<C, Cs...> {
-            using rest = conditions_check<Cs...>;
-            using traits = condition_traits<C>;
-
-            static constexpr bool all_conditions = traits::is_condition && rest::all_conditions;
-            static constexpr int wheres = traits::wheres + rest::wheres;
-            static constexpr int orders = traits::orders + rest::orders;
-            static constexpr int limits = traits::limits + rest::limits;
-            static constexpr int offsets = traits::offsets + rest::offsets;
-            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
-        };
-    }
-
-    /**
-     *  The condition of a query: `where(c(&User::age) >= 18 && c(&User::email).ilike("%@example.com"))`.
-     */
-    template<class E>
-    internal::where_t<internal::operand_t<E>> where(E expression) {
-        return {internal::make_operand(std::move(expression))};
-    }
-
-    /**
-     *  `order_by(&User::name)`, `order_by(c(&User::visits) * 2).desc().nulls_last()`.
-     */
-    template<class E>
-    internal::order_by_t<internal::operand_t<E>> order_by(E expression) {
-        return internal::order_by_t<internal::operand_t<E>>(internal::make_operand(std::move(expression)));
-    }
-
-    /**
-     *  Several terms of ORDER BY: `multi_order_by(order_by(&User::name), order_by(&User::id).desc())`.
-     */
-    template<class O, class ...Os>
-    internal::multi_order_by_t<O, Os...> multi_order_by(O term, Os ...terms) {
-        static_assert(std::conjunction<internal::is_order_by<O>, internal::is_order_by<Os>...>::value,
-                      "multi_order_by(...) takes order_by(...) terms");
-        return {{std::move(term), std::move(terms)...}};
-    }
-
-    /**
-     *  `OFFSET $n`: rows skipped before the first returned one; alone or in limit(count, offset(n)).
-     */
-    inline internal::offset_t offset(std::int64_t count) {
-        return {count};
-    }
-
-    /**
-     *  `LIMIT $n`: at most this many rows; `limit(20, offset(40))` is the third page of twenty.
-     */
-    inline internal::limit_t limit(std::int64_t count) {
-        return {count, std::nullopt};
-    }
-
-    inline internal::limit_t limit(std::int64_t count, internal::offset_t skipped) {
-        return {count, skipped.count};
     }
 }
