@@ -25,6 +25,9 @@ namespace psql_orm {
         statement_of_another_storage,
         invalid_numeric,
         invalid_uuid,
+        invalid_date,
+        invalid_time,
+        invalid_timestamp,
     };
 
     namespace internal {
@@ -64,6 +67,12 @@ namespace psql_orm {
                         return "Text is not a numeric value";
                     case orm_error_code::invalid_uuid:
                         return "Text is not a uuid";
+                    case orm_error_code::invalid_date:
+                        return "Not a date PostgreSQL keeps";
+                    case orm_error_code::invalid_time:
+                        return "Not a time of day";
+                    case orm_error_code::invalid_timestamp:
+                        return "Not a timestamp PostgreSQL keeps";
                 }
                 return "Unknown error";
             }
