@@ -154,3 +154,24 @@ TEST_CASE("iterate: an error of the server after some rows, pg_error from the in
     REQUIRE(ids.front() == 1);
     REQUIRE(storage.count<Visitor>() == 1000);
 }
+
+TEST_CASE("iterate: rollback() of a transaction guard inside the loop, connection_busy, the guard rolls back after "
+          "it", "[integration]") {
+    const std::string connectionString = testConnectionString();
+    recreateVisitors(connectionString);
+    auto storage = makeIterateStorage(connectionString);
+
+    auto guard = storage.transaction_guard();
+    storage.insert(Visitor{0, "new@example.com", 0});
+    for (const Visitor &visitor : storage.iterate<Visitor>(order_by(&Visitor::id))) {
+        if (visitor.id == 500) {
+            REQUIRE_THROWS_MATCHES(guard.rollback(), std::system_error, isOrmError(orm_error_code::connection_busy));
+            break;
+        }
+    }
+    REQUIRE(guard.is_active());
+    REQUIRE(storage.transaction_status() == PQTRANS_INTRANS);
+    guard.rollback();
+    REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
+    REQUIRE(storage.count<Visitor>() == 1000);
+}

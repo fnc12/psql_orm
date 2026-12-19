@@ -2122,13 +2122,17 @@ namespace psql_orm {
              *  `COMMIT`, or `RELEASE SAVEPOINT` for a savepoint. If the server fails it (a deferred constraint, a
              *  serialization failure), pg_error is thrown and the transaction (the savepoint) is rolled back. Either
              *  way the guard is done after it, as after rollback().
+             *
+             *  During an iteration (D14) it throws std::system_error(orm_error_code::connection_busy) and sends
+             *  nothing: the guard is still active, commit() or rollback() after the loop ends it.
              */
             void commit() {
                 this->finish(true);
             }
 
             /**
-             *  `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` for a savepoint.
+             *  `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` for a savepoint. connection_busy
+             *  during an iteration, as commit(): the guard is still active.
              */
             void rollback() {
                 this->finish(false);
@@ -2146,6 +2150,8 @@ namespace psql_orm {
                 if (!this->active) {
                     throw std::system_error(make_error_code(orm_error_code::transaction_finished));
                 }
+                //  before the guard is done: a busy connection has sent nothing, the transaction is still open
+                this->connection->check_not_busy();
                 this->active = false;
                 end_transaction(*this->connection, this->savepointName, commit);
             }

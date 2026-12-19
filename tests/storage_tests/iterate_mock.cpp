@@ -109,6 +109,23 @@ namespace {
         });
     }
 
+    LibpqProxy::PQexecCall execCall(std::string sql) {
+        return {LibpqFake::connection(), std::move(sql)};
+    }
+
+    LibpqFake::Reply statusReply(PGTransactionStatusType transactionStatus) {
+        LibpqFake::Reply reply;
+        reply.transactionStatus = transactionStatus;
+        return reply;
+    }
+
+    //  PQgetResult returns nullptr, the end of the results, while replies to the queries after it are queued
+    LibpqFake::Reply endOfResults() {
+        LibpqFake::Reply reply;
+        reply.noResult = true;
+        return reply;
+    }
+
     //  the connection takes queries again: get_all sends its PQexecParams
     template<class S>
     void requireConnectionReady(S &storage) {
@@ -446,6 +463,68 @@ TEST_CASE("iterate: the storage destroyed during an iteration, connection_error 
                            Catch::Matchers::Message("connection of the iteration is closed"));
     REQUIRE(connectionCalls().empty());
     REQUIRE(LibpqFake::liveResults == 0);
+}
+
+TEST_CASE("iterate: commit() and rollback() of a transaction guard during the loop, connection_busy, the guard stays "
+          "active") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+    LibpqFake::replies.push_back(statusReply(PQTRANS_INTRANS));
+    std::optional<decltype(storage.transaction_guard())> guard;
+    guard.emplace(storage.transaction_guard());
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    {
+        auto it = storage.iterate<User>().begin();
+        REQUIRE((*it).id == 1);
+        REQUIRE_THROWS_MATCHES(guard->commit(), std::system_error, isOrmError(orm_error_code::connection_busy));
+        REQUIRE(guard->is_active());
+        REQUIRE_THROWS_MATCHES(guard->rollback(), std::system_error, isOrmError(orm_error_code::connection_busy));
+        REQUIRE(guard->is_active());
+    }
+    REQUIRE(connectionCalls() ==
+            std::vector<LibpqProxy::Call>{sent(usersSql), singleRowMode(), getResult(), getResult(), getResult()});
+
+    LibpqProxy::calls.clear();
+    LibpqFake::replies.push_back(statusReply(PQTRANS_IDLE));
+    guard.reset();
+    REQUIRE(connectionCalls() == std::vector<LibpqProxy::Call>{execCall("ROLLBACK")});
+    REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
+    requireConnectionReady(storage);
+}
+
+TEST_CASE("iterate: rollback() of a transaction guard after the loop that it failed in") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+    LibpqFake::replies.push_back(statusReply(PQTRANS_INTRANS));
+    auto guard = storage.transaction_guard();
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {2}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    LibpqFake::replies.push_back(endOfResults());
+    LibpqFake::replies.push_back(statusReply(PQTRANS_IDLE));
+    for (const User &user : storage.iterate<User>()) {
+        REQUIRE(user.id == 1);
+        REQUIRE_THROWS_MATCHES(guard.rollback(), std::system_error, isOrmError(orm_error_code::connection_busy));
+        break;
+    }
+    REQUIRE(guard.is_active());
+    guard.rollback();
+    REQUIRE_FALSE(guard.is_active());
+    REQUIRE(connectionCalls() == std::vector<LibpqProxy::Call>{sent(usersSql),
+                                                               singleRowMode(),
+                                                               getResult(),
+                                                               getResult(),
+                                                               getResult(),
+                                                               getResult(),
+                                                               execCall("ROLLBACK")});
+    REQUIRE(LibpqFake::transactionStatus == PQTRANS_IDLE);
 }
 
 TEST_CASE("iterate: an iterator of an iteration over, destroyed during the next one, leaves it busy") {
