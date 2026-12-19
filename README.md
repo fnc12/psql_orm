@@ -396,6 +396,33 @@ for (;;) {
 }
 ```
 
+## Prepared statements
+
+```cpp
+auto statement = storage.prepare(get_all<User>(where(c(&User::id) > 10)));  // PQprepare as "psql_orm_1"
+std::vector<User> users = storage.execute(statement);                      // PQexecPrepared
+get<0>(statement) = 20;                                                     // the value of $1
+users = storage.execute(statement);
+
+auto add = storage.prepare(insert(user));
+get<0>(add).email = "bob@example.com";  // for insert and update the value is the object
+int64_t id = storage.execute(add);
+```
+
+`get_all`, `get`, `insert`, `update`, `remove`, `remove_all`, `update_all` and `select` are prepared with the
+arguments of the storage call of the same name, and `execute` returns what that call returns. `get<N>(statement)`
+is the N-th value of the statement, counted from 0 in the order of its SQL text (WHERE before ORDER BY, LIMIT and
+OFFSET, whatever the order of the arguments); for `get` and `remove` they are the ids, for the list of
+`in(std::vector)` the vector.
+
+- A statement belongs to the connection of its storage: `execute` on another storage throws `std::system_error` with
+  `orm_error_code::statement_of_another_storage`. It may outlive the storage and follows it when the storage is moved.
+- It is closed with `DEALLOCATE` when the object is destroyed. After `storage.reset()`, or any new connection, the
+  server has forgotten it, and `execute` prepares it again before running it.
+- A list of `in(std::vector)` given another length changes the SQL: `execute` deallocates the statement and
+  prepares the new text under the same name.
+- Prepared statements are not transactional: one prepared in a transaction that is rolled back stays prepared.
+
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
