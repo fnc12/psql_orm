@@ -128,6 +128,11 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `uuid::str` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes_type` |  |  | pending, 2026-12-19, the type of bytes(); named in README.md only |  |
+| `date` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | C++20: converts to std::chrono::year_month_day and sys_days |
+| `time` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | microseconds since midnight |
+| `timestamp` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | local, no time zone |
+| `timestamptz` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | alias of std::chrono::sys_time<std::chrono::microseconds> |
+| `interval` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | months, days and microseconds, as PostgreSQL keeps it |
 
 ## Schema
 
