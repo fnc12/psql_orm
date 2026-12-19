@@ -14,7 +14,8 @@ map. It fails when
   * a new name has no date or no reference to the approval;
   * a row waits for the owner (`pending`) and its name is not one of WAITING_NAMES, the names of the day the map was
     made, or its date is after that day: the list only shrinks;
-  * a name has two rows.
+  * a name has two rows;
+  * a public name ends with one of REJECTED_NAMES, the names the owner rejected, whatever its row says.
 The rows that wait for the owner and the classes named differently from sqlite_orm are printed on every run.
 
 The public API is
@@ -433,6 +434,11 @@ WAITING_NAMES = frozenset({
     "uuid::bytes_type",
     "uuid::str",
 })
+# the names the owner rejected: a public name of psql_orm whose last word is one of them fails with any row and any
+# status, since the reference to an approval is written by the author of the row; the list only grows
+REJECTED_NAMES = frozenset({
+    "create_table",  # the owner, 2026-12-19: tables are made by sync_schema only, as in sqlite_orm
+})
 CLASS_ITEM = re.compile(r"^- `([^`]+)`")
 CLASSES_HEADING = "## Classes of internal the user works with"
 
@@ -706,7 +712,11 @@ def check(declarations, map_text, sqlite_orm, pending=None, renamed=None):
             errors.append(f"{where}: {bare_name(row.sqlite_name).split('::')[-1]} is not declared in"
                           f" {row.sqlite_file} of sqlite_orm")
     for name, d in sorted(api.items()):
-        if name not in seen:
+        if name.split("::")[-1] in REJECTED_NAMES:
+            errors.append(f"{HEADER.relative_to(ROOT).as_posix()}:{d.line}: {name} ({d.kind}) is a name the owner"
+                          " rejected (REJECTED_NAMES of scripts/check_api_map.py): it is not in the public API,"
+                          " whatever its row says")
+        elif name not in seen:
             errors.append(f"{HEADER.relative_to(ROOT).as_posix()}:{d.line}: {name} ({d.kind}) has no row in"
                           f" {MAP.relative_to(ROOT).as_posix()}")
     return errors

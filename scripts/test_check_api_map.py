@@ -93,8 +93,8 @@ class PublicApi(unittest.TestCase):
         self.assertNotIn("internal::storage_base_free", names({"internal::storage_t"}))
 
 
-def run_check(rows, classes="", files=None):
-    declarations = check_api_map.parse(check_api_map.tokenize(HEADER))
+def run_check(rows, classes="", files=None, header=HEADER):
+    declarations = check_api_map.parse(check_api_map.tokenize(header))
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         for path, text in (files or {"dev/storage.h": "struct storage_t { void insert(); };"}).items():
@@ -197,6 +197,24 @@ class Check(unittest.TestCase):
             with self.subTest(text=text):
                 errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
                 self.assertEqual(errors, [])
+
+    def test_a_name_the_owner_rejected_fails_with_any_row(self):
+        header = HEADER.replace("            using base::drop_table;\n",
+                                "            using base::drop_table;\n            template<class O> void create_table() {}\n")
+        storage = "| `internal::storage_t` | `storage_t` | `dev/storage.h` |  |  |\n"
+        drop = "| `internal::storage_t::drop_table` | `storage_t::drop_table` | `dev/storage.h` |  |  |\n"
+        insert = "| `internal::storage_t::insert` | `storage_t::insert` | `dev/storage.h` |  |  |\n"
+        files = {"dev/storage.h": "auto make_storage(); struct storage_t { void insert(); void drop_table();"
+                                  " void create_table(); };"}
+        for row in ("| `internal::storage_t::create_table` |  |  | new, 2026-12-20, the owner on #1 |  |\n",
+                    "| `internal::storage_t::create_table` | `storage_t::create_table` | `dev/storage.h` |  |  |\n",
+                    "| `internal::storage_t::create_table` |  |  | pending, 2026-12-19, ask |  |\n",
+                    ""):
+            with self.subTest(row=row):
+                errors, _ = run_check(FULL + [STORAGE, storage, drop, insert, row], CLASSES, files, header)
+                rejected = [e for e in errors if "internal::storage_t::create_table (function) is a name the owner"
+                            " rejected" in e]
+                self.assertEqual(len(rejected), 1, errors)
 
     def test_a_new_name_needs_a_date_and_an_approval(self):
         rows = FULL[1:] + [STORAGE, "| `libpq_api` |  |  | new |  |\n"]

@@ -13,7 +13,9 @@ CI runs it against sqlite_orm `dev` and fails when
   declaration, nor is one in a function body, in a private or protected section or an out-of-class definition);
 - a `new` row has no date or no reference to the approval;
 - a `pending` row names something outside of the closed list `WAITING_NAMES` in `scripts/check_api_map.py` (the 28
-  names of 2026-12-19) or is dated after 2026-12-19.
+  names of 2026-12-19) or is dated after 2026-12-19;
+- a public name is one the owner rejected, listed in `REJECTED_NAMES` of `scripts/check_api_map.py`, whatever its row
+  says: `create_table` (2026-12-19, tables are made by `sync_schema` only, as in sqlite_orm). The list only grows.
 
 What counts as public: the classes, enums, aliases, functions and constants of the namespace `psql_orm` outside of
 `internal` (and the global namespace of the header), the public members of those classes, and the classes of
