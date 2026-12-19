@@ -8,8 +8,9 @@ declared, or, for a name sqlite_orm does not have, the status `new` with the dat
 CI runs it against sqlite_orm `dev` and fails when
 
 - a public name has no row, or a row names something that is not in the API;
-- the file of sqlite_orm does not exist, or it does not declare the name of sqlite_orm (a mention in a comment, a
-  string, a call or a qualifier is not a declaration);
+- the file of sqlite_orm does not exist, or it does not declare the name of sqlite_orm where its user reaches it:
+  in a namespace or in a public section of a class (a mention in a comment, a string, a call or a qualifier is not a
+  declaration, nor is one in a function body, in a private or protected section or an out-of-class definition);
 - a `new` row has no date or no reference to the approval;
 - a `pending` row names something outside of the closed list `WAITING_NAMES` in `scripts/check_api_map.py` (the 28
   names of 2026-12-19) or is dated after 2026-12-19.

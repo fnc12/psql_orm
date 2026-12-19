@@ -144,7 +144,10 @@ class Check(unittest.TestCase):
                      "void f() { return internal::make_storage(1, make_storage(2)); }",
                      "using make_storage_t = decltype(make_storage());",
                      "using make_storage::type;",
-                     "if (make_storage == other) {}"):
+                     "if (make_storage == other) {}",
+                     "void storage_t::make_storage() {}",
+                     "void f() { int make_storage = 1; }",
+                     "auto f = [] { auto make_storage(int); };"):
             with self.subTest(text=text):
                 errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
                 self.assertEqual(len(errors), 1)
@@ -162,9 +165,35 @@ class Check(unittest.TestCase):
                      "template<class O, std::enable_if_t<(sizeof(O) > 2), bool> = true>\n"
                      "internal::storage_t<O> make_storage(O o) { return {o}; }",
                      "const std::string &make_storage() const;",
-                     "void storage_t::make_storage() {}",
                      "SQLITE_ORM_INLINE_VAR constexpr int make_storage = 1;",
                      "inline constexpr internal::make_storage_t make_storage{};"):
+            with self.subTest(text=text):
+                errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
+                self.assertEqual(errors, [])
+
+    def test_a_name_sqlite_orm_declares_out_of_reach(self):
+        for text in ("class s { void make_storage(); };",
+                     "struct s { private: void make_storage(); };",
+                     "struct s { protected: void make_storage(); };",
+                     "union s { private: void make_storage(); };",
+                     "struct s { public: void a() {} private: template<class O> void make_storage() {} };",
+                     "struct s { private: struct n { void make_storage(); }; };",
+                     "class s { enum e { make_storage }; };",
+                     "struct s { private: using make_storage = int; };"):
+            with self.subTest(text=text):
+                errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
+                self.assertEqual(len(errors), 1)
+                self.assertIn("make_storage is not declared in dev/storage.h of sqlite_orm", errors[0])
+
+    def test_a_name_sqlite_orm_declares_in_a_public_section(self):
+        for text in ("struct s { private: int a; public: void make_storage(); };",
+                     "class s { int a; public: void make_storage(); };",
+                     "class s { public: struct n { void make_storage(); }; };",
+                     "class s : public base { public:\n#if A\n  void f() { auto l = [](int) {\n#else\n"
+                     "  void f() { auto l = [] {\n#endif\n  }; }\n  void make_storage();\n};",
+                     "#ifdef A\nclass s {\n#else\nclass s : b {\n#endif\n public: void make_storage(); };",
+                     "struct s {\n#if A\n public:\n#endif\n void make_storage(); };",
+                     "class s { public: enum e { make_storage }; };"):
             with self.subTest(text=text):
                 errors, _ = run_check(FULL + [STORAGE], files={"dev/storage.h": text})
                 self.assertEqual(errors, [])

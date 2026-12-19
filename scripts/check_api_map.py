@@ -8,8 +8,9 @@ map. It fails when
 
   * a public name has no row in the map;
   * a row names something that is not in the public API (the map does not keep names that are gone);
-  * the file of sqlite_orm in a row does not exist, or it does not declare the name of sqlite_orm (a mention in a
-    comment, a string, a call or a qualifier is not a declaration);
+  * the file of sqlite_orm in a row does not exist, or it does not declare the name of sqlite_orm where its user
+    reaches it: in a namespace or in a public section of a class (a mention in a comment, a string, a call or a
+    qualifier is not a declaration, nor is one in a function body or in a private or protected section);
   * a new name has no date or no reference to the approval;
   * a row waits for the owner (`pending`) and its name is not one of WAITING_NAMES, the names of the day the map was
     made, or its date is after that day: the list only shrinks;
@@ -33,6 +34,7 @@ listed. Overloads share one row: the map is about names, the signatures are in t
 """
 
 import argparse
+import copy
 import pathlib
 import re
 import sys
@@ -49,11 +51,21 @@ SPECIFIERS = {"inline", "static", "constexpr", "consteval", "constinit", "extern
               "typename", "const", "volatile", "unsigned", "signed"}
 
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-TOKEN = re.compile(r"[A-Za-z_]\w*|\d[\w.']*|::|->|\.\.\.|\S")
+TOKEN = re.compile(r"#\w+|[A-Za-z_]\w*|\d[\w.']*|::|->|\.\.\.|\S")
 
 
-def strip_source(text):
-    """Blanks out comments, string and character literals and preprocessor lines, keeping the line breaks."""
+# the conditional directives tokenize() keeps with `directives`, by the token each of them leaves
+CONDITIONALS = {"if": "#if", "ifdef": "#if", "ifndef": "#if", "elif": "#else", "elifdef": "#else",
+                "elifndef": "#else", "else": "#else", "endif": "#endif"}
+DIRECTIVES = set(CONDITIONALS.values())
+
+
+def strip_source(text, directives=False):
+    """Blanks out comments, string and character literals and preprocessor lines, keeping the line breaks.
+
+    With `directives` a conditional directive leaves its token instead: #if (also #ifdef, #ifndef), #else (also
+    #elif) or #endif.
+    """
     out = []
     i = 0
     n = len(text)
@@ -62,6 +74,9 @@ def strip_source(text):
         c = text[i]
         if line_start and c == "#":
             # a preprocessor directive with its continuation lines
+            directive = re.match(r"#\s*(\w+)", text[i:i + 64])
+            if directives and directive and directive.group(1) in CONDITIONALS:
+                out.append(CONDITIONALS[directive.group(1)] + " ")
             while i < n and text[i] != "\n":
                 if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
                     out.append("\n")
@@ -114,9 +129,9 @@ def strip_source(text):
     return "".join(out)
 
 
-def tokenize(text):
+def tokenize(text, directives=False):
     tokens = []
-    for number, line in enumerate(strip_source(text).split("\n"), start=1):
+    for number, line in enumerate(strip_source(text, directives).split("\n"), start=1):
         for match in TOKEN.finditer(line):
             tokens.append((match.group(0), number))
     return tokens
@@ -522,20 +537,94 @@ def enumerators(tokens):
     return found
 
 
+def reachable(tokens):
+    """The indices of the tokens a user of the file reaches: those of namespaces and of the public sections of classes.
+
+    The tokens of a function body, of an initializer, of a lambda and of the private and protected sections of a
+    class (the first section of a class is private, of a struct and a union public) are not reachable, and neither
+    are the ones of a class nested in such a section. Each branch of #if/#else/#endif starts from the scopes of #if,
+    and after #endif the scopes are the ones of the first branch: the branches open and close braces of their own
+    (a lambda written twice for two compilers). A brace that closes more than was opened is ignored.
+    `tokens` come from tokenize(text, directives=True).
+    """
+    def reaches(scope):
+        kind, opened, public = scope
+        return opened and kind != "body" and (kind != "class" or public)
+
+    found = set()
+    # each scope: [kind, opened where a user reaches it, the section of a class is public]; the kind is "namespace",
+    # "class", "enum" or "body"
+    stack = [["namespace", True, True]]
+    # each open #if: the scopes where it began and where its first branch ended
+    branches = []
+    head = 0  # the first token of the current declaration
+    for i, (t, _) in enumerate(tokens):
+        if t == "#if":
+            branches.append([copy.deepcopy(stack), None])
+            continue
+        if t == "#else":
+            if branches:
+                if branches[-1][1] is None:
+                    branches[-1][1] = stack
+                stack = copy.deepcopy(branches[-1][0])
+            continue
+        if t == "#endif":
+            if branches:
+                began, first = branches.pop()
+                if first is not None:
+                    stack = first
+            continue
+        scope = stack[-1]
+        if t == "{":
+            words = [w for w, _ in strip_prefix([x for x in tokens[head:i] if x[0] not in DIRECTIVES])]
+            inside = reaches(scope) and words.count("(") <= words.count(")")
+            if scope[0] == "body" or not words:
+                stack.append(["body", False, False])
+            elif words[0] in CLASS_KEYS and "=" not in words:
+                stack.append(["class", inside, words[0] != "class"])
+            elif "enum" in words[:2]:
+                stack.append(["enum", inside, True])
+            elif ("namespace" in words[:2] and "(" not in words) or words[0] == "extern":
+                stack.append(["namespace", inside, True])
+            else:
+                stack.append(["body", False, False])
+            head = i + 1
+            continue
+        if t == "}":
+            if len(stack) > 1:
+                stack.pop()
+            head = i + 1
+            continue
+        if t == ";":
+            head = i + 1
+            continue
+        if scope[0] == "class" and all(x[0] in DIRECTIVES for x in tokens[head:i]) and t in ("public", "private", "protected") and \
+                i + 1 < len(tokens) and tokens[i + 1][0] == ":":
+            scope[2] = t == "public"
+            head = i + 2
+            continue
+        if reaches(scope):
+            found.add(i)
+    return found
+
+
 def declared_in(name, text):
-    """Whether `text` declares the last word of `name`; a mention in a comment, a string or a call is not enough.
+    """Whether `text` declares the last word of `name` where a user reaches it; a mention is not enough.
 
     A declaration is the word after struct/class/union/enum or using (using x = ..., using base::x;), the word of a
-    function or of a variable after its type (auto x(...), std::string x(...), constexpr int x = 1, a::b x{}), an
-    out-of-class definition (void a::x(...)) or an enumerator. The word is the last one of the name, so a member
-    or a local variable of the same name in that file also counts: the check catches a name the file only mentions,
-    calls or qualifies (a::x, using a::y), not a declaration of the same word in a wrong class.
+    function or of a variable after its type (auto x(...), std::string x(...), constexpr int x = 1, a::b x{}) or an
+    enumerator, in a namespace or in a public section of a class (see reachable()). A mention in a comment, a string,
+    a call or a qualifier (a::x) is not a declaration, a declaration in a function body or in a private or protected
+    section is not public, and an out-of-class definition (void a::x(...) {}) is not one either: the access of a
+    member is the one of its declaration in the class. The word is the last one of the name, so a public member of
+    the same name in another class of that file also counts.
     """
     word = bare_name(name).split("::")[-1]
-    tokens = tokenize(text)
+    tokens = tokenize(text, directives=True)
     listed = enumerators(tokens)
+    public = reachable(tokens)
     for k, (t, _) in enumerate(tokens):
-        if t != word:
+        if t != word or k not in public:
             continue
         if k in listed:
             return True
@@ -552,6 +641,8 @@ def declared_in(name, text):
         before = tokens[start - 1][0] if start > 0 else ""
         if before == "using":
             return True
+        if start != k:
+            continue  # a::x(...) is a call or an out-of-class definition
         if following == "=" and k + 2 < len(tokens) and tokens[k + 2][0] == "=":
             continue  # x == y
         if following in ("(", "=", "{"):
