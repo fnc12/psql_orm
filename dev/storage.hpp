@@ -1032,10 +1032,10 @@ namespace psql_orm {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
+                std::map<std::string, sync_schema_result> results;
                 try {
                     this->sync_enums(queries);
                     std::vector<table_plan> plans;
-                    std::map<std::string, sync_schema_result> results;
                     iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
                         const std::string quotedName = quote_identifier(table.name);
@@ -1065,14 +1065,9 @@ namespace psql_orm {
                         }
                         queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
                                         PGRES_COMMAND_OK);
-                        //  the enums created have OIDs now
-                        if (!this->enums_empty()) {
-                            this->connection.look_up_types();
-                        }
                     } else {
                         rollback_sync(queries, inTransaction);
                     }
-                    return results;
                 } catch (...) {
                     try {
                         rollback_sync(queries, inTransaction);
@@ -1081,6 +1076,11 @@ namespace psql_orm {
                     }
                     throw;
                 }
+                //  the enums created have OIDs now
+                if (apply && !enums_empty()) {
+                    this->connection.look_up_types();
+                }
+                return results;
             }
             
             static constexpr bool enums_empty() {

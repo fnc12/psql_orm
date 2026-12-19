@@ -513,10 +513,12 @@ namespace psql_orm {
      *  An enum declared with make_enum<E>(name, labels): the PostgreSQL enum type `name`, its value the label,
      *  in both directions (enum_send is the label as text). Its OID is looked up when the storage connects. A value
      *  without a label, or a label the declaration does not have, throws type_mismatch. Specialize
-     *  type_traits<E> to store an enum differently, for example as an integer.
+     *  type_traits<E> to store an enum differently, for example as an integer. std::byte, an enum too, is no enum
+     *  of PostgreSQL.
      */
     template<class E>
-    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value>> : internal::enum_type_traits_tag {
+    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value && !std::is_same<E, std::byte>::value>>
+        : internal::enum_type_traits_tag {
         static constexpr internal::enum_type_name<E> sql_type_name{};
         static constexpr Oid oid = 0;
 

@@ -1819,10 +1819,12 @@ namespace psql_orm {
      *  An enum declared with make_enum<E>(name, labels): the PostgreSQL enum type `name`, its value the label,
      *  in both directions (enum_send is the label as text). Its OID is looked up when the storage connects. A value
      *  without a label, or a label the declaration does not have, throws type_mismatch. Specialize
-     *  type_traits<E> to store an enum differently, for example as an integer.
+     *  type_traits<E> to store an enum differently, for example as an integer. std::byte, an enum too, is no enum
+     *  of PostgreSQL.
      */
     template<class E>
-    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value>> : internal::enum_type_traits_tag {
+    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value && !std::is_same<E, std::byte>::value>>
+        : internal::enum_type_traits_tag {
         static constexpr internal::enum_type_name<E> sql_type_name{};
         static constexpr Oid oid = 0;
 
@@ -9712,10 +9714,10 @@ namespace psql_orm {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
+                std::map<std::string, sync_schema_result> results;
                 try {
                     this->sync_enums(queries);
                     std::vector<table_plan> plans;
-                    std::map<std::string, sync_schema_result> results;
                     iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
                         const std::string quotedName = quote_identifier(table.name);
@@ -9745,14 +9747,9 @@ namespace psql_orm {
                         }
                         queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
                                         PGRES_COMMAND_OK);
-                        //  the enums created have OIDs now
-                        if (!this->enums_empty()) {
-                            this->connection.look_up_types();
-                        }
                     } else {
                         rollback_sync(queries, inTransaction);
                     }
-                    return results;
                 } catch (...) {
                     try {
                         rollback_sync(queries, inTransaction);
@@ -9761,6 +9758,11 @@ namespace psql_orm {
                     }
                     throw;
                 }
+                //  the enums created have OIDs now
+                if (apply && !enums_empty()) {
+                    this->connection.look_up_types();
+                }
+                return results;
             }
             
             static constexpr bool enums_empty() {
