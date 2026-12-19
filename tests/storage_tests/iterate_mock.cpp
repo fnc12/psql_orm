@@ -447,3 +447,33 @@ TEST_CASE("iterate: the storage destroyed during an iteration, connection_error 
     REQUIRE(connectionCalls().empty());
     REQUIRE(LibpqFake::liveResults == 0);
 }
+
+TEST_CASE("iterate: an iterator of an iteration over, destroyed during the next one, leaves it busy") {
+    LibpqFake::reset();
+    auto storage = makeIterateStorage();
+    storage.open();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    auto view = storage.iterate<User>();
+    auto first = view.begin();
+    //  a copy shares the stream and keeps it after the first reaches the end
+    std::optional<decltype(first)> over;
+    over.emplace(first);
+    ++first;
+    REQUIRE(first == view.end());
+    LibpqProxy::calls.clear();
+
+    LibpqFake::replies.push_back(usersResult(PGRES_SINGLE_TUPLE, {1}));
+    LibpqFake::replies.push_back(usersResult(PGRES_TUPLES_OK, {}));
+    {
+        auto it = storage.iterate<User>().begin();
+        over.reset();
+        REQUIRE((*it).id == 1);
+        REQUIRE_THROWS_MATCHES(storage.get_all<User>(), std::system_error,
+                               isOrmError(orm_error_code::connection_busy));
+    }
+    REQUIRE(connectionCalls() ==
+            std::vector<LibpqProxy::Call>{sent(usersSql), singleRowMode(), getResult(), getResult(), getResult()});
+    requireConnectionReady(storage);
+}

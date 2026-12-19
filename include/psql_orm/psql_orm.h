@@ -2322,6 +2322,10 @@ namespace psql_orm {
             }
 
             void end() noexcept {
+                //  a stream over already must not free the connection of the next iteration
+                if (this->finished) {
+                    return;
+                }
                 this->finished = true;
                 if (this->is_connected()) {
                     this->connectionLink->busy = false;
