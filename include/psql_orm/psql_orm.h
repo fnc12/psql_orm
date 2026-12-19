@@ -715,6 +715,18 @@ struct libpq_api {
                                 int resultFormat);
     //  libpq 17 (LIBPQ_HAS_CLOSE_PREPARED, D3); nullptr with an older libpq, which closes with `DEALLOCATE`
     PGresult* (*PQclosePrepared)(PGconn *conn, const char *stmtName);
+    int (*PQsendQueryParams)(PGconn *conn,
+                             const char *command,
+                             int nParams,
+                             const Oid *paramTypes,
+                             const char *const *paramValues,
+                             const int *paramLengths,
+                             const int *paramFormats,
+                             int resultFormat);
+    int (*PQsetSingleRowMode)(PGconn *conn);
+    //  libpq 17 (LIBPQ_HAS_CHUNK_MODE, D3); nullptr with an older libpq, which iterates in single-row mode
+    int (*PQsetChunkedRowsMode)(PGconn *conn, int chunkSize);
+    PGresult* (*PQgetResult)(PGconn *conn);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -748,6 +760,14 @@ PQclosePrepared(::PQclosePrepared),
 #else
 PQclosePrepared(nullptr),
 #endif
+PQsendQueryParams(::PQsendQueryParams),
+PQsetSingleRowMode(::PQsetSingleRowMode),
+#ifdef LIBPQ_HAS_CHUNK_MODE
+PQsetChunkedRowsMode(::PQsetChunkedRowsMode),
+#else
+PQsetChunkedRowsMode(nullptr),
+#endif
+PQgetResult(::PQgetResult),
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
