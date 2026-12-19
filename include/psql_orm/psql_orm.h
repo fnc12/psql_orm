@@ -5750,7 +5750,8 @@ namespace psql_orm {
                         if (this->stream->row_index() == 0) {
                             check_columns(*this->table, rows);
                         }
-                        this->current = std::make_shared<O>(read_object<O>(*this->table, rows, this->stream->row_index()));
+                        const int row = this->stream->row_index();
+                        this->current = std::make_shared<O>(read_object<O>(*this->table, rows, row));
                         return;
                     }
                 } catch (...) {
