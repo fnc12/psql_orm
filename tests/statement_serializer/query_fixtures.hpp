@@ -50,3 +50,13 @@ namespace query_fixtures {
                                                     values);
     }
 }
+
+namespace query_fixtures {
+    /**
+     *  The SQL of a select or a compound select over the tables.
+     */
+    template<class Q>
+    psql_orm::internal::select_statement serialize_query(psql_orm::internal::parameters &values, const Q &query) {
+        return psql_orm::internal::serialize_query(tables, query, values);
+    }
+}

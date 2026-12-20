@@ -156,18 +156,26 @@ namespace psql_orm {
              *  group_by(&User::id).having(...), order_by(...), limit(...))` a std::tuple per row. The clauses are
              *  taken in any order and each, but the joins, at most once. A column that an outer join can leave NULL
              *  is read as std::optional; an expression other than a column, a constant, an aggregate or cast<T>(...)
-             *  is selected through cast<T>(...).
+             *  is selected through cast<T>(...). `select(union_(select(...), select(...)))` gives the rows of a
+             *  compound select, as those of its first query.
              */
             template<class S, class ...Args>
             auto select(S selected, const Args &...args) {
-                using Selected = selected_t<S>;
-                const Selected expressions = make_selected(std::move(selected));
-                
                 parameters values;
-                const select_statement statement =
-                    serialize_select(this->tables, expressions, std::forward_as_tuple(args...), values);
-                auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
-                return read_selected<Selected, Args...>(queryResult, statement.names);
+                if constexpr (is_compound<S>::value) {
+                    static_assert(sizeof...(Args) == 0,
+                                  "a compound select takes no clauses: they go into its queries");
+                    const select_statement statement = serialize_query(this->tables, selected, values);
+                    auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
+                    return read_query<S>(queryResult, statement.names);
+                } else {
+                    using Selected = selected_t<S>;
+                    const Selected expressions = make_selected(std::move(selected));
+                    const select_statement statement =
+                        serialize_select(this->tables, expressions, std::forward_as_tuple(args...), values);
+                    auto queryResult = this->get_executor().execute(statement.sql, values, PGRES_TUPLES_OK);
+                    return read_selected<Selected, std::tuple<Args...>>(queryResult, statement.names);
+                }
             }
             
             /**
@@ -1038,13 +1046,27 @@ namespace psql_orm {
                 return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
             }
             
-            template<class Selected, class ...Args>
+            template<class Selected, class Clauses>
             static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
-                using Fields = typename select_fields<Selected, joins_of_t<Args...>>::type;
+                using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>>::type;
                 if constexpr (is_columns<Selected>::value) {
                     return row_reader<Fields>::read_all_tuples(queryResult, names);
                 } else {
                     return read_rows<Fields>(queryResult, names);
+                }
+            }
+            
+            /**
+             *  The rows of a select or a compound select, as those of its first query.
+             */
+            template<class Q>
+            static auto read_query(const result &queryResult, const std::vector<std::string> &names) {
+                if constexpr (is_compound<Q>::value) {
+                    std::vector<typename query_row<Q>::type> rows =
+                        read_query<std::tuple_element_t<0, typename Q::queries_type>>(queryResult, names);
+                    return rows;
+                } else {
+                    return read_selected<typename Q::selected_type, typename Q::clauses_type>(queryResult, names);
                 }
             }
             
@@ -1176,6 +1198,14 @@ namespace psql_orm {
                 return std::move(serialized.sql);
             }
             
+            template<class ...Qs>
+            std::string serialize_statement(const compound_t<Qs...> &statement, parameters &values,
+                                            std::vector<std::string> &names) const {
+                select_statement serialized = serialize_query(this->tables, statement, values);
+                names = std::move(serialized.names);
+                return std::move(serialized.sql);
+            }
+            
             /**
              *  The status of a successful result of the statement: rows for what reads them, none otherwise.
              */
@@ -1202,6 +1232,11 @@ namespace psql_orm {
             
             template<class S, class ...Args>
             ExecStatusType expected_status(const select_t<S, Args...> &) const {
+                return PGRES_TUPLES_OK;
+            }
+            
+            template<class ...Qs>
+            ExecStatusType expected_status(const compound_t<Qs...> &) const {
                 return PGRES_TUPLES_OK;
             }
             
@@ -1235,7 +1270,13 @@ namespace psql_orm {
             template<class S, class ...Args>
             auto read_statement(const select_t<S, Args...> &, const result &queryResult,
                                 const std::vector<std::string> &names) const {
-                return read_selected<S, Args...>(queryResult, names);
+                return read_selected<S, std::tuple<Args...>>(queryResult, names);
+            }
+            
+            template<class ...Qs>
+            auto read_statement(const compound_t<Qs...> &, const result &queryResult,
+                                const std::vector<std::string> &names) const {
+                return read_query<compound_t<Qs...>>(queryResult, names);
             }
         };
     }

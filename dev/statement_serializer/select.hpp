@@ -20,6 +20,7 @@
 #include "../prepared/statements.hpp"
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
+#include "../statements/compound.hpp"
 #include "conditions.hpp"
 #include "query_expression.hpp"
 #include "quote_identifier.hpp"
@@ -399,9 +400,63 @@ namespace psql_orm {
             return statement;
         }
 
+        /**
+         *  Whether a query in a compound select needs parentheses: a compound, and a select with ORDER BY, LIMIT or
+         *  OFFSET, which would otherwise apply to the whole compound or not parse.
+         */
+        template<class Q>
+        struct is_parenthesized_in_compound : is_compound<Q> {};
+
+        template<class S, class ...Args>
+        struct is_parenthesized_in_compound<select_t<S, Args...>> {
+            using check = tuple_conditions_check<std::tuple<Args...>>;
+            static constexpr bool value = check::orders > 0 || check::limits > 0 || check::offsets > 0;
+        };
+
+        template<class Tables, class Q>
+        select_statement serialize_query(const Tables &tables, const Q &query, parameters &values);
+
+        /**
+         *  `query UNION query ...`, the names those of the first query.
+         */
+        template<class Tables, class ...Qs>
+        select_statement serialize_compound(const Tables &tables, const compound_t<Qs...> &compound,
+                                            parameters &values) {
+            select_statement statement;
+            bool first = true;
+            iterate_tuple(compound.queries, [&tables, &compound, &values, &statement, &first](auto &query) {
+                using Q = std::decay_t<decltype(query)>;
+                select_statement serialized = serialize_query(tables, query, values);
+                if (first) {
+                    statement.names = std::move(serialized.names);
+                } else {
+                    statement.sql += " " + std::string(compound.keyword) + " ";
+                }
+                first = false;
+                if constexpr (is_parenthesized_in_compound<Q>::value) {
+                    statement.sql += "(" + serialized.sql + ")";
+                } else {
+                    statement.sql += serialized.sql;
+                }
+            });
+            return statement;
+        }
+
+        /**
+         *  The SQL of a select or a compound select and the names of its selected expressions.
+         */
+        template<class Tables, class Q>
+        select_statement serialize_query(const Tables &tables, const Q &query, parameters &values) {
+            if constexpr (is_compound<Q>::value) {
+                return serialize_compound(tables, query, values);
+            } else {
+                return serialize_select(tables, query.selected, query.clauses, values);
+            }
+        }
+
         template<class Tables, class Q>
         std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values) {
-            return serialize_select(tables, query.selected, query.clauses, values).sql;
+            return serialize_query(tables, query, values).sql;
         }
 
         /**
@@ -410,6 +465,14 @@ namespace psql_orm {
         template<class Tables, class S, class ...Args>
         struct query_expression_serializer<Tables, select_t<S, Args...>> {
             static std::string serialize(const Tables &tables, const select_t<S, Args...> &query, parameters &values,
+                                         bool) {
+                return "(" + serialize_subquery(tables, query, values) + ")";
+            }
+        };
+
+        template<class Tables, class ...Qs>
+        struct query_expression_serializer<Tables, compound_t<Qs...>> {
+            static std::string serialize(const Tables &tables, const compound_t<Qs...> &query, parameters &values,
                                          bool) {
                 return "(" + serialize_subquery(tables, query, values) + ")";
             }

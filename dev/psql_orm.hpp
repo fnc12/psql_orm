@@ -32,5 +32,6 @@
 #include "statements/returning.hpp"
 #include "statements/conditions.hpp"
 #include "statements/select.hpp"
+#include "statements/compound.hpp"
 #include "prepared/statements.hpp"
 #include "prepared/prepared_statement.hpp"

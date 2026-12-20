@@ -15,6 +15,7 @@
 #include "../statements/conditions.hpp"
 #include "../statements/on_conflict.hpp"
 #include "../statements/select.hpp"
+#include "../statements/compound.hpp"
 #include "statements.hpp"
 
 namespace psql_orm {
@@ -378,6 +379,16 @@ namespace psql_orm {
                                       bound_values_of_kind<order_by_clauses>(statement.clauses),
                                       bound_values_of_kind<limit_clauses>(statement.clauses),
                                       bound_values_of_kind<offset_clauses>(statement.clauses));
+            }
+        };
+
+        /**
+         *  The values of the queries of a compound select, in their order.
+         */
+        template<class ...Qs>
+        struct bound_values<compound_t<Qs...>> {
+            static auto of(compound_t<Qs...> &compound) {
+                return bound_values_of_all(compound.queries);
             }
         };
     }

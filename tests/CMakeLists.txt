@@ -38,6 +38,7 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqProxy.cpp
         schema/create_table_tests.cpp
         schema/table_tests.cpp
+        statement_serializer/compound_tests.cpp
         statement_serializer/conditions_tests.cpp
         statement_serializer/query_expression_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
@@ -116,4 +117,5 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_isolations "one isolation::.*, one access::.*and one deferrable.* at most")
     psql_orm_compile_fail(get_beyond_values "get<N>.statement.: N must be less than the number of values of the statement")
     psql_orm_compile_fail(prepared_remove_all_with_limit "remove_all takes where.*: DELETE of PostgreSQL has no ORDER BY")
+    psql_orm_compile_fail(compound_of_other_types "the queries of a compound select select the same C.. types")
 endif()

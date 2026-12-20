@@ -2,13 +2,15 @@
 
 #include <optional>  //  std::optional
 #include <tuple>  //  std::tuple, std::tuple_cat
-#include <type_traits>  //  std::conditional_t, std::is_same, std::integral_constant, std::disjunction
+#include <type_traits>  //  std::conditional_t, std::is_same, std::integral_constant, std::disjunction,
+                        //  std::conjunction
 #include <utility>  //  std::declval
 
 #include "../column_traits.hpp"
 #include "../expressions/expression.hpp"
 #include "../expressions/expression_type.hpp"
 #include "../prepared/statements.hpp"
+#include "compound.hpp"
 #include "../types/nullable.hpp"
 #include "select.hpp"
 
@@ -21,6 +23,20 @@ namespace psql_orm {
         template<class ...Args>
         using joins_of_t = decltype(std::tuple_cat(
             std::declval<std::conditional_t<is_join<Args>::value, std::tuple<Args>, std::tuple<>>>()...));
+
+        template<class Clauses>
+        struct clauses_joins;
+
+        template<class ...Args>
+        struct clauses_joins<std::tuple<Args...>> {
+            using type = joins_of_t<Args...>;
+        };
+
+        /**
+         *  joins_of_t of a std::tuple of the clauses of a select.
+         */
+        template<class Clauses>
+        using clauses_joins_t = typename clauses_joins<Clauses>::type;
 
         template<class O, class Joins>
         struct is_joined;
@@ -97,7 +113,8 @@ namespace psql_orm {
         };
 
         /**
-         *  The fields of a row of a query: those of its selected expressions.
+         *  The fields of a row of a query: those of the selected expressions of a select, of the first query of a
+         *  compound, whose queries select the same C++ types.
          */
         template<class Q>
         struct query_fields;
@@ -105,6 +122,31 @@ namespace psql_orm {
         template<class S, class ...Args>
         struct query_fields<select_t<S, Args...>> {
             using type = typename select_fields<S, joins_of_t<Args...>>::type;
+        };
+
+        template<class Q, class ...Qs>
+        struct query_fields<compound_t<Q, Qs...>> {
+            using type = typename query_fields<Q>::type;
+            static_assert(std::conjunction<std::is_same<type, typename query_fields<Qs>::type>...>::value,
+                          "the queries of a compound select select the same C++ types: cast<T>(...) where they "
+                          "differ");
+        };
+
+        /**
+         *  A row of a query as storage.select returns it: as select_row, of the first query for a compound.
+         */
+        template<class Q>
+        struct query_row;
+
+        template<class S, class ...Args>
+        struct query_row<select_t<S, Args...>> {
+            using type = typename select_row<S, joins_of_t<Args...>>::type;
+        };
+
+        template<class Q, class ...Qs>
+        struct query_row<compound_t<Q, Qs...>> {
+            using fields_type = typename query_fields<compound_t<Q, Qs...>>::type;
+            using type = typename query_row<Q>::type;
         };
 
         /**
@@ -122,5 +164,8 @@ namespace psql_orm {
 
         template<class S, class ...Args>
         struct expression_type<select_t<S, Args...>> : subquery_value_type<select_t<S, Args...>> {};
+
+        template<class ...Qs>
+        struct expression_type<compound_t<Qs...>> : subquery_value_type<compound_t<Qs...>> {};
     }
 }
