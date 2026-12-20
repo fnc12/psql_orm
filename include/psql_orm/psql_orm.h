@@ -4858,6 +4858,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
         };
 
         struct condition_traits_base {
@@ -4866,6 +4867,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
         };
 
         template<class E>
@@ -4911,6 +4913,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
             static constexpr bool where_only = true;
         };
 
@@ -4924,7 +4927,9 @@ namespace psql_orm {
             static constexpr int orders = traits::orders + rest::orders;
             static constexpr int limits = traits::limits + rest::limits;
             static constexpr int offsets = traits::offsets + rest::offsets;
-            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
+            static constexpr int locks = traits::locks + rest::locks;
+            static constexpr bool where_only =
+                all_conditions && orders == 0 && limits == 0 && offsets == 0 && locks == 0;
         };
     }
 
@@ -7189,6 +7194,100 @@ namespace psql_orm {
 #include <type_traits>  //  std::decay_t, std::is_same
 
 
+// #include "statements/locking.hpp"
+
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `FOR UPDATE [OF "a", "b"] [NOWAIT | SKIP LOCKED]` and the other strengths of a row lock, a condition of
+         *  get_all, iterate and select: the rows read are locked until the end of the transaction. `Os`: the
+         *  tables of OF, all those of FROM without it.
+         */
+        template<class ...Os>
+        struct locking_t {
+            using objects_type = std::tuple<Os...>;
+
+            /**
+             *  `FOR UPDATE OF "jobs"`: only the rows of these tables are locked.
+             */
+            template<class O, class ...Rest>
+            locking_t<O, Rest...> of() const {
+                static_assert(sizeof...(Os) == 0, "one of<...>(): it takes several tables");
+                return {this->strength, this->wait};
+            }
+
+            /**
+             *  `NOWAIT`: a row locked by another transaction throws pg_error with sqlstate::lock_not_available
+             *  instead of waiting for it.
+             */
+            locking_t nowait() const {
+                locking_t result = *this;
+                result.wait = "NOWAIT";
+                return result;
+            }
+
+            /**
+             *  `SKIP LOCKED`: the rows locked by another transaction are left out, as a queue of jobs takes them.
+             */
+            locking_t skip_locked() const {
+                locking_t result = *this;
+                result.wait = "SKIP LOCKED";
+                return result;
+            }
+
+            std::string_view strength;
+            std::string_view wait;
+        };
+
+        template<class ...Os>
+        struct condition_traits<locking_t<Os...>> : condition_traits_base {
+            static constexpr int locks = 1;
+        };
+
+        template<class T>
+        struct is_locking : std::false_type {};
+
+        template<class ...Os>
+        struct is_locking<locking_t<Os...>> : std::true_type {};
+    }
+
+    /**
+     *  `FOR UPDATE`: `storage.get_all<Job>(where(c(&Job::done) == false), limit(10), for_update().skip_locked())`
+     *  inside a transaction, the rows to be changed locked against other writers until it ends. Several of them
+     *  lock the tables of their of<...>() differently.
+     */
+    inline internal::locking_t<> for_update() {
+        return {"UPDATE", {}};
+    }
+
+    /**
+     *  `FOR NO KEY UPDATE`: as FOR UPDATE, but a row can still be referenced by a foreign key meanwhile.
+     */
+    inline internal::locking_t<> for_no_key_update() {
+        return {"NO KEY UPDATE", {}};
+    }
+
+    /**
+     *  `FOR SHARE`: other transactions can read and share-lock the rows, not change them.
+     */
+    inline internal::locking_t<> for_share() {
+        return {"SHARE", {}};
+    }
+
+    /**
+     *  `FOR KEY SHARE`: as FOR SHARE, but other transactions can change the rows except their keys.
+     */
+    inline internal::locking_t<> for_key_share() {
+        return {"KEY SHARE", {}};
+    }
+}
+
 // #include "statement_serializer/query_expression.hpp"
 
 #include <string>  //  std::string
@@ -7525,6 +7624,30 @@ namespace psql_orm {
             return result;
         }
 
+        /**
+         *  ` FOR UPDATE OF "a" SKIP LOCKED` of each row lock among `conditions`, in their order; empty without one.
+         */
+        template<class Tables, class Conditions>
+        std::string serialize_locks(const Tables &tables, const Conditions &conditions) {
+            std::string result;
+            iterate_tuple(conditions, [&tables, &result](auto &condition) {
+                using C = std::decay_t<decltype(condition)>;
+                if constexpr (condition_traits<C>::locks > 0) {
+                    result += " FOR " + std::string(condition.strength);
+                    bool first = true;
+                    iterate_tuple(typename C::objects_type{}, [&tables, &result, &first](auto object) {
+                        result += first ? " OF " : ", ";
+                        first = false;
+                        result += quote_identifier(find_table_by_object<decltype(object)>(tables).name);
+                    });
+                    if (!condition.wait.empty()) {
+                        result += " " + std::string(condition.wait);
+                    }
+                }
+            });
+            return result;
+        }
+
         template<class Tuple>
         struct tuple_conditions_check;
 
@@ -7532,15 +7655,15 @@ namespace psql_orm {
         struct tuple_conditions_check<std::tuple<Cs...>> : conditions_check<std::decay_t<Cs>...> {};
 
         /**
-         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m` of a tuple of conditions, in this order whatever the order
-         *  of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
+         *  ` WHERE ... ORDER BY ... LIMIT $n OFFSET $m FOR UPDATE` of a tuple of conditions, in this order whatever
+         *  the order of the arguments, so that the numbers of the parameters follow the text; empty without conditions.
          */
         template<class Tables, class Conditions>
         std::string serialize_conditions(const Tables &tables, const Conditions &conditions, parameters &values) {
             using check = tuple_conditions_check<Conditions>;
             static_assert(check::all_conditions,
-                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...) or "
-                          "offset(...)");
+                          "a condition is expected: where(...), order_by(...), multi_order_by(...), limit(...), "
+                          "offset(...) or a row lock, for_update()");
             static_assert(check::wheres <= 1, "one where(...): join the conditions with && or ||");
             static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
             static_assert(check::limits <= 1, "one limit(...)");
@@ -7549,6 +7672,7 @@ namespace psql_orm {
             //  one statement each: the parameters are numbered in the order of the text
             std::string result = serialize_where(tables, conditions, values);
             result += serialize_order_by_limit_offset(tables, conditions, values);
+            result += serialize_locks(tables, conditions);
             return result;
         }
     }
@@ -7859,8 +7983,8 @@ namespace psql_orm {
 
         /**
          *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
-         *  OFFSET $m` of the selected expressions and the clauses, in this order whatever the order of the arguments,
-         *  so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the order of
+         *  the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
          *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
          *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
          *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
@@ -7873,7 +7997,8 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...), offset(...) or distinct_on(...)");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...), distinct_on(...) or a row lock, "
+                          "for_update()");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
@@ -7974,6 +8099,7 @@ namespace psql_orm {
                 }
             });
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
+            statement.sql += serialize_locks(tables, clauses);
             return statement;
         }
 
@@ -9734,7 +9860,7 @@ namespace psql_orm {
                     first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
                 static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
                               "remove_all takes where(...), then returning(...): DELETE of PostgreSQL has no ORDER BY, "
-                              "LIMIT or OFFSET");
+                              "LIMIT, OFFSET or row lock");
                 
                 parameters values;
                 std::string sql = this->remove_all_sql(table, conditions, values);
@@ -9899,7 +10025,7 @@ namespace psql_orm {
                     first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
                 static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
                               "update_all takes set(...), where(...), then returning(...): UPDATE of PostgreSQL has no "
-                              "ORDER BY, LIMIT or OFFSET");
+                              "ORDER BY, LIMIT, OFFSET or row lock");
                 
                 parameters values;
                 std::string sql = this->update_all_sql(table, assigns, conditions, values);
@@ -10804,7 +10930,8 @@ namespace psql_orm {
             std::string serialize_statement(const remove_all_t<O, Cs...> &statement, parameters &values,
                                             std::vector<std::string> &) const {
                 static_assert(conditions_check<Cs...>::where_only,
-                              "remove_all takes where(...): DELETE of PostgreSQL has no ORDER BY, LIMIT or OFFSET");
+                              "remove_all takes where(...): DELETE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row "
+                              "lock");
                 return this->remove_all_sql(find_table_by_object<O>(this->tables), statement.conditions, values);
             }
             
@@ -10812,8 +10939,8 @@ namespace psql_orm {
             std::string serialize_statement(const update_all_t<set_t<As...>, Cs...> &statement, parameters &values,
                                             std::vector<std::string> &) const {
                 static_assert(conditions_check<Cs...>::where_only,
-                              "update_all takes set(...), where(...): UPDATE of PostgreSQL has no ORDER BY, LIMIT or "
-                              "OFFSET");
+                              "update_all takes set(...), where(...): UPDATE of PostgreSQL has no ORDER BY, LIMIT, "
+                              "OFFSET or row lock");
                 using First = std::tuple_element_t<0, std::tuple<As...>>;
                 using O = member_object_type_t<typename First::left_type::member_pointer_t>;
                 return this->update_all_sql(find_table_by_object<O>(this->tables),

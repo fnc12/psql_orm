@@ -41,6 +41,7 @@ if(PSQL_ORM_BUILD_TESTS)
         statement_serializer/compound_tests.cpp
         statement_serializer/conditions_tests.cpp
         statement_serializer/distinct_tests.cpp
+        statement_serializer/locking_tests.cpp
         statement_serializer/query_expression_tests.cpp
         statement_serializer/quote_identifier_tests.cpp
         statement_serializer/select_tests.cpp
@@ -103,8 +104,8 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(do_update_without_target "ON CONFLICT DO UPDATE needs a target")
     psql_orm_compile_fail(upsert_without_action "upsert needs on_conflict.*do_nothing.*or on_conflict.*do_update")
     psql_orm_compile_fail(returning_other_table "returning.*names columns of the written table")
-    psql_orm_compile_fail(remove_all_with_limit "DELETE of PostgreSQL has no ORDER BY, LIMIT or OFFSET")
-    psql_orm_compile_fail(update_all_with_order_by "UPDATE of PostgreSQL has no ORDER BY, LIMIT or OFFSET")
+    psql_orm_compile_fail(remove_all_with_limit "DELETE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row lock")
+    psql_orm_compile_fail(update_all_with_order_by "UPDATE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row lock")
     psql_orm_compile_fail(two_wheres "one where.*: join the conditions with && or")
     psql_orm_compile_fail(limit_and_offset "one offset.*: alone or in limit.count, offset.n.., not both")
     psql_orm_compile_fail(get_all_not_a_condition "a condition is expected: where")
@@ -120,4 +121,5 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(prepared_remove_all_with_limit "remove_all takes where.*: DELETE of PostgreSQL has no ORDER BY")
     psql_orm_compile_fail(compound_of_other_types "the queries of a compound select select the same C.. types")
     psql_orm_compile_fail(distinct_and_distinct_on "distinct.*or distinct_on.*, not both")
+    psql_orm_compile_fail(remove_all_with_lock "DELETE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row lock")
 endif()

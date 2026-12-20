@@ -244,6 +244,9 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `intersect` | `intersect` | `dev/ast/compound_operator.h` |  |  |
 | `except` | `except` | `dev/ast/compound_operator.h` |  |  |
 | `distinct` | `distinct` | `dev/ast/rowset_deduplicators.h` |  | `SELECT DISTINCT` and `count(DISTINCT ...)` |
+| `for_update` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `FOR UPDATE`, a condition of get_all, iterate and select; SQLite has no row locks |
+| `internal::locking_t` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | what `for_update()` returns, `for_update().skip_locked()` in the plan |
+| `internal::locking_t::skip_locked` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `SKIP LOCKED` |
 | `on_conflict` | `on_conflict` | `dev/ast/crud/upsert_clause.h` |  |  |
 | `internal::on_conflict_t` | `internal::conflict_target` | `dev/ast/crud/upsert_clause.h` |  | other name of the class, the user does not write it |
 | `internal::on_conflict_t::do_nothing` | `conflict_target::do_nothing` | `dev/ast/crud/upsert_clause.h` |  |  |
@@ -310,6 +313,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 - `internal::order_by_t`
 - `internal::group_by_t`
 - `internal::aggregate_t`
+- `internal::locking_t`
 - `internal::on_conflict_t`
 - `internal::referential_actions`
 - `internal::foreign_key_columns_t`

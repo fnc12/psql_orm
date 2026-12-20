@@ -101,7 +101,7 @@ namespace psql_orm {
                     first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
                 static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
                               "remove_all takes where(...), then returning(...): DELETE of PostgreSQL has no ORDER BY, "
-                              "LIMIT or OFFSET");
+                              "LIMIT, OFFSET or row lock");
                 
                 parameters values;
                 std::string sql = this->remove_all_sql(table, conditions, values);
@@ -266,7 +266,7 @@ namespace psql_orm {
                     first_arguments(arguments, std::make_index_sequence<sizeof...(Args) - (withReturning ? 1 : 0)>{});
                 static_assert(tuple_conditions_check<std::decay_t<decltype(conditions)>>::where_only,
                               "update_all takes set(...), where(...), then returning(...): UPDATE of PostgreSQL has no "
-                              "ORDER BY, LIMIT or OFFSET");
+                              "ORDER BY, LIMIT, OFFSET or row lock");
                 
                 parameters values;
                 std::string sql = this->update_all_sql(table, assigns, conditions, values);
@@ -1171,7 +1171,8 @@ namespace psql_orm {
             std::string serialize_statement(const remove_all_t<O, Cs...> &statement, parameters &values,
                                             std::vector<std::string> &) const {
                 static_assert(conditions_check<Cs...>::where_only,
-                              "remove_all takes where(...): DELETE of PostgreSQL has no ORDER BY, LIMIT or OFFSET");
+                              "remove_all takes where(...): DELETE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row "
+                              "lock");
                 return this->remove_all_sql(find_table_by_object<O>(this->tables), statement.conditions, values);
             }
             
@@ -1179,8 +1180,8 @@ namespace psql_orm {
             std::string serialize_statement(const update_all_t<set_t<As...>, Cs...> &statement, parameters &values,
                                             std::vector<std::string> &) const {
                 static_assert(conditions_check<Cs...>::where_only,
-                              "update_all takes set(...), where(...): UPDATE of PostgreSQL has no ORDER BY, LIMIT or "
-                              "OFFSET");
+                              "update_all takes set(...), where(...): UPDATE of PostgreSQL has no ORDER BY, LIMIT, "
+                              "OFFSET or row lock");
                 using First = std::tuple_element_t<0, std::tuple<As...>>;
                 using O = member_object_type_t<typename First::left_type::member_pointer_t>;
                 return this->update_all_sql(find_table_by_object<O>(this->tables),

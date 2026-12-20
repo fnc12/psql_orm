@@ -320,8 +320,8 @@ namespace psql_orm {
 
         /**
          *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
-         *  OFFSET $m` of the selected expressions and the clauses, in this order whatever the order of the arguments,
-         *  so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the order of
+         *  the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
          *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
          *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
          *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
@@ -334,7 +334,8 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...), offset(...) or distinct_on(...)");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...), distinct_on(...) or a row lock, "
+                          "for_update()");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
@@ -435,6 +436,7 @@ namespace psql_orm {
                 }
             });
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
+            statement.sql += serialize_locks(tables, clauses);
             return statement;
         }
 
