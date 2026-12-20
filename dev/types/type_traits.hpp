@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>  //  std::chrono::microseconds
 #include <cstddef>  //  std::size_t
 #include <cstdint>  //  std::uint8_t, std::uint16_t, std::uint32_t, std::uint64_t
 #include <cstring>  //  std::memcpy
@@ -15,6 +16,12 @@
 #include "big_endian.hpp"
 #include "numeric.hpp"
 #include "uuid.hpp"
+#include "calendar.hpp"
+#include "date.hpp"
+#include "time.hpp"
+#include "timestamp.hpp"
+#include "timestamptz.hpp"
+#include "interval.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -221,6 +228,28 @@ namespace psql_orm {
             }
             return result;
         }
+
+        /**
+         *  The text of an interval for a constant of the schema: every field with its sign, `+1 mons -2 days
+         *  +03:00:00`, which the server reads alike whatever IntervalStyle is (with sql_standard a leading sign
+         *  applies to every field only when no other field has one).
+         */
+        inline std::string interval_literal(const interval &value) {
+            if (value.is_infinity()) {
+                return "infinity";
+            }
+            if (value.is_minus_infinity()) {
+                return "-infinity";
+            }
+            const auto sign = [](std::int64_t field) {
+                return std::string(field < 0 ? "-" : "+");
+            };
+            std::string result = sign(value.months) + std::to_string(magnitude(value.months)) + " mons " +
+                                 sign(value.days) + std::to_string(magnitude(value.days)) + " days " +
+                                 sign(value.microseconds);
+            append_interval_time_text(value.microseconds, result);
+            return result;
+        }
     }
 
     /**
@@ -416,6 +445,141 @@ namespace psql_orm {
 
         static std::string to_literal(const uuid &value) {
             return value.str();
+        }
+    };
+
+    /**
+     *  date: days since 2000-01-01 as int32 (D8); the literal is the ISO form, which the server reads alike whatever
+     *  DateStyle is.
+     */
+    template<>
+    struct type_traits<date, void> {
+        static constexpr std::string_view sql_type_name = "date";
+        static constexpr Oid oid = 1082;
+
+        static std::string to_binary(const date &value) {
+            std::string out;
+            internal::append_big_endian(std::uint32_t(value.days_since_2000()), out);
+            return out;
+        }
+
+        static date from_binary(std::string_view data) {
+            internal::check_binary_length(data, 4, sql_type_name);
+            return date::from_days_since_2000(std::int32_t(internal::read_big_endian<std::uint32_t>(data)));
+        }
+
+        static std::string to_literal(const date &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  time: microseconds since midnight as int64.
+     */
+    template<>
+    struct type_traits<time, void> {
+        static constexpr std::string_view sql_type_name = "time without time zone";
+        static constexpr Oid oid = 1083;
+
+        static std::string to_binary(const time &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.since_midnight().count()), out);
+            return out;
+        }
+
+        static time from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return time(std::chrono::microseconds(std::int64_t(internal::read_big_endian<std::uint64_t>(data))));
+        }
+
+        static std::string to_literal(const time &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  timestamp: microseconds since 2000-01-01 00:00:00 as int64.
+     */
+    template<>
+    struct type_traits<timestamp, void> {
+        static constexpr std::string_view sql_type_name = "timestamp without time zone";
+        static constexpr Oid oid = 1114;
+
+        static std::string to_binary(const timestamp &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.microseconds_since_2000()), out);
+            return out;
+        }
+
+        static timestamp from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return timestamp::from_microseconds_since_2000(
+                std::int64_t(internal::read_big_endian<std::uint64_t>(data)));
+        }
+
+        static std::string to_literal(const timestamp &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  timestamptz: microseconds since 2000-01-01 00:00:00 UTC as int64. The literal names the offset, `+00`, so
+     *  the server does not read it in its TimeZone.
+     */
+    template<>
+    struct type_traits<timestamptz, void> {
+        static constexpr std::string_view sql_type_name = "timestamp with time zone";
+        static constexpr Oid oid = 1184;
+
+        static std::string to_binary(const timestamptz &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(internal::timestamptz_to_server(value)), out);
+            return out;
+        }
+
+        static timestamptz from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return internal::timestamptz_from_server(std::int64_t(internal::read_big_endian<std::uint64_t>(data)));
+        }
+
+        static std::string to_literal(const timestamptz &value) {
+            if (value == timestamptz::max()) {
+                return "infinity";
+            }
+            if (value == timestamptz::min()) {
+                return "-infinity";
+            }
+            return internal::timestamp_text(internal::timestamptz_to_server(value), "+00");
+        }
+    };
+
+    /**
+     *  interval: the microseconds as int64, then the days and the months as int32.
+     */
+    template<>
+    struct type_traits<interval, void> {
+        static constexpr std::string_view sql_type_name = "interval";
+        static constexpr Oid oid = 1186;
+
+        static std::string to_binary(const interval &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.microseconds), out);
+            internal::append_big_endian(std::uint32_t(value.days), out);
+            internal::append_big_endian(std::uint32_t(value.months), out);
+            return out;
+        }
+
+        static interval from_binary(std::string_view data) {
+            internal::check_binary_length(data, 16, sql_type_name);
+            interval value;
+            value.microseconds = std::int64_t(internal::read_big_endian<std::uint64_t>(data.substr(0, 8)));
+            value.days = std::int32_t(internal::read_big_endian<std::uint32_t>(data.substr(8, 4)));
+            value.months = std::int32_t(internal::read_big_endian<std::uint32_t>(data.substr(12, 4)));
+            return value;
+        }
+
+        static std::string to_literal(const interval &value) {
+            return internal::interval_literal(value);
         }
     };
 }

@@ -27,6 +27,9 @@ namespace psql_orm {
         invalid_uuid,
         connection_busy,
         trying_to_dereference_null_iterator,
+        invalid_date,
+        invalid_time,
+        invalid_timestamp,
     };
 
     namespace internal {
@@ -70,6 +73,12 @@ namespace psql_orm {
                         return "Connection is busy with an iteration: finish it before the next query";
                     case orm_error_code::trying_to_dereference_null_iterator:
                         return "Trying to dereference null iterator";
+                    case orm_error_code::invalid_date:
+                        return "Not a date PostgreSQL keeps";
+                    case orm_error_code::invalid_time:
+                        return "Not a time of day";
+                    case orm_error_code::invalid_timestamp:
+                        return "Not a timestamp PostgreSQL keeps";
                 }
                 return "Unknown error";
             }

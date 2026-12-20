@@ -32,6 +32,9 @@ TEST_CASE("orm_error_code") {
             "Connection is busy with an iteration: finish it before the next query");
     REQUIRE(std::error_code(orm_error_code::trying_to_dereference_null_iterator).message() ==
             "Trying to dereference null iterator");
+    REQUIRE(std::error_code(orm_error_code::invalid_date).message() == "Not a date PostgreSQL keeps");
+    REQUIRE(std::error_code(orm_error_code::invalid_time).message() == "Not a time of day");
+    REQUIRE(std::error_code(orm_error_code::invalid_timestamp).message() == "Not a timestamp PostgreSQL keeps");
     REQUIRE(std::error_code(0, get_orm_error_category()).message() == "Unknown error");
     REQUIRE(code != sqlstate::unique_violation);
     

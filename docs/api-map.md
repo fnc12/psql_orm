@@ -133,6 +133,45 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `uuid::str` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes_type` |  |  | pending, 2026-12-19, the type of bytes(); named in README.md only |  |
+| `date` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | C++20: converts to std::chrono::year_month_day and sys_days |
+| `date::infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::from_days_since_2000` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::days_since_2000` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::is_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::is_minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::is_finite` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::year` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::month` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::day` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `date::str` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | microseconds since midnight |
+| `time::since_midnight` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time::hour` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time::minute` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time::second` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time::microsecond` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `time::str` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | local, no time zone |
+| `timestamp::infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::from_microseconds_since_2000` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::microseconds_since_2000` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::is_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::is_minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::is_finite` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::year` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::month` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::day` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::time_of_day` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamp::str` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `timestamptz` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | alias of std::chrono::sys_time<std::chrono::microseconds> |
+| `interval` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | months, days and microseconds, as PostgreSQL keeps it |
+| `interval::infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `interval::minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `interval::is_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `interval::is_minus_infinity` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
+| `interval::str` |  |  | new, 2026-12-19, the owner approved the names of the methods on #1011 |  |
 
 ## Schema
 

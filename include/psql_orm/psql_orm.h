@@ -34,6 +34,9 @@ namespace psql_orm {
         invalid_uuid,
         connection_busy,
         trying_to_dereference_null_iterator,
+        invalid_date,
+        invalid_time,
+        invalid_timestamp,
     };
 
     namespace internal {
@@ -77,6 +80,12 @@ namespace psql_orm {
                         return "Connection is busy with an iteration: finish it before the next query";
                     case orm_error_code::trying_to_dereference_null_iterator:
                         return "Trying to dereference null iterator";
+                    case orm_error_code::invalid_date:
+                        return "Not a date PostgreSQL keeps";
+                    case orm_error_code::invalid_time:
+                        return "Not a time of day";
+                    case orm_error_code::invalid_timestamp:
+                        return "Not a timestamp PostgreSQL keeps";
                 }
                 return "Unknown error";
             }
@@ -674,8 +683,781 @@ namespace std {
     };
 }
 
+// #include "types/date.hpp"
+
+#include <chrono>  //  std::chrono::year_month_day, std::chrono::sys_days (C++20), __cpp_lib_chrono
+#include <cstdint>  //  std::int32_t, std::int64_t
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string, std::to_string
+#include <system_error>  //  std::system_error
+
+
+// #include "types/calendar.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <cstdint>  //  std::int32_t, std::int64_t, std::uint64_t
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+
+namespace psql_orm {
+    namespace internal {
+        //  PostgreSQL keeps dates as days and timestamps as microseconds since 2000-01-01 (POSTGRES_EPOCH_JDATE)
+        constexpr std::int64_t microseconds_per_second = 1000000;
+        constexpr std::int64_t microseconds_per_minute = 60 * microseconds_per_second;
+        constexpr std::int64_t microseconds_per_hour = 60 * microseconds_per_minute;
+        constexpr std::int64_t microseconds_per_day = 24 * microseconds_per_hour;
+
+        //  1970-01-01, the epoch of std::chrono::system_clock, in days and in microseconds since 2000-01-01
+        constexpr std::int32_t unix_epoch_days = -10957;
+        constexpr std::int64_t unix_epoch_microseconds = unix_epoch_days * microseconds_per_day;
+
+        //  the range of date and timestamp on the server: 4714-11-24 BC (Julian day 0) to 5874897-12-31 and to
+        //  294276-12-31 23:59:59.999999
+        constexpr std::int32_t date_min_days = -2451545;
+        constexpr std::int32_t date_max_days = 2145031948;
+        constexpr std::int64_t timestamp_min_microseconds = -211813488000000000;
+        constexpr std::int64_t timestamp_end_microseconds = 9223371331200000000;
+
+        /**
+         *  Division rounded down, not to zero: the day of a negative count of microseconds is the one before.
+         */
+        constexpr std::int64_t floor_divide(std::int64_t value, std::int64_t divisor) {
+            return value / divisor - (value % divisor < 0 ? 1 : 0);
+        }
+
+        constexpr bool is_leap_year(std::int64_t year) {
+            return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        }
+
+        constexpr unsigned days_in_month(std::int64_t year, unsigned month) {
+            if (month == 2) {
+                return is_leap_year(year) ? 29 : 28;
+            }
+            return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+        }
+
+        /**
+         *  Days since 2000-01-01 of a date of the proleptic Gregorian calendar, the calendar of the server; year 0 is
+         *  1 BC. The algorithm is days_from_civil of Howard Hinnant.
+         */
+        constexpr std::int64_t days_from_civil(std::int64_t year, unsigned month, unsigned day) {
+            const std::int64_t shiftedYear = month <= 2 ? year - 1 : year;
+            const std::int64_t era = (shiftedYear >= 0 ? shiftedYear : shiftedYear - 399) / 400;
+            const std::int64_t yearOfEra = shiftedYear - era * 400;
+            const std::int64_t dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+            const std::int64_t dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+            return era * 146097 + dayOfEra - 719468 + unix_epoch_days;
+        }
+
+        struct civil_date {
+            std::int64_t year = 2000;
+            unsigned month = 1;
+            unsigned day = 1;
+        };
+
+        /**
+         *  The date of a count of days since 2000-01-01, civil_from_days of Howard Hinnant.
+         */
+        constexpr civil_date civil_from_days(std::int64_t days) {
+            const std::int64_t shifted = days - unix_epoch_days + 719468;
+            const std::int64_t era = (shifted >= 0 ? shifted : shifted - 146096) / 146097;
+            const std::int64_t dayOfEra = shifted - era * 146097;
+            const std::int64_t yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+            const std::int64_t dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+            const std::int64_t shiftedMonth = (5 * dayOfYear + 2) / 153;
+            const unsigned day = unsigned(dayOfYear - (153 * shiftedMonth + 2) / 5 + 1);
+            const unsigned month = unsigned(shiftedMonth < 10 ? shiftedMonth + 3 : shiftedMonth - 9);
+            return {yearOfEra + era * 400 + (month <= 2 ? 1 : 0), month, day};
+        }
+
+        inline void append_padded(std::uint64_t value, std::size_t width, std::string &out) {
+            const std::string digits = std::to_string(value);
+            if (digits.size() < width) {
+                out.append(width - digits.size(), '0');
+            }
+            out += digits;
+        }
+
+        /**
+         *  `.123` for the microseconds of a second as the server prints them: without trailing zeros, nothing for 0.
+         */
+        inline void append_fraction(std::uint64_t microseconds, std::string &out) {
+            if (microseconds == 0) {
+                return;
+            }
+            std::string digits;
+            append_padded(microseconds, 6, digits);
+            digits.erase(digits.find_last_not_of('0') + 1);
+            out += "." + digits;
+        }
+
+        /**
+         *  `2026-12-19` as the server prints a date with DateStyle ISO; returns whether it is BC, which the server
+         *  writes after the whole value (`0044-03-15 BC`, `0044-03-15 12:00:00 BC`). There is no year 0: year 0 is
+         *  1 BC.
+         */
+        inline bool append_date_text(std::int64_t days, std::string &out) {
+            const civil_date date = civil_from_days(days);
+            const bool beforeChrist = date.year <= 0;
+            append_padded(std::uint64_t(beforeChrist ? 1 - date.year : date.year), 4, out);
+            out += "-";
+            append_padded(date.month, 2, out);
+            out += "-";
+            append_padded(date.day, 2, out);
+            return beforeChrist;
+        }
+
+        /**
+         *  `12:34:56.5` for microseconds since midnight, up to 24:00:00.
+         */
+        inline void append_time_text(std::int64_t microseconds, std::string &out) {
+            append_padded(std::uint64_t(microseconds / microseconds_per_hour), 2, out);
+            out += ":";
+            append_padded(std::uint64_t(microseconds % microseconds_per_hour / microseconds_per_minute), 2, out);
+            out += ":";
+            append_padded(std::uint64_t(microseconds % microseconds_per_minute / microseconds_per_second), 2, out);
+            append_fraction(std::uint64_t(microseconds % microseconds_per_second), out);
+        }
+
+        /**
+         *  `2026-12-19 10:11:12.345678` for microseconds since 2000-01-01, then `suffix` (a time zone), then ` BC`.
+         */
+        inline std::string timestamp_text(std::int64_t microseconds, std::string_view suffix) {
+            const std::int64_t days = floor_divide(microseconds, microseconds_per_day);
+            std::string result;
+            const bool beforeChrist = append_date_text(days, result);
+            result += " ";
+            append_time_text(microseconds - days * microseconds_per_day, result);
+            result += suffix;
+            if (beforeChrist) {
+                result += " BC";
+            }
+            return result;
+        }
+    }
+}
+
+namespace psql_orm {
+
+    /**
+     *  A value of PostgreSQL date: a day of the proleptic Gregorian calendar, as the server keeps it (days since
+     *  2000-01-01), or `infinity` / `-infinity`. Made from the year, month and day; year 0 is 1 BC, -43 is 44 BC.
+     *  A day that does not exist, or one outside of what the server keeps (4714-11-24 BC to 5874897-12-31), throws
+     *  std::system_error with orm_error_code::invalid_date. str() gives the form the server prints with DateStyle
+     *  ISO: `2026-12-19`, `0044-03-15 BC`, `infinity`. The default value is 1970-01-01.
+     *
+     *  With the C++20 calendar of the standard library (`__cpp_lib_chrono` 201907) a date is also made from
+     *  std::chrono::year_month_day and std::chrono::sys_days and converts to them explicitly.
+     */
+    class date {
+    public:
+        date() = default;
+
+        date(int year, unsigned month, unsigned day) {
+            if (month < 1 || month > 12 || day < 1 || day > internal::days_in_month(year, month)) {
+                throw invalid(year, month, day);
+            }
+            const std::int64_t days = internal::days_from_civil(year, month, day);
+            if (days < internal::date_min_days || days > internal::date_max_days) {
+                throw invalid(year, month, day);
+            }
+            this->days = std::int32_t(days);
+        }
+
+#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+        date(const std::chrono::year_month_day &value) :
+            date(int(value.year()), unsigned(value.month()), unsigned(value.day())) {}
+
+        date(const std::chrono::sys_days &value) :
+            date(std::chrono::year_month_day(value)) {}
+
+        explicit operator std::chrono::year_month_day() const {
+            this->throw_if_infinite();
+            const int year = this->year();
+            //  std::chrono::year keeps [-32767, 32767]; the server keeps 4714 BC (-4713) to 5874897, so only the end
+            //  can be out of it
+            if (year > int(std::chrono::year::max())) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_date),
+                                        this->str() + " is out of the range of std::chrono::year");
+            }
+            return std::chrono::year_month_day(std::chrono::year(year),
+                                               std::chrono::month(this->month()),
+                                               std::chrono::day(this->day()));
+        }
+
+        explicit operator std::chrono::sys_days() const {
+            this->throw_if_infinite();
+            return std::chrono::sys_days(std::chrono::days(std::int64_t(this->days) - internal::unix_epoch_days));
+        }
+#endif
+
+        static date infinity() noexcept {
+            return date(std::numeric_limits<std::int32_t>::max());
+        }
+
+        static date minus_infinity() noexcept {
+            return date(std::numeric_limits<std::int32_t>::min());
+        }
+
+        /**
+         *  A date as the server sends it: days since 2000-01-01, the largest and the smallest value of int32 being
+         *  `infinity` and `-infinity`.
+         */
+        static date from_days_since_2000(std::int32_t days) noexcept {
+            return date(days);
+        }
+
+        std::int32_t days_since_2000() const noexcept {
+            return this->days;
+        }
+
+        bool is_infinity() const noexcept {
+            return this->days == std::numeric_limits<std::int32_t>::max();
+        }
+
+        bool is_minus_infinity() const noexcept {
+            return this->days == std::numeric_limits<std::int32_t>::min();
+        }
+
+        bool is_finite() const noexcept {
+            return !this->is_infinity() && !this->is_minus_infinity();
+        }
+
+        /**
+         *  The year, month and day of a finite date; of an infinite one they are not meaningful.
+         */
+        int year() const noexcept {
+            return int(internal::civil_from_days(this->days).year);
+        }
+
+        unsigned month() const noexcept {
+            return internal::civil_from_days(this->days).month;
+        }
+
+        unsigned day() const noexcept {
+            return internal::civil_from_days(this->days).day;
+        }
+
+        std::string str() const {
+            if (this->is_infinity()) {
+                return "infinity";
+            }
+            if (this->is_minus_infinity()) {
+                return "-infinity";
+            }
+            std::string result;
+            if (internal::append_date_text(this->days, result)) {
+                result += " BC";
+            }
+            return result;
+        }
+
+        friend bool operator==(const date &lhs, const date &rhs) noexcept {
+            return lhs.days == rhs.days;
+        }
+
+        friend bool operator!=(const date &lhs, const date &rhs) noexcept {
+            return lhs.days != rhs.days;
+        }
+
+        friend bool operator<(const date &lhs, const date &rhs) noexcept {
+            return lhs.days < rhs.days;
+        }
+
+        friend bool operator<=(const date &lhs, const date &rhs) noexcept {
+            return lhs.days <= rhs.days;
+        }
+
+        friend bool operator>(const date &lhs, const date &rhs) noexcept {
+            return lhs.days > rhs.days;
+        }
+
+        friend bool operator>=(const date &lhs, const date &rhs) noexcept {
+            return lhs.days >= rhs.days;
+        }
+
+    private:
+        explicit date(std::int32_t daysSince2000) noexcept : days(daysSince2000) {}
+
+        static std::system_error invalid(std::int64_t year, unsigned month, unsigned day) {
+            return std::system_error(make_error_code(orm_error_code::invalid_date),
+                                     "year " + std::to_string(year) + ", month " + std::to_string(month) +
+                                         ", day " + std::to_string(day));
+        }
+
+        void throw_if_infinite() const {
+            if (!this->is_finite()) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_date),
+                                        this->str() + " has no calendar date");
+            }
+        }
+
+        std::int32_t days = internal::unix_epoch_days;
+    };
+}
+
+// #include "types/time.hpp"
+
+#include <chrono>  //  std::chrono::microseconds
+#include <cstdint>  //  std::int64_t
+#include <string>  //  std::string, std::to_string
+#include <system_error>  //  std::system_error
+
+
+namespace psql_orm {
+
+    /**
+     *  A value of PostgreSQL time (without time zone): microseconds since midnight, from 00:00:00 to 24:00:00
+     *  inclusive, as the server keeps it. Made from the microseconds (any std::chrono duration that converts to
+     *  them) or from the hour, minute, second and microsecond; a value outside of the day throws std::system_error
+     *  with orm_error_code::invalid_time. str() gives the form the server prints: `12:34:56.5`. The default value is
+     *  midnight.
+     *
+     *  Under `using namespace psql_orm` the name clashes with `::time` of <ctime>: write `psql_orm::time`.
+     */
+    class time {
+    public:
+        time() = default;
+
+        explicit time(std::chrono::microseconds sinceMidnight) : value(sinceMidnight.count()) {
+            if (this->value < 0 || this->value > internal::microseconds_per_day) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_time),
+                                        std::to_string(this->value) + " microseconds since midnight");
+            }
+        }
+
+        /**
+         *  `hour` from 0 to 23, `minute` and `second` from 0 to 59, `microsecond` from 0 to 999999; or 24:00:00.
+         */
+        time(int hour, int minute, int second, int microsecond = 0) {
+            const bool endOfDay = hour == 24 && minute == 0 && second == 0 && microsecond == 0;
+            if (!endOfDay && (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 ||
+                              microsecond < 0 || microsecond > 999999)) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_time),
+                                        "hour " + std::to_string(hour) + ", minute " + std::to_string(minute) +
+                                            ", second " + std::to_string(second) + ", microsecond " +
+                                            std::to_string(microsecond));
+            }
+            this->value = hour * internal::microseconds_per_hour + minute * internal::microseconds_per_minute +
+                          second * internal::microseconds_per_second + microsecond;
+        }
+
+        std::chrono::microseconds since_midnight() const noexcept {
+            return std::chrono::microseconds(this->value);
+        }
+
+        int hour() const noexcept {
+            return int(this->value / internal::microseconds_per_hour);
+        }
+
+        int minute() const noexcept {
+            return int(this->value % internal::microseconds_per_hour / internal::microseconds_per_minute);
+        }
+
+        int second() const noexcept {
+            return int(this->value % internal::microseconds_per_minute / internal::microseconds_per_second);
+        }
+
+        int microsecond() const noexcept {
+            return int(this->value % internal::microseconds_per_second);
+        }
+
+        std::string str() const {
+            std::string result;
+            internal::append_time_text(this->value, result);
+            return result;
+        }
+
+        friend bool operator==(const time &lhs, const time &rhs) noexcept {
+            return lhs.value == rhs.value;
+        }
+
+        friend bool operator!=(const time &lhs, const time &rhs) noexcept {
+            return lhs.value != rhs.value;
+        }
+
+        friend bool operator<(const time &lhs, const time &rhs) noexcept {
+            return lhs.value < rhs.value;
+        }
+
+        friend bool operator<=(const time &lhs, const time &rhs) noexcept {
+            return lhs.value <= rhs.value;
+        }
+
+        friend bool operator>(const time &lhs, const time &rhs) noexcept {
+            return lhs.value > rhs.value;
+        }
+
+        friend bool operator>=(const time &lhs, const time &rhs) noexcept {
+            return lhs.value >= rhs.value;
+        }
+
+    private:
+        std::int64_t value = 0;
+    };
+}
+
+// #include "types/timestamp.hpp"
+
+#include <chrono>  //  std::chrono::microseconds, std::chrono::local_time (C++20), __cpp_lib_chrono
+#include <cstdint>  //  std::int64_t
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string
+#include <system_error>  //  std::system_error
+
+
+namespace psql_orm {
+
+    /**
+     *  A value of PostgreSQL timestamp (without time zone): a local date and time of day, microseconds since
+     *  2000-01-01 00:00:00 as the server keeps them, or `infinity` / `-infinity`. It is not a moment in time: that
+     *  is timestamptz, a distinct type on purpose. Made from a finite date and a time of day (24:00:00 is midnight
+     *  of the next day); a value outside of what the server keeps (4714-11-24 BC to 294276-12-31) throws
+     *  std::system_error with orm_error_code::invalid_timestamp. str() gives the form the server prints with
+     *  DateStyle ISO: `2026-12-19 10:11:12.345678`, `0044-03-15 12:00:00 BC`. The default value is
+     *  1970-01-01 00:00:00.
+     *
+     *  With the C++20 calendar of the standard library (`__cpp_lib_chrono` 201907) a timestamp is also made from
+     *  std::chrono::local_time<std::chrono::microseconds> and converts to it explicitly.
+     */
+    class timestamp {
+    public:
+        timestamp() = default;
+
+        timestamp(const date &day, const time &timeOfDay) {
+            const std::int64_t days = day.days_since_2000();
+            const std::int64_t lastDay = internal::timestamp_end_microseconds / internal::microseconds_per_day;
+            if (!day.is_finite() || days >= lastDay ||
+                days * internal::microseconds_per_day < internal::timestamp_min_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        day.str() + " " + timeOfDay.str());
+            }
+            this->value = days * internal::microseconds_per_day + timeOfDay.since_midnight().count();
+            if (this->value >= internal::timestamp_end_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        day.str() + " " + timeOfDay.str());
+            }
+        }
+
+#if defined(__cpp_lib_chrono) && __cpp_lib_chrono >= 201907L
+        timestamp(const std::chrono::local_time<std::chrono::microseconds> &value) {
+            const std::int64_t sinceUnixEpoch = value.time_since_epoch().count();
+            //  the epoch of the server is later: the sum only goes down
+            if (sinceUnixEpoch < std::numeric_limits<std::int64_t>::min() - internal::unix_epoch_microseconds ||
+                sinceUnixEpoch + internal::unix_epoch_microseconds < internal::timestamp_min_microseconds ||
+                sinceUnixEpoch + internal::unix_epoch_microseconds >= internal::timestamp_end_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        std::to_string(sinceUnixEpoch) + " microseconds since 1970-01-01");
+            }
+            this->value = sinceUnixEpoch + internal::unix_epoch_microseconds;
+        }
+
+        explicit operator std::chrono::local_time<std::chrono::microseconds>() const {
+            if (!this->is_finite() ||
+                this->value > std::numeric_limits<std::int64_t>::max() + internal::unix_epoch_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        this->str() + " is not a local_time of microseconds");
+            }
+            return std::chrono::local_time<std::chrono::microseconds>(
+                std::chrono::microseconds(this->value - internal::unix_epoch_microseconds));
+        }
+#endif
+
+        static timestamp infinity() noexcept {
+            return from_microseconds_since_2000(std::numeric_limits<std::int64_t>::max());
+        }
+
+        static timestamp minus_infinity() noexcept {
+            return from_microseconds_since_2000(std::numeric_limits<std::int64_t>::min());
+        }
+
+        /**
+         *  A timestamp as the server sends it: microseconds since 2000-01-01 00:00:00, the largest and the smallest
+         *  value of int64 being `infinity` and `-infinity`.
+         */
+        static timestamp from_microseconds_since_2000(std::int64_t microseconds) noexcept {
+            timestamp result;
+            result.value = microseconds;
+            return result;
+        }
+
+        std::int64_t microseconds_since_2000() const noexcept {
+            return this->value;
+        }
+
+        bool is_infinity() const noexcept {
+            return this->value == std::numeric_limits<std::int64_t>::max();
+        }
+
+        bool is_minus_infinity() const noexcept {
+            return this->value == std::numeric_limits<std::int64_t>::min();
+        }
+
+        bool is_finite() const noexcept {
+            return !this->is_infinity() && !this->is_minus_infinity();
+        }
+
+        /**
+         *  The year, month and day of a finite timestamp, as of date; of an infinite one they are not meaningful.
+         */
+        int year() const noexcept {
+            return this->date_part().year();
+        }
+
+        unsigned month() const noexcept {
+            return this->date_part().month();
+        }
+
+        unsigned day() const noexcept {
+            return this->date_part().day();
+        }
+
+        /**
+         *  The time of day; midnight for `infinity` and `-infinity`.
+         */
+        time time_of_day() const {
+            if (!this->is_finite()) {
+                return time();
+            }
+            const std::int64_t days = internal::floor_divide(this->value, internal::microseconds_per_day);
+            return time(std::chrono::microseconds(this->value - days * internal::microseconds_per_day));
+        }
+
+        std::string str() const {
+            if (this->is_infinity()) {
+                return "infinity";
+            }
+            if (this->is_minus_infinity()) {
+                return "-infinity";
+            }
+            return internal::timestamp_text(this->value, "");
+        }
+
+        friend bool operator==(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value == rhs.value;
+        }
+
+        friend bool operator!=(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value != rhs.value;
+        }
+
+        friend bool operator<(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value < rhs.value;
+        }
+
+        friend bool operator<=(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value <= rhs.value;
+        }
+
+        friend bool operator>(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value > rhs.value;
+        }
+
+        friend bool operator>=(const timestamp &lhs, const timestamp &rhs) noexcept {
+            return lhs.value >= rhs.value;
+        }
+
+    private:
+        date date_part() const noexcept {
+            return date::from_days_since_2000(
+                std::int32_t(internal::floor_divide(this->value, internal::microseconds_per_day)));
+        }
+
+        std::int64_t value = internal::unix_epoch_microseconds;
+    };
+}
+
+// #include "types/timestamptz.hpp"
+
+#include <chrono>  //  std::chrono::time_point, std::chrono::system_clock, std::chrono::microseconds
+#include <cstdint>  //  std::int64_t
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string, std::to_string
+#include <system_error>  //  std::system_error
+
+
+namespace psql_orm {
+
+    /**
+     *  A value of PostgreSQL timestamptz (timestamp with time zone): a moment in time, which the server keeps in
+     *  UTC whatever its TimeZone. It is std::chrono::sys_time<std::chrono::microseconds> of C++20, spelled so that
+     *  C++17 has it too: a time_point of system_clock, whose epoch is 1970-01-01 00:00:00 UTC. `infinity` and
+     *  `-infinity` of the server are its max() and min().
+     */
+    using timestamptz = std::chrono::time_point<std::chrono::system_clock, std::chrono::microseconds>;
+
+    namespace internal {
+
+        /**
+         *  Microseconds since 2000-01-01 00:00:00 UTC, as the server keeps a timestamptz. A value outside of what
+         *  the server keeps (4714-11-24 BC to 294276-12-31) throws orm_error_code::invalid_timestamp.
+         */
+        inline std::int64_t timestamptz_to_server(const timestamptz &value) {
+            if (value == timestamptz::max()) {
+                return std::numeric_limits<std::int64_t>::max();
+            }
+            if (value == timestamptz::min()) {
+                return std::numeric_limits<std::int64_t>::min();
+            }
+            const std::int64_t sinceUnixEpoch = value.time_since_epoch().count();
+            //  the epoch of the server is later: the difference only goes down
+            if (sinceUnixEpoch < std::numeric_limits<std::int64_t>::min() - unix_epoch_microseconds ||
+                sinceUnixEpoch + unix_epoch_microseconds < timestamp_min_microseconds ||
+                sinceUnixEpoch + unix_epoch_microseconds >= timestamp_end_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        std::to_string(sinceUnixEpoch) + " microseconds since 1970-01-01 UTC");
+            }
+            return sinceUnixEpoch + unix_epoch_microseconds;
+        }
+
+        /**
+         *  The last 29 years the server keeps (after 294247-01-10 04:00:54.775807 UTC) do not fit the microseconds
+         *  since 1970 in int64; they throw orm_error_code::invalid_timestamp.
+         */
+        inline timestamptz timestamptz_from_server(std::int64_t microseconds) {
+            if (microseconds == std::numeric_limits<std::int64_t>::max()) {
+                return timestamptz::max();
+            }
+            if (microseconds == std::numeric_limits<std::int64_t>::min()) {
+                return timestamptz::min();
+            }
+            if (microseconds > std::numeric_limits<std::int64_t>::max() + unix_epoch_microseconds) {
+                throw std::system_error(make_error_code(orm_error_code::invalid_timestamp),
+                                        timestamp_text(microseconds, "+00") + " does not fit timestamptz");
+            }
+            return timestamptz(std::chrono::microseconds(microseconds - unix_epoch_microseconds));
+        }
+    }
+}
+
+// #include "types/interval.hpp"
+
+#include <cstdint>  //  std::int32_t, std::int64_t, std::uint64_t
+#include <limits>  //  std::numeric_limits
+#include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+
+
+namespace psql_orm {
+    namespace internal {
+        inline std::uint64_t magnitude(std::int64_t value) {
+            return value < 0 ? 0 - std::uint64_t(value) : std::uint64_t(value);
+        }
+
+        /**
+         *  `-25:30:00.000001` for the time of an interval: hours without a limit, then minutes, seconds and the
+         *  fraction of the absolute value.
+         */
+        inline void append_interval_time_text(std::int64_t microseconds, std::string &out) {
+            const std::uint64_t value = magnitude(microseconds);
+            const std::uint64_t perHour = std::uint64_t(microseconds_per_hour);
+            const std::uint64_t perMinute = std::uint64_t(microseconds_per_minute);
+            const std::uint64_t perSecond = std::uint64_t(microseconds_per_second);
+            append_padded(value / perHour, 2, out);
+            out += ":";
+            append_padded(value % perHour / perMinute, 2, out);
+            out += ":";
+            append_padded(value % perMinute / perSecond, 2, out);
+            append_fraction(value % perSecond, out);
+        }
+
+        /**
+         *  `1 year`, `-2 mons`, `+3 days` as the server prints a field of an interval with IntervalStyle postgres:
+         *  `+` before a positive field that follows a negative one, the plural for any value but 1.
+         */
+        inline void append_interval_field(std::int64_t value,
+                                           std::string_view unit,
+                                           bool &first,
+                                           bool &afterNegative,
+                                           std::string &out) {
+            if (value == 0) {
+                return;
+            }
+            if (!first) {
+                out += " ";
+            }
+            if (afterNegative && value > 0) {
+                out += "+";
+            }
+            out += std::to_string(value) + " " + std::string(unit) + (value != 1 ? "s" : "");
+            afterNegative = value < 0;
+            first = false;
+        }
+    }
+
+    /**
+     *  A value of PostgreSQL interval as the server keeps it: months, days and microseconds, each with its own
+     *  sign, never converted into one another (a month is not 30 days and a day is not 24 hours across a change of
+     *  daylight saving time). Two intervals are equal here when the three fields are, while the server compares
+     *  them normalized (`'1 day' = '24:00:00'` is true there). `infinity` and `-infinity` (PostgreSQL 17) are all
+     *  three fields at the largest and the smallest value. str() gives the form the server prints with
+     *  IntervalStyle postgres: `1 year 2 mons 3 days 04:05:06.5`, `-1 days +01:00:00`, `00:00:00`.
+     */
+    struct interval {
+        std::int32_t months = 0;
+        std::int32_t days = 0;
+        std::int64_t microseconds = 0;
+
+        static interval infinity() noexcept {
+            return {std::numeric_limits<std::int32_t>::max(),
+                    std::numeric_limits<std::int32_t>::max(),
+                    std::numeric_limits<std::int64_t>::max()};
+        }
+
+        static interval minus_infinity() noexcept {
+            return {std::numeric_limits<std::int32_t>::min(),
+                    std::numeric_limits<std::int32_t>::min(),
+                    std::numeric_limits<std::int64_t>::min()};
+        }
+
+        bool is_infinity() const noexcept {
+            return *this == infinity();
+        }
+
+        bool is_minus_infinity() const noexcept {
+            return *this == minus_infinity();
+        }
+
+        std::string str() const {
+            if (this->is_infinity()) {
+                return "infinity";
+            }
+            if (this->is_minus_infinity()) {
+                return "-infinity";
+            }
+            std::string result;
+            bool first = true;
+            bool afterNegative = false;
+            internal::append_interval_field(this->months / 12, "year", first, afterNegative, result);
+            internal::append_interval_field(this->months % 12, "mon", first, afterNegative, result);
+            internal::append_interval_field(this->days, "day", first, afterNegative, result);
+            if (first || this->microseconds != 0) {
+                if (!first) {
+                    result += " ";
+                }
+                if (this->microseconds < 0) {
+                    result += "-";
+                } else if (afterNegative) {
+                    result += "+";
+                }
+                internal::append_interval_time_text(this->microseconds, result);
+            }
+            return result;
+        }
+
+        friend bool operator==(const interval &lhs, const interval &rhs) noexcept {
+            return lhs.months == rhs.months && lhs.days == rhs.days && lhs.microseconds == rhs.microseconds;
+        }
+
+        friend bool operator!=(const interval &lhs, const interval &rhs) noexcept {
+            return !(lhs == rhs);
+        }
+    };
+}
+
 // #include "types/type_traits.hpp"
 
+#include <chrono>  //  std::chrono::microseconds
 #include <cstddef>  //  std::size_t
 #include <cstdint>  //  std::uint8_t, std::uint16_t, std::uint32_t, std::uint64_t
 #include <cstring>  //  std::memcpy
@@ -1033,6 +1815,28 @@ namespace psql_orm {
             }
             return result;
         }
+
+        /**
+         *  The text of an interval for a constant of the schema: every field with its sign, `+1 mons -2 days
+         *  +03:00:00`, which the server reads alike whatever IntervalStyle is (with sql_standard a leading sign
+         *  applies to every field only when no other field has one).
+         */
+        inline std::string interval_literal(const interval &value) {
+            if (value.is_infinity()) {
+                return "infinity";
+            }
+            if (value.is_minus_infinity()) {
+                return "-infinity";
+            }
+            const auto sign = [](std::int64_t field) {
+                return std::string(field < 0 ? "-" : "+");
+            };
+            std::string result = sign(value.months) + std::to_string(magnitude(value.months)) + " mons " +
+                                 sign(value.days) + std::to_string(magnitude(value.days)) + " days " +
+                                 sign(value.microseconds);
+            append_interval_time_text(value.microseconds, result);
+            return result;
+        }
     }
 
     /**
@@ -1228,6 +2032,141 @@ namespace psql_orm {
 
         static std::string to_literal(const uuid &value) {
             return value.str();
+        }
+    };
+
+    /**
+     *  date: days since 2000-01-01 as int32 (D8); the literal is the ISO form, which the server reads alike whatever
+     *  DateStyle is.
+     */
+    template<>
+    struct type_traits<date, void> {
+        static constexpr std::string_view sql_type_name = "date";
+        static constexpr Oid oid = 1082;
+
+        static std::string to_binary(const date &value) {
+            std::string out;
+            internal::append_big_endian(std::uint32_t(value.days_since_2000()), out);
+            return out;
+        }
+
+        static date from_binary(std::string_view data) {
+            internal::check_binary_length(data, 4, sql_type_name);
+            return date::from_days_since_2000(std::int32_t(internal::read_big_endian<std::uint32_t>(data)));
+        }
+
+        static std::string to_literal(const date &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  time: microseconds since midnight as int64.
+     */
+    template<>
+    struct type_traits<time, void> {
+        static constexpr std::string_view sql_type_name = "time without time zone";
+        static constexpr Oid oid = 1083;
+
+        static std::string to_binary(const time &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.since_midnight().count()), out);
+            return out;
+        }
+
+        static time from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return time(std::chrono::microseconds(std::int64_t(internal::read_big_endian<std::uint64_t>(data))));
+        }
+
+        static std::string to_literal(const time &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  timestamp: microseconds since 2000-01-01 00:00:00 as int64.
+     */
+    template<>
+    struct type_traits<timestamp, void> {
+        static constexpr std::string_view sql_type_name = "timestamp without time zone";
+        static constexpr Oid oid = 1114;
+
+        static std::string to_binary(const timestamp &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.microseconds_since_2000()), out);
+            return out;
+        }
+
+        static timestamp from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return timestamp::from_microseconds_since_2000(
+                std::int64_t(internal::read_big_endian<std::uint64_t>(data)));
+        }
+
+        static std::string to_literal(const timestamp &value) {
+            return value.str();
+        }
+    };
+
+    /**
+     *  timestamptz: microseconds since 2000-01-01 00:00:00 UTC as int64. The literal names the offset, `+00`, so
+     *  the server does not read it in its TimeZone.
+     */
+    template<>
+    struct type_traits<timestamptz, void> {
+        static constexpr std::string_view sql_type_name = "timestamp with time zone";
+        static constexpr Oid oid = 1184;
+
+        static std::string to_binary(const timestamptz &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(internal::timestamptz_to_server(value)), out);
+            return out;
+        }
+
+        static timestamptz from_binary(std::string_view data) {
+            internal::check_binary_length(data, 8, sql_type_name);
+            return internal::timestamptz_from_server(std::int64_t(internal::read_big_endian<std::uint64_t>(data)));
+        }
+
+        static std::string to_literal(const timestamptz &value) {
+            if (value == timestamptz::max()) {
+                return "infinity";
+            }
+            if (value == timestamptz::min()) {
+                return "-infinity";
+            }
+            return internal::timestamp_text(internal::timestamptz_to_server(value), "+00");
+        }
+    };
+
+    /**
+     *  interval: the microseconds as int64, then the days and the months as int32.
+     */
+    template<>
+    struct type_traits<interval, void> {
+        static constexpr std::string_view sql_type_name = "interval";
+        static constexpr Oid oid = 1186;
+
+        static std::string to_binary(const interval &value) {
+            std::string out;
+            internal::append_big_endian(std::uint64_t(value.microseconds), out);
+            internal::append_big_endian(std::uint32_t(value.days), out);
+            internal::append_big_endian(std::uint32_t(value.months), out);
+            return out;
+        }
+
+        static interval from_binary(std::string_view data) {
+            internal::check_binary_length(data, 16, sql_type_name);
+            interval value;
+            value.microseconds = std::int64_t(internal::read_big_endian<std::uint64_t>(data.substr(0, 8)));
+            value.days = std::int32_t(internal::read_big_endian<std::uint32_t>(data.substr(8, 4)));
+            value.months = std::int32_t(internal::read_big_endian<std::uint32_t>(data.substr(12, 4)));
+            return value;
+        }
+
+        static std::string to_literal(const interval &value) {
+            return internal::interval_literal(value);
         }
     };
 }

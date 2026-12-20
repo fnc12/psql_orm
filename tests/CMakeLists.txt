@@ -70,6 +70,7 @@ if(PSQL_ORM_BUILD_TESTS)
         table_traits_tests.cpp
         tests_common.cpp
         tuple_helper_tests.cpp
+        types/date_time_tests.cpp
         types/numeric_tests.cpp
         types/primary_key_value_tests.cpp
         types/type_traits_tests.cpp
