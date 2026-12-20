@@ -5,19 +5,19 @@
 namespace psql_orm {
 
     /**
-     *  What sync_schema did to a table, or what sync_schema_simulate says it would do. The names are those of
-     *  sqlite_orm where the meaning is the same. sqlite_orm's dropped_and_recreated has no counterpart: PostgreSQL
-     *  alters a table in place and psql_orm never drops one; a change it cannot make fails and rolls back (D6).
+     *  What sync_schema did to a table or an index, or what sync_schema_simulate says it would do. The names are
+     *  those of sqlite_orm where the meaning is the same. A table is never dropped: PostgreSQL alters it in place,
+     *  and a change psql_orm cannot make fails and rolls back (D6); dropped_and_recreated is for indexes only.
      */
     enum class sync_schema_result {
 
         /**
-         *  The table did not exist and was created.
+         *  The table (or the index) did not exist and was created.
          */
         new_table_created,
 
         /**
-         *  The table is as declared; nothing was done.
+         *  The table (or the index) is as declared; nothing was done.
          */
         already_in_sync,
 
@@ -35,6 +35,12 @@ namespace psql_orm {
          *  Both old_columns_removed and new_columns_added.
          */
         new_columns_added_and_old_columns_removed,
+        
+        /**
+         *  An index that differs from its declaration (columns, expressions, INCLUDE, predicate, method,
+         *  uniqueness, or another table) was dropped and created again. Never a table.
+         */
+        dropped_and_recreated,
 
         /**
          *  Existing columns or constraints were changed in place: type, collation, NOT NULL, default, identity,
@@ -56,6 +62,8 @@ namespace psql_orm {
                 return os << "new columns added";
             case sync_schema_result::new_columns_added_and_old_columns_removed:
                 return os << "old excess columns removed and new columns added";
+            case sync_schema_result::dropped_and_recreated:
+                return os << "old table dropped and recreated";
             case sync_schema_result::altered:
                 return os << "table altered";
         }

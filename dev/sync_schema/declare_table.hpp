@@ -22,6 +22,9 @@ namespace psql_orm {
          */
         constexpr std::string_view sync_schema_temporary_table = "psql_orm_sync_schema";
 
+        //  the temporary index on it, of the declaration of an index (D6)
+        constexpr std::string_view sync_schema_temporary_index = "psql_orm_sync_schema_index";
+
         /**
          *  An action as confupdtype and confdeltype have it; none is NO ACTION, the default of PostgreSQL.
          */

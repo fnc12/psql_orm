@@ -7,7 +7,8 @@
 #include <optional>  //  std::optional, std::nullopt
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
 #include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
-                        //  std::is_member_object_pointer, std::is_integral
+                        //  std::is_member_object_pointer, std::is_integral, std::negation, std::conjunction,
+                        //  std::disjunction
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -22,6 +23,7 @@
 #include "tuple_helper.hpp"
 #include "column_traits.hpp"
 #include "schema/constraints.hpp"
+#include "schema/index.hpp"
 #include "statements/on_conflict.hpp"
 #include "statements/returning.hpp"
 #include "statements/conditions.hpp"
@@ -34,11 +36,14 @@
 #include "expressions/cast.hpp"
 #include "statement_serializer/conditions.hpp"
 #include "statement_serializer/select.hpp"
+#include "statement_serializer/create_index.hpp"
 #include "statement_serializer/create_table.hpp"
 #include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "statement_serializer/table_name.hpp"
 #include "sync_schema/declare_table.hpp"
+#include "sync_schema/index_description.hpp"
+#include "sync_schema/index_plan.hpp"
 #include "sync_schema/sync_schema_result.hpp"
 #include "sync_schema/table_description.hpp"
 #include "sync_schema/table_plan.hpp"
@@ -73,17 +78,69 @@ namespace psql_orm {
         struct last_is_returning<A, Args...>
             : std::conditional_t<sizeof...(Args) == 0, is_returning<A>, last_is_returning<Args...>> {};
         
+        template<class T>
+        struct is_storage_table : std::negation<is_index<T>> {};
+        
+        template<template<class> class Predicate, class T>
+        auto select_element(T &element) {
+            if constexpr (Predicate<T>::value) {
+                return std::make_tuple(std::move(element));
+            } else {
+                return std::tuple<>();
+            }
+        }
+        
+        /**
+         *  The elements of make_storage for which Predicate holds, in their order, moved out of `elements`.
+         */
+        template<template<class> class Predicate, class ...Ts, std::size_t ...Is>
+        auto select_elements(std::tuple<Ts...> &elements, std::index_sequence<Is...>) {
+            return std::tuple_cat(select_element<Predicate>(std::get<Is>(elements))...);
+        }
+        
+        template<template<class> class Predicate, class ...Ts>
+        auto select_elements(std::tuple<Ts...> &elements) {
+            return select_elements<Predicate>(elements, std::make_index_sequence<sizeof...(Ts)>{});
+        }
+        
+        template<class O, class Tables>
+        struct has_table_of;
+        
+        template<class O, class ...Tables>
+        struct has_table_of<O, std::tuple<Tables...>>
+            : std::disjunction<std::is_same<O, typename Tables::object_type>...> {};
+        
+        template<class Tables, class Indexes>
+        struct indexes_have_tables;
+        
+        template<class Tables, class ...Indexes>
+        struct indexes_have_tables<Tables, std::tuple<Indexes...>>
+            : std::conjunction<has_table_of<typename Indexes::object_type, Tables>...> {};
+        
+        /**
+         *  The tables and the indexes (make_index, make_unique_index) of a storage, in any order among the
+         *  arguments of make_storage.
+         */
         template<class ...Ts>
         struct storage_t : storage_base {
-            using tables_type = std::tuple<Ts...>;
+            using elements_type = std::tuple<Ts...>;
+            using tables_type = decltype(select_elements<is_storage_table>(std::declval<elements_type &>()));
+            using indexes_type = decltype(select_elements<is_index>(std::declval<elements_type &>()));
+            
+            static_assert(indexes_have_tables<tables_type, indexes_type>::value,
+                          "an index is of a table of the storage: its make_table<O>(...) among the arguments of "
+                          "make_storage");
             
             tables_type tables;
+            indexes_type indexes;
             
-            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionString), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), indexes(select_elements<is_index>(elements)) {}
             
-            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(connection_params connectionParams, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), indexes(select_elements<is_index>(elements)) {}
             
             using storage_base::drop_table;
             using storage_base::table_exists;
@@ -492,7 +549,11 @@ namespace psql_orm {
              *  declaration is read back from a temporary table, so expressions are compared as the server normalizes
              *  them. Tables of the database that the storage does not declare are left alone.
              *
-             *  The schemas of `.schema(...)` that the database does not have are created first.
+             *  The schemas of `.schema(...)` that the database does not have are created first. An index of
+             *  make_index is created if the database has none of its name; one that differs from its declaration
+             *  (columns, expressions, INCLUDE, predicate, method, uniqueness, table) is dropped and created again,
+             *  compared as the server describes the same index on the temporary table. Indexes the storage does not
+             *  declare are left alone.
              *
              *  A change the data does not allow (a NOT NULL column without a default added to a table with rows, a
              *  type the values cannot be cast to) fails on the server: the transaction is rolled back and pg_error is
@@ -501,7 +562,7 @@ namespace psql_orm {
              *  `preserve` is accepted for code moved from sqlite_orm and changes nothing: PostgreSQL drops a column
              *  in place, so the rows and their other columns are always kept.
              *
-             *  Returns what was done, by the name of the table, `app.users` for one in a schema.
+             *  Returns what was done, by the name of the table or the index, `app.users` for one in a schema.
              */
             std::map<std::string, sync_schema_result> sync_schema(bool preserve = false) {
                 (void)preserve;
@@ -509,8 +570,8 @@ namespace psql_orm {
             }
             
             /**
-             *  What sync_schema would do, by the name of the table, without changing anything: the same reading of
-             *  the schema in a transaction that is rolled back.
+             *  What sync_schema would do, by the name of the table or the index, without changing anything: the same
+             *  reading of the schema in a transaction that is rolled back.
              */
             std::map<std::string, sync_schema_result> sync_schema_simulate(bool preserve = false) {
                 (void)preserve;
@@ -909,7 +970,7 @@ namespace psql_orm {
             }
             
             /**
-             *  The key of a table in what sync_schema returns: its name, `app.users` in a schema.
+             *  The key of a table or an index in what sync_schema returns: its name, `app.users` in a schema.
              */
             static std::string sync_schema_key(const std::string &schemaName, const std::string &name) {
                 return schemaName.empty() ? name : schemaName + "." + name;
@@ -935,6 +996,42 @@ namespace psql_orm {
                 return statements;
             }
             
+            /**
+             *  The plans of the indexes of `table`. `temporaryName` is the temporary table of its declaration
+             *  (D6), on which the declared index is created to be read back as the server normalizes it; empty for a
+             *  table that does not exist yet, whose indexes are all created.
+             */
+            template<class Table>
+            void plan_indexes(const executor &queries,
+                              const Table &table,
+                              const std::string &temporaryName,
+                              std::vector<index_plan> &plans,
+                              std::map<std::string, sync_schema_result> &results) const {
+                iterate_tuple(this->indexes, [&](auto &index) {
+                    using Index = std::decay_t<decltype(index)>;
+                    if constexpr (std::is_same<typename Index::object_type, typename Table::object_type>::value) {
+                        const std::string quotedTable = quote_table_name(table);
+                        const std::string quotedName = quote_table_name(table.schema_name, index.name);
+                        const std::string createSql = create_index_sql(table, index, quote_identifier(index.name),
+                                                                       quotedTable);
+                        //  an index of this name on another table is dropped and created on this one
+                        const std::optional<index_description> existing =
+                            describe_index(queries, quotedName, quotedTable);
+                        index_description declared;
+                        if (existing && !temporaryName.empty()) {
+                            const std::string temporaryIndex = quote_identifier(sync_schema_temporary_index);
+                            queries.execute(create_index_sql(table, index, temporaryIndex, temporaryName),
+                                            parameters(),
+                                            PGRES_COMMAND_OK);
+                            declared = *describe_index(queries, temporaryIndex, temporaryName);
+                            queries.execute("DROP INDEX " + temporaryIndex, parameters(), PGRES_COMMAND_OK);
+                        }
+                        plans.push_back(plan_index(quotedName, createSql, existing, declared));
+                        results.emplace(sync_schema_key(table.schema_name, index.name), plans.back().result);
+                    }
+                });
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
@@ -942,12 +1039,14 @@ namespace psql_orm {
                 try {
                     const std::vector<std::string> schemas = this->plan_schemas(queries);
                     std::vector<table_plan> plans;
+                    std::vector<index_plan> indexPlans;
                     std::map<std::string, sync_schema_result> results;
-                    iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
+                    iterate_tuple(this->tables, [this, &queries, &plans, &indexPlans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
                         const std::string quotedName = quote_table_name(table);
                         if (!internal::table_exists(queries, quotedName)) {
                             plans.push_back(plan_new_table(declared));
+                            this->plan_indexes(queries, table, std::string(), indexPlans, results);
                         } else {
                             const table_description existing = describe_table(queries, quotedName);
                             const std::string temporaryName = quote_identifier(sync_schema_temporary_table);
@@ -955,6 +1054,7 @@ namespace psql_orm {
                                             parameters(),
                                             PGRES_COMMAND_OK);
                             const table_description target = describe_table(queries, temporaryName);
+                            this->plan_indexes(queries, table, temporaryName, indexPlans, results);
                             queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                             plans.push_back(plan_table_changes(declared, existing, target));
                         }
@@ -965,11 +1065,17 @@ namespace psql_orm {
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.drop_foreign_keys);
                         }
+                        for (const index_plan &plan : indexPlans) {
+                            execute_all(queries, plan.drop);
+                        }
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.statements);
                         }
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.add_foreign_keys);
+                        }
+                        for (const index_plan &plan : indexPlans) {
+                            execute_all(queries, plan.create);
                         }
                         queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
                                         PGRES_COMMAND_OK);

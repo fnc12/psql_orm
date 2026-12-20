@@ -243,17 +243,26 @@ storage.drop_table_if_exists("lines");  // DROP TABLE IF EXISTS "lines"
   `primary_key(&O::a, &O::b)` on the table, in its order; `get` and `remove` take the ids in the order of the key.
 - A member pointer that is not a column of its table is `orm_error_code::column_not_found`.
 
-### Schemas
+### Schemas and indexes
 
 ```cpp
 auto storage = make_storage("host=localhost dbname=app",
-    make_table<User>("users", ...).schema("app"));  // "app"."users"
-storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."users" (...)
+    make_table<User>("users", ...).schema("app"),                  // "app"."users"
+    make_index("users_email_lower", lower(&User::email)).using_(index_method::btree),
+    make_unique_index("users_email", &User::email).include(&User::name),
+    make_index("users_active", &User::email).where(c(&User::active) == true));
+storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."users" (...), then
+                        // CREATE INDEX "users_email_lower" ON "app"."users" USING btree ((lower("email"))), ...
 ```
 
 - `.schema("app")`: every statement names the table `"app"."users"`; without it the table is unqualified and the
   server finds it by its `search_path`. Two tables of the same name in different schemas can be declared, but not
   joined in one select: without aliases the server finds `"users"."id"` ambiguous.
+- `make_index` / `make_unique_index` over columns (`&O::m`, `c(&O::m)`) and expressions, which are written in
+  parentheses with their constants as literals, as checks are. The table is that of the columns, or
+  `make_index<User>(...)`. `.where(...)` makes a partial index, `.using_(index_method::gin)` picks the access method
+  (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`), `.include(...)` adds columns stored without being in the key.
+  The index is in the schema of its table.
 
 ## sync_schema
 
@@ -278,14 +287,19 @@ if (storage.table_exists("users")) { ... }  // by name, as in sqlite_orm: the ta
   normalizes them: the declaration is created as a temporary table in the same transaction and read back the same
   way, then dropped.
 - Per table: `new_table_created`, `already_in_sync`, `new_columns_added`, `old_columns_removed`,
-  `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. There is no
-  `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default added to
-  a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
+  `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. A table is
+  never `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default
+  added to a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
 - The schemas of `.schema(...)` that the database does not have are created first (`CREATE SCHEMA`).
-- The results are keyed by the name of the table, `app.users` for one in a schema.
-- Tables of the database that the storage does not declare are left alone. In a transaction already open,
-  `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
-  are always kept.
+- Per index, by its name: `new_table_created` if the database has no index of that name, `already_in_sync`, or
+  `dropped_and_recreated` when its columns, expressions, `INCLUDE`, predicate, method, uniqueness or table differ.
+  The declared index is created on the temporary table and both are read back from `pg_index` as the server prints
+  them (`pg_get_indexdef` of each column, `pg_get_expr` of the predicate). An index to recreate is dropped before
+  the tables change and created after them.
+- The results are keyed by the name of the table or the index, `app.users` for one in a schema.
+- Tables and indexes of the database that the storage does not declare are left alone. In a transaction already
+  open, `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the
+  rows are always kept.
 
 ## Writes
 

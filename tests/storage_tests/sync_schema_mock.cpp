@@ -238,6 +238,153 @@ TEST_CASE("sync_schema: a failed statement rolls everything back and is rethrown
 
 namespace {
     const std::string schemaExistsSql = "SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)";
+    
+    const std::string indexSql =
+        "SELECT i.indisunique, a.amname::text, i.indnkeyatts::integer, coalesce(pg_get_expr(i.indpred, i.indrelid), "
+        "''), coalesce(i.indrelid = to_regclass($2), false) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_am a ON a.oid = c.relam WHERE i.indexrelid = to_regclass($1)";
+    
+    const std::string indexColumnsSql =
+        "SELECT pg_get_indexdef(i.indexrelid, k, true) FROM pg_index i CROSS JOIN generate_series(1, "
+        "i.indnatts::integer) AS k WHERE i.indexrelid = to_regclass($1) ORDER BY k";
+    
+    LibpqFake::Reply noIndexReply() {
+        return rowsReply({16, 25, 23, 25, 16}, {});
+    }
+    
+    LibpqFake::Reply indexReply(const std::string &predicate) {
+        return rowsReply({16, 25, 23, 25, 16}, {{binary("\0"), "btree", binary("\0\0\0\1"), predicate, binary("\1")}});
+    }
+    
+    LibpqFake::Reply indexColumnsReply() {
+        return rowsReply({25}, {{std::string("name")}});
+    }
+    
+    auto makeIndexedShopStorage() {
+        return make_storage("dbname=app",
+                            LibpqFake::make(),
+                            make_index("shops_name", &Shop::name).where(c(&Shop::id) > 0),
+                            make_table<Shop>("shops",
+                                             make_column("id", &Shop::id, primary_key()),
+                                             make_column("name", &Shop::name)));
+    }
+    
+    //  the PQexecParams of describe_index, with its two values
+    std::vector<std::vector<std::optional<std::string>>> indexLookups() {
+        std::vector<std::vector<std::optional<std::string>>> result;
+        for (const LibpqProxy::Call &call : LibpqProxy::calls) {
+            const auto *execParams = std::get_if<LibpqProxy::PQexecParamsCall>(&call);
+            if (execParams && execParams->command == indexSql) {
+                result.push_back(execParams->paramValues);
+            }
+        }
+        return result;
+    }
+}
+
+TEST_CASE("sync_schema of a missing table creates its indexes after the tables") {
+    LibpqFake::reset();
+    auto storage = makeIndexedShopStorage();
+    storage.open();
+    LibpqProxy::calls.clear();
+    LibpqFake::replies = {LibpqFake::Reply{}, existsReply(false), noIndexReply()};
+    REQUIRE(storage.sync_schema() ==
+            std::map<std::string, sync_schema_result>{{"shops", sync_schema_result::new_table_created},
+                                                      {"shops_name", sync_schema_result::new_table_created}});
+    REQUIRE(sentStatements() ==
+            std::vector<std::string>{
+                "BEGIN",
+                tableExistsSql,
+                indexSql,
+                "CREATE TABLE \"shops\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL)",
+                "CREATE INDEX \"shops_name\" ON \"shops\" (\"name\") WHERE \"id\" > 0",
+                "COMMIT",
+            });
+    REQUIRE(indexLookups() == std::vector<std::vector<std::optional<std::string>>>{{"\"shops_name\"", "\"shops\""}});
+    REQUIRE(LibpqFake::liveResults == 0);
+}
+
+TEST_CASE("sync_schema of an index: compared with the same index on the temporary table") {
+    LibpqFake::reset();
+    auto storage = makeIndexedShopStorage();
+    storage.open();
+    LibpqProxy::calls.clear();
+    replyExistingShops("text");
+    
+    //  the reading of shops with the reading of its index before the temporary table is dropped
+    std::vector<std::string> reading = readingShops();
+    reading.pop_back();
+    
+    SECTION("the same: nothing to do") {
+        append(LibpqFake::replies,
+               {indexReply("(id > 0)"), indexColumnsReply(), LibpqFake::Reply{}, indexReply("(id > 0)"),
+                indexColumnsReply()});
+        REQUIRE(storage.sync_schema() ==
+                std::map<std::string, sync_schema_result>{{"shops", sync_schema_result::already_in_sync},
+                                                          {"shops_name", sync_schema_result::already_in_sync}});
+        std::vector<std::string> expected = {"BEGIN"};
+        append(expected, reading);
+        append(expected,
+               {indexSql,
+                indexColumnsSql,
+                "CREATE INDEX \"psql_orm_sync_schema_index\" ON \"psql_orm_sync_schema\" (\"name\") WHERE \"id\" > 0",
+                indexSql,
+                indexColumnsSql,
+                "DROP INDEX \"psql_orm_sync_schema_index\"",
+                "DROP TABLE \"psql_orm_sync_schema\"",
+                "COMMIT"});
+        REQUIRE(sentStatements() == expected);
+        REQUIRE(indexLookups() ==
+                std::vector<std::vector<std::optional<std::string>>>{
+                    {"\"shops_name\"", "\"shops\""},
+                    {"\"psql_orm_sync_schema_index\"", "\"psql_orm_sync_schema\""}});
+    }
+    SECTION("another predicate: dropped before the tables change, created after them") {
+        append(LibpqFake::replies,
+               {indexReply(""), indexColumnsReply(), LibpqFake::Reply{}, indexReply("(id > 0)"), indexColumnsReply()});
+        REQUIRE(storage.sync_schema() ==
+                std::map<std::string, sync_schema_result>{{"shops", sync_schema_result::already_in_sync},
+                                                          {"shops_name", sync_schema_result::dropped_and_recreated}});
+        std::vector<std::string> expected = {"BEGIN"};
+        append(expected, reading);
+        append(expected,
+               {indexSql,
+                indexColumnsSql,
+                "CREATE INDEX \"psql_orm_sync_schema_index\" ON \"psql_orm_sync_schema\" (\"name\") WHERE \"id\" > 0",
+                indexSql,
+                indexColumnsSql,
+                "DROP INDEX \"psql_orm_sync_schema_index\"",
+                "DROP TABLE \"psql_orm_sync_schema\"",
+                "DROP INDEX \"shops_name\"",
+                "CREATE INDEX \"shops_name\" ON \"shops\" (\"name\") WHERE \"id\" > 0",
+                "COMMIT"});
+        REQUIRE(sentStatements() == expected);
+    }
+    SECTION("simulated: the same reading, rolled back, nothing applied") {
+        append(LibpqFake::replies,
+               {indexReply(""), indexColumnsReply(), LibpqFake::Reply{}, indexReply("(id > 0)"), indexColumnsReply()});
+        REQUIRE(storage.sync_schema_simulate() ==
+                std::map<std::string, sync_schema_result>{{"shops", sync_schema_result::already_in_sync},
+                                                          {"shops_name", sync_schema_result::dropped_and_recreated}});
+        const std::vector<std::string> sent = sentStatements();
+        REQUIRE(sent.back() == "ROLLBACK");
+        REQUIRE(std::find(sent.begin(), sent.end(), "DROP INDEX \"shops_name\"") == sent.end());
+    }
+    SECTION("an index the database does not have: created, no temporary index") {
+        append(LibpqFake::replies, {noIndexReply()});
+        REQUIRE(storage.sync_schema() ==
+                std::map<std::string, sync_schema_result>{{"shops", sync_schema_result::already_in_sync},
+                                                          {"shops_name", sync_schema_result::new_table_created}});
+        std::vector<std::string> expected = {"BEGIN"};
+        append(expected, reading);
+        append(expected,
+               {indexSql,
+                "DROP TABLE \"psql_orm_sync_schema\"",
+                "CREATE INDEX \"shops_name\" ON \"shops\" (\"name\") WHERE \"id\" > 0",
+                "COMMIT"});
+        REQUIRE(sentStatements() == expected);
+    }
+    REQUIRE(LibpqFake::liveResults == 0);
 }
 
 TEST_CASE("sync_schema of a table in a schema: the schema created first if the database has none") {
@@ -247,33 +394,42 @@ TEST_CASE("sync_schema of a table in a schema: the schema created first if the d
                                 make_table<Shop>("shops",
                                                  make_column("id", &Shop::id, primary_key()),
                                                  make_column("name", &Shop::name))
-                                    .schema("app"));
+                                    .schema("app"),
+                                make_unique_index("shops_name", &Shop::name));
     storage.open();
     LibpqProxy::calls.clear();
-    const std::map<std::string, sync_schema_result> created = {{"app.shops", sync_schema_result::new_table_created}};
+    const std::map<std::string, sync_schema_result> created = {
+        {"app.shops", sync_schema_result::new_table_created},
+        {"app.shops_name", sync_schema_result::new_table_created}};
     
     SECTION("no schema yet") {
-        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(false), existsReply(false)};
+        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(false), existsReply(false), noIndexReply()};
         REQUIRE(storage.sync_schema() == created);
         REQUIRE(sentStatements() ==
                 std::vector<std::string>{
                     "BEGIN",
                     schemaExistsSql,
                     tableExistsSql,
+                    indexSql,
                     "CREATE SCHEMA \"app\"",
                     "CREATE TABLE \"app\".\"shops\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL)",
+                    "CREATE UNIQUE INDEX \"shops_name\" ON \"app\".\"shops\" (\"name\")",
                     "COMMIT",
                 });
+        REQUIRE(indexLookups() ==
+                std::vector<std::vector<std::optional<std::string>>>{{"\"app\".\"shops_name\"", "\"app\".\"shops\""}});
     }
     SECTION("the schema is there: not created again") {
-        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(true), existsReply(false)};
+        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(true), existsReply(false), noIndexReply()};
         REQUIRE(storage.sync_schema() == created);
         REQUIRE(sentStatements() ==
                 std::vector<std::string>{
                     "BEGIN",
                     schemaExistsSql,
                     tableExistsSql,
+                    indexSql,
                     "CREATE TABLE \"app\".\"shops\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL)",
+                    "CREATE UNIQUE INDEX \"shops_name\" ON \"app\".\"shops\" (\"name\")",
                     "COMMIT",
                 });
     }
