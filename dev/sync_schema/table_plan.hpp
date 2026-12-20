@@ -52,6 +52,9 @@ namespace psql_orm {
             std::vector<std::string> drop_foreign_keys;
             std::vector<std::string> statements;
             std::vector<std::string> add_foreign_keys;
+
+            //  the columns dropped and added again: the server drops the indexes on them with them
+            std::vector<std::string> recreated_columns;
         };
 
         inline bool contains(const std::vector<std::string> &names, const std::string &name) {
@@ -275,6 +278,7 @@ namespace psql_orm {
                 }
             }
             plan.statements.insert(plan.statements.end(), addConstraints.begin(), addConstraints.end());
+            plan.recreated_columns = recreated;
             
             if (altered) {
                 plan.result = sync_schema_result::altered;

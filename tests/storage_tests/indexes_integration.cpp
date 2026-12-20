@@ -193,3 +193,46 @@ TEST_CASE("schema: a table of .schema(...) in its schema, created by sync_schema
     REQUIRE_FALSE(storage.table_exists<Item>());
     execTestSql(connectionString, "DROP SCHEMA psql_orm_app");
 }
+
+namespace {
+    struct Lowered {
+        int64_t id = 0;
+        std::string name;
+        std::string folded;
+    };
+    
+    auto makeLoweredStorage(const std::string &connectionString, bool toUpper) {
+        return make_storage(connectionString,
+                            make_table<Lowered>("idx_lowered",
+                                                make_column("id", &Lowered::id, primary_key()),
+                                                make_column("name", &Lowered::name),
+                                                make_column("folded",
+                                                            &Lowered::folded,
+                                                            generated_always_as(toUpper ? upper(&Lowered::name)
+                                                                                        : lower(&Lowered::name))
+                                                                .stored())),
+                            make_index("idx_lowered_folded", &Lowered::folded));
+    }
+}
+
+TEST_CASE("sync_schema creates again an index whose column is dropped and added again", "[integration]") {
+    const std::string connectionString = testConnectionString();
+    execTestSql(connectionString, "DROP TABLE IF EXISTS idx_lowered");
+    makeLoweredStorage(connectionString, false).sync_schema();
+    REQUIRE(indexDefinition(connectionString, "idx_lowered_folded") ==
+            "CREATE INDEX idx_lowered_folded ON public.idx_lowered USING btree (folded)");
+    
+    //  another expression of the generated column: DROP COLUMN takes the index with it
+    auto changed = makeLoweredStorage(connectionString, true);
+    const results_t planned = {{"idx_lowered", sync_schema_result::altered},
+                               {"idx_lowered_folded", sync_schema_result::dropped_and_recreated}};
+    REQUIRE(changed.sync_schema_simulate() == planned);
+    REQUIRE(indexDefinition(connectionString, "idx_lowered_folded") ==
+            "CREATE INDEX idx_lowered_folded ON public.idx_lowered USING btree (folded)");
+    REQUIRE(changed.sync_schema() == planned);
+    REQUIRE(indexDefinition(connectionString, "idx_lowered_folded") ==
+            "CREATE INDEX idx_lowered_folded ON public.idx_lowered USING btree (folded)");
+    REQUIRE(changed.sync_schema() == results_t{{"idx_lowered", sync_schema_result::already_in_sync},
+                                               {"idx_lowered_folded", sync_schema_result::already_in_sync}});
+    execTestSql(connectionString, "DROP TABLE idx_lowered");
+}

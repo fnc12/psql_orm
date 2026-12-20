@@ -69,6 +69,21 @@ TEST_CASE("plan_index: any difference drops the index and creates it again") {
     REQUIRE(plan.create == std::vector<std::string>{createSql});
 }
 
+TEST_CASE("plan_index: an index that reads a column dropped and added again is created again") {
+    const index_plan plan =
+        internal::plan_index("\"app\".\"users_email\"", createSql, emailIndex(), emailIndex(), true);
+    REQUIRE(plan.result == sync_schema_result::dropped_and_recreated);
+    REQUIRE(plan.drop == std::vector<std::string>{"DROP INDEX \"app\".\"users_email\""});
+    REQUIRE(plan.create == std::vector<std::string>{createSql});
+    
+    //  a new index is only created
+    const index_plan created =
+        internal::plan_index("\"app\".\"users_email\"", createSql, std::nullopt, emailIndex(), true);
+    REQUIRE(created.result == sync_schema_result::new_table_created);
+    REQUIRE(created.drop.empty());
+    REQUIRE(created.create == std::vector<std::string>{createSql});
+}
+
 TEST_CASE("sync_schema_result: dropped_and_recreated prints as in sqlite_orm") {
     std::ostringstream stream;
     stream << sync_schema_result::dropped_and_recreated;

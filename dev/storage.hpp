@@ -999,12 +999,14 @@ namespace psql_orm {
             /**
              *  The plans of the indexes of `table`. `temporaryName` is the temporary table of its declaration
              *  (D6), on which the declared index is created to be read back as the server normalizes it; empty for a
-             *  table that does not exist yet, whose indexes are all created.
+             *  table that does not exist yet, whose indexes are all created. `recreatedColumns`: the columns of the
+             *  table that its plan drops and adds again; an index that reads one of them is created again.
              */
             template<class Table>
             void plan_indexes(const executor &queries,
                               const Table &table,
                               const std::string &temporaryName,
+                              const std::vector<std::string> &recreatedColumns,
                               std::vector<index_plan> &plans,
                               std::map<std::string, sync_schema_result> &results) const {
                 iterate_tuple(this->indexes, [&](auto &index) {
@@ -1017,6 +1019,12 @@ namespace psql_orm {
                         //  an index of this name on another table is dropped and created on this one
                         const std::optional<index_description> existing =
                             describe_index(queries, quotedName, quotedTable);
+                        bool readsRecreated = false;
+                        if (existing && existing->on_table && !recreatedColumns.empty()) {
+                            for (const std::string &column : index_columns(queries, quotedName)) {
+                                readsRecreated = readsRecreated || contains(recreatedColumns, column);
+                            }
+                        }
                         index_description declared;
                         if (existing && !temporaryName.empty()) {
                             const std::string temporaryIndex = quote_identifier(sync_schema_temporary_index);
@@ -1026,7 +1034,7 @@ namespace psql_orm {
                             declared = *describe_index(queries, temporaryIndex, temporaryName);
                             queries.execute("DROP INDEX " + temporaryIndex, parameters(), PGRES_COMMAND_OK);
                         }
-                        plans.push_back(plan_index(quotedName, createSql, existing, declared));
+                        plans.push_back(plan_index(quotedName, createSql, existing, declared, readsRecreated));
                         results.emplace(sync_schema_key(table.schema_name, index.name), plans.back().result);
                     }
                 });
@@ -1046,7 +1054,7 @@ namespace psql_orm {
                         const std::string quotedName = quote_table_name(table);
                         if (!internal::table_exists(queries, quotedName)) {
                             plans.push_back(plan_new_table(declared));
-                            this->plan_indexes(queries, table, std::string(), indexPlans, results);
+                            this->plan_indexes(queries, table, std::string(), {}, indexPlans, results);
                         } else {
                             const table_description existing = describe_table(queries, quotedName);
                             const std::string temporaryName = quote_identifier(sync_schema_temporary_table);
@@ -1054,9 +1062,14 @@ namespace psql_orm {
                                             parameters(),
                                             PGRES_COMMAND_OK);
                             const table_description target = describe_table(queries, temporaryName);
-                            this->plan_indexes(queries, table, temporaryName, indexPlans, results);
-                            queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                             plans.push_back(plan_table_changes(declared, existing, target));
+                            this->plan_indexes(queries,
+                                               table,
+                                               temporaryName,
+                                               plans.back().recreated_columns,
+                                               indexPlans,
+                                               results);
+                            queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                         }
                         results.emplace(sync_schema_key(table.schema_name, table.name), plans.back().result);
                     });

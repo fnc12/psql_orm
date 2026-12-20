@@ -387,6 +387,101 @@ TEST_CASE("sync_schema of an index: compared with the same index on the temporar
     REQUIRE(LibpqFake::liveResults == 0);
 }
 
+namespace {
+    struct Folded {
+        int id = 0;
+        std::string name;
+        std::string folded;
+    };
+    
+    const std::string indexReadsSql =
+        "SELECT a.attname::text FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = "
+        "d.refobjsubid WHERE d.classid = 'pg_class'::regclass AND d.objid = to_regclass($1) AND d.refclassid = "
+        "'pg_class'::regclass AND d.refobjsubid > 0 ORDER BY a.attnum";
+    
+    //  folded in the database as lower(name), its declaration as the temporary table upper(name)
+    void replyExistingFolded() {
+        LibpqFake::replies.push_back(LibpqFake::Reply{});
+        LibpqFake::replies.push_back(existsReply(true));
+        LibpqFake::replies.push_back(
+            columnsReply({{"id", "integer", "", binary("\1"), "", "", "", ""},
+                          {"name", "text", "default", binary("\1"), "", "", "", ""},
+                          {"folded", "text", "default", binary("\1"), "", "s", "lower(name)", "\"name\""}}));
+        LibpqFake::replies.push_back(constraintsReply({{"p", "folded_pkey", "\"id\"", "", "", "", " ", " "}}));
+        LibpqFake::replies.push_back(LibpqFake::Reply{});
+        LibpqFake::replies.push_back(
+            columnsReply({{"id", "integer", "", binary("\1"), "", "", "", ""},
+                          {"name", "text", "default", binary("\1"), "", "", "", ""},
+                          {"folded", "text", "default", binary("\1"), "", "s", "upper(name)", "\"name\""}}));
+        LibpqFake::replies.push_back(
+            constraintsReply({{"p", "psql_orm_sync_schema_pkey", "\"id\"", "", "", "", " ", " "}}));
+    }
+}
+
+TEST_CASE("sync_schema of an index on a column dropped and added again: the index is created again") {
+    LibpqFake::reset();
+    auto storage =
+        make_storage("dbname=app",
+                     LibpqFake::make(),
+                     make_table<Folded>("folded",
+                                        make_column("id", &Folded::id, primary_key()),
+                                        make_column("name", &Folded::name),
+                                        make_column("folded",
+                                                    &Folded::folded,
+                                                    generated_always_as(upper(&Folded::name)).stored())),
+                     make_index("folded_folded", &Folded::folded));
+    storage.open();
+    LibpqProxy::calls.clear();
+    replyExistingFolded();
+    
+    //  the same index in the database and on the temporary table: only the columns it reads tell
+    append(LibpqFake::replies,
+           {indexReply(""),
+            rowsReply({25}, {{std::string("folded")}}),
+            rowsReply({25}, {{std::string("folded")}}),
+            LibpqFake::Reply{},
+            indexReply(""),
+            rowsReply({25}, {{std::string("folded")}})});
+    const std::map<std::string, sync_schema_result> planned = {
+        {"folded", sync_schema_result::altered},
+        {"folded_folded", sync_schema_result::dropped_and_recreated}};
+    std::vector<std::string> expected = {
+        "BEGIN",
+        tableExistsSql,
+        columnsSql,
+        constraintsSql,
+        "CREATE TEMPORARY TABLE \"psql_orm_sync_schema\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT "
+        "NULL, \"folded\" text NOT NULL GENERATED ALWAYS AS (upper(\"name\")) STORED)",
+        columnsSql,
+        constraintsSql,
+        indexSql,
+        indexColumnsSql,
+        indexReadsSql,
+        "CREATE INDEX \"psql_orm_sync_schema_index\" ON \"psql_orm_sync_schema\" (\"folded\")",
+        indexSql,
+        indexColumnsSql,
+        "DROP INDEX \"psql_orm_sync_schema_index\"",
+        "DROP TABLE \"psql_orm_sync_schema\""};
+    
+    SECTION("the index is dropped before the column and created after it is added again") {
+        REQUIRE(storage.sync_schema() == planned);
+        append(expected,
+               {"DROP INDEX \"folded_folded\"",
+                "ALTER TABLE \"folded\" DROP COLUMN \"folded\"",
+                "ALTER TABLE \"folded\" ADD COLUMN \"folded\" text NOT NULL GENERATED ALWAYS AS (upper(\"name\")) "
+                "STORED",
+                "CREATE INDEX \"folded_folded\" ON \"folded\" (\"folded\")",
+                "COMMIT"});
+        REQUIRE(sentStatements() == expected);
+    }
+    SECTION("simulated: the same plan, rolled back") {
+        REQUIRE(storage.sync_schema_simulate() == planned);
+        expected.push_back("ROLLBACK");
+        REQUIRE(sentStatements() == expected);
+    }
+    REQUIRE(LibpqFake::liveResults == 0);
+}
+
 TEST_CASE("sync_schema of a table in a schema: the schema created first if the database has none") {
     LibpqFake::reset();
     auto storage = make_storage("dbname=app",

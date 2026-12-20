@@ -43,17 +43,20 @@ namespace psql_orm {
         /**
          *  The index `quotedName` as the database has it, `existing`, and as the server describes its declaration,
          *  `declared` (the temporary index of D6): nothing to do if they are the same, dropped and created again
-         *  otherwise; created if the database has no such index.
+         *  otherwise; created if the database has no such index. `readsRecreated`: the index reads a column that
+         *  the plan of its table drops and adds again, which drops the index too, so it is dropped before the
+         *  changes of the tables and created after them even if it is as declared.
          */
         inline index_plan plan_index(const std::string &quotedName,
                                      const std::string &createSql,
                                      const std::optional<index_description> &existing,
-                                     const index_description &declared) {
+                                     const index_description &declared,
+                                     bool readsRecreated = false) {
             if (!existing) {
                 return plan_new_index(createSql);
             }
             index_plan plan;
-            if (!same_index(*existing, declared)) {
+            if (readsRecreated || !same_index(*existing, declared)) {
                 plan.result = sync_schema_result::dropped_and_recreated;
                 plan.drop.push_back("DROP INDEX " + quotedName);
                 plan.create.push_back(createSql);

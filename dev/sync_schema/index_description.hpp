@@ -76,5 +76,25 @@ namespace psql_orm {
             }
             return description;
         }
+
+        /**
+         *  The columns of its table that the index `quotedName` reads, by name: those of its key, of INCLUDE, of
+         *  its expressions and of its predicate, as pg_depend has them. Dropping one of them drops the index.
+         */
+        inline std::vector<std::string> index_columns(const executor &queries, const std::string &quotedName) {
+            parameters name;
+            name.add(quotedName);
+            const result columns = queries.execute(
+                "SELECT a.attname::text FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND "
+                "a.attnum = d.refobjsubid WHERE d.classid = 'pg_class'::regclass AND d.objid = to_regclass($1) AND "
+                "d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 ORDER BY a.attnum",
+                name,
+                PGRES_TUPLES_OK);
+            std::vector<std::string> result;
+            for (int row = 0; row < columns.rows_count(); ++row) {
+                result.push_back(read_field<std::string>(columns, row, 0, "attname"));
+            }
+            return result;
+        }
     }
 }
