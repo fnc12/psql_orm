@@ -37,6 +37,7 @@
 #include "statement_serializer/create_table.hpp"
 #include "statement_serializer/query_expression.hpp"
 #include "statement_serializer/quote_identifier.hpp"
+#include "statement_serializer/table_name.hpp"
 #include "sync_schema/declare_table.hpp"
 #include "sync_schema/sync_schema_result.hpp"
 #include "sync_schema/table_description.hpp"
@@ -350,8 +351,8 @@ namespace psql_orm {
                 std::string sql = update_sql(table, object, values);
                 if (sql.empty()) {
                     std::vector<std::string> names;
-                    sql = "SELECT " + returning_columns(table, returned, names) + " FROM " + quote_identifier(table.name) + " WHERE " +
-                          primary_key_condition(table, 1);
+                    sql = "SELECT " + returning_columns(table, returned, names) + " FROM " + quote_table_name(table) +
+                          " WHERE " + primary_key_condition(table, 1);
                     table.for_each_primary_key_column([&values, &object](auto &column) {
                         values.add(object.*column.member_pointer);
                     });
@@ -468,7 +469,7 @@ namespace psql_orm {
             template<class O>
             void drop_table() {
                 auto &table = find_table_by_object<O>(this->tables);
-                this->get_executor().execute("DROP TABLE " + quote_identifier(table.name),
+                this->get_executor().execute("DROP TABLE " + quote_table_name(table),
                                              parameters(),
                                              PGRES_COMMAND_OK);
             }
@@ -479,7 +480,7 @@ namespace psql_orm {
             template<class O>
             bool table_exists() {
                 auto &table = find_table_by_object<O>(this->tables);
-                return internal::table_exists(this->get_executor(), quote_identifier(table.name));
+                return internal::table_exists(this->get_executor(), quote_table_name(table));
             }
             
             /**
@@ -491,6 +492,8 @@ namespace psql_orm {
              *  declaration is read back from a temporary table, so expressions are compared as the server normalizes
              *  them. Tables of the database that the storage does not declare are left alone.
              *
+             *  The schemas of `.schema(...)` that the database does not have are created first.
+             *
              *  A change the data does not allow (a NOT NULL column without a default added to a table with rows, a
              *  type the values cannot be cast to) fails on the server: the transaction is rolled back and pg_error is
              *  thrown. In a transaction already open, sync_schema runs in a savepoint of it.
@@ -498,7 +501,7 @@ namespace psql_orm {
              *  `preserve` is accepted for code moved from sqlite_orm and changes nothing: PostgreSQL drops a column
              *  in place, so the rows and their other columns are always kept.
              *
-             *  Returns what was done, by table name.
+             *  Returns what was done, by the name of the table, `app.users` for one in a schema.
              */
             std::map<std::string, sync_schema_result> sync_schema(bool preserve = false) {
                 (void)preserve;
@@ -506,8 +509,8 @@ namespace psql_orm {
             }
             
             /**
-             *  What sync_schema would do, by table name, without changing anything: the same reading of the schema
-             *  in a transaction that is rolled back.
+             *  What sync_schema would do, by the name of the table, without changing anything: the same reading of
+             *  the schema in a transaction that is rolled back.
              */
             std::map<std::string, sync_schema_result> sync_schema_simulate(bool preserve = false) {
                 (void)preserve;
@@ -608,7 +611,7 @@ namespace psql_orm {
                         placeholders += parameter_placeholder(values.size());
                     }
                 });
-                return "INSERT INTO " + quote_identifier(table.name) +
+                return "INSERT INTO " + quote_table_name(table) +
                        (columns.empty() ? std::string(" DEFAULT VALUES")
                                         : " (" + columns + ") VALUES (" + placeholders + ")");
             }
@@ -622,7 +625,7 @@ namespace psql_orm {
                 static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
                 static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
                 
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
+                std::string sql = "UPDATE " + quote_table_name(table) + " SET ";
                 bool anySet = false;
                 table.for_each_column([&sql, &values, &object, &table, &anySet](auto &column) {
                     using Column = std::decay_t<decltype(column)>;
@@ -793,7 +796,7 @@ namespace psql_orm {
                                             PGRES_COMMAND_OK);
                             wrapped = true;
                         }
-                        const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + columns +
+                        const std::string sql = "INSERT INTO " + quote_table_name(table) + " (" + columns +
                                                 ") VALUES " + rows + returningClause;
                         if constexpr (is_returning<R>::value) {
                             auto queryResult = queries.execute(sql, values, PGRES_TUPLES_OK);
@@ -905,16 +908,44 @@ namespace psql_orm {
                 return result;
             }
             
+            /**
+             *  The key of a table in what sync_schema returns: its name, `app.users` in a schema.
+             */
+            static std::string sync_schema_key(const std::string &schemaName, const std::string &name) {
+                return schemaName.empty() ? name : schemaName + "." + name;
+            }
+            
+            /**
+             *  `CREATE SCHEMA` of every schema of the tables that the database does not have. Not
+             *  `CREATE SCHEMA IF NOT EXISTS`, which needs the right to create schemas even when there is one.
+             */
+            std::vector<std::string> plan_schemas(const executor &queries) const {
+                std::vector<std::string> names;
+                iterate_tuple(this->tables, [&names](auto &table) {
+                    if (!table.schema_name.empty() && !contains(names, table.schema_name)) {
+                        names.push_back(table.schema_name);
+                    }
+                });
+                std::vector<std::string> statements;
+                for (const std::string &name : names) {
+                    if (!schema_exists(queries, name)) {
+                        statements.push_back("CREATE SCHEMA " + quote_identifier(name));
+                    }
+                }
+                return statements;
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
                 try {
+                    const std::vector<std::string> schemas = this->plan_schemas(queries);
                     std::vector<table_plan> plans;
                     std::map<std::string, sync_schema_result> results;
                     iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
-                        const std::string quotedName = quote_identifier(table.name);
+                        const std::string quotedName = quote_table_name(table);
                         if (!internal::table_exists(queries, quotedName)) {
                             plans.push_back(plan_new_table(declared));
                         } else {
@@ -927,9 +958,10 @@ namespace psql_orm {
                             queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                             plans.push_back(plan_table_changes(declared, existing, target));
                         }
-                        results.emplace(table.name, plans.back().result);
+                        results.emplace(sync_schema_key(table.schema_name, table.name), plans.back().result);
                     });
                     if (apply) {
+                        execute_all(queries, schemas);
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.drop_foreign_keys);
                         }
@@ -1050,7 +1082,7 @@ namespace psql_orm {
             
             template<class Table, class Conditions>
             std::string get_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
-                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                return "SELECT " + column_names(table) + " FROM " + quote_table_name(table) +
                        serialize_conditions(this->tables, conditions, values);
             }
             
@@ -1060,26 +1092,26 @@ namespace psql_orm {
             template<class Table, class Ids>
             static std::string get_sql(const Table &table, const Ids &ids, parameters &values) {
                 bind_primary_key(table, ids, values);
-                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) + " WHERE " +
+                return "SELECT " + column_names(table) + " FROM " + quote_table_name(table) + " WHERE " +
                        primary_key_condition(table, 1);
             }
             
             template<class Table, class Ids>
             static std::string remove_sql(const Table &table, const Ids &ids, parameters &values) {
                 bind_primary_key(table, ids, values);
-                return "DELETE FROM " + quote_identifier(table.name) + " WHERE " + primary_key_condition(table, 1);
+                return "DELETE FROM " + quote_table_name(table) + " WHERE " + primary_key_condition(table, 1);
             }
             
             template<class Table, class Conditions>
             std::string remove_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
-                return "DELETE FROM " + quote_identifier(table.name) +
+                return "DELETE FROM " + quote_table_name(table) +
                        serialize_conditions(this->tables, conditions, values);
             }
             
             template<class Table, class ...As, class Conditions>
             std::string update_all_sql(const Table &table, const set_t<As...> &assigns, const Conditions &conditions,
                                        parameters &values) const {
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
+                std::string sql = "UPDATE " + quote_table_name(table) + " SET " +
                                   serialize_set(this->tables, table, assigns, values);
                 sql += serialize_conditions(this->tables, conditions, values);
                 return sql;

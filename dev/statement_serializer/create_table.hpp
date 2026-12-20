@@ -15,6 +15,7 @@
 #include "../types/type_traits.hpp"
 #include "constant_expression.hpp"
 #include "quote_identifier.hpp"
+#include "table_name.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -56,14 +57,14 @@ namespace psql_orm {
             std::string columns;
             iterate_tuple(key.target, [&tables, &tableName, &columns](auto memberPointer) {
                 with_table_column(tables, memberPointer, [&tableName, &columns](auto &table, auto &column) {
-                    tableName = table.name;
+                    tableName = quote_table_name(table);
                     if (!columns.empty()) {
                         columns += ", ";
                     }
                     columns += quote_identifier(column.name);
                 });
             });
-            std::string result = " REFERENCES " + quote_identifier(tableName) + " (" + columns + ")";
+            std::string result = " REFERENCES " + tableName + " (" + columns + ")";
             if (key.delete_action != referential_action::none) {
                 result += " ON DELETE " + std::string(referential_action_sql(key.delete_action));
             }
@@ -185,7 +186,7 @@ namespace psql_orm {
          */
         template<class Tables, class Table>
         std::string create_table_sql(const Tables &tables, const Table &table) {
-            return "CREATE TABLE " + quote_identifier(table.name) + " " +
+            return "CREATE TABLE " + quote_table_name(table) + " " +
                    table_elements_sql(tables, table, definition_parts::all);
         }
     }

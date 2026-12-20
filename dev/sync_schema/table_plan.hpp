@@ -5,6 +5,7 @@
 #include <vector>  //  std::vector
 
 #include "../statement_serializer/quote_identifier.hpp"
+#include "../statement_serializer/table_name.hpp"
 #include "sync_schema_result.hpp"
 #include "table_description.hpp"
 
@@ -25,6 +26,9 @@ namespace psql_orm {
          */
         struct declared_table {
             std::string name;
+            
+            //  empty for a table without .schema(...)
+            std::string schema_name;
 
             //  every column, in the order of declaration, and its definition for ADD COLUMN: type, collation,
             //  NOT NULL, identity, default and generation, without constraints
@@ -95,7 +99,7 @@ namespace psql_orm {
             plan.result = sync_schema_result::new_table_created;
             plan.statements.push_back(table.create_sql);
             for (const declared_foreign_key &key : table.foreign_keys) {
-                plan.add_foreign_keys.push_back("ALTER TABLE " + quote_identifier(table.name) + " ADD " + key.sql);
+                plan.add_foreign_keys.push_back("ALTER TABLE " + quote_table_name(table.schema_name, table.name) + " ADD " + key.sql);
             }
             return plan;
         }
@@ -109,7 +113,7 @@ namespace psql_orm {
         inline table_plan plan_table_changes(const declared_table &table,
                                              const table_description &existing,
                                              const table_description &declared) {
-            const std::string alterTable = "ALTER TABLE " + quote_identifier(table.name) + " ";
+            const std::string alterTable = "ALTER TABLE " + quote_table_name(table.schema_name, table.name) + " ";
             table_plan plan;
             std::vector<std::string> dropped;
             std::vector<std::string> added;

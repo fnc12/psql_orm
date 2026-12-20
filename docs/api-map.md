@@ -203,6 +203,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::referential_actions::set_default` | `on_fk_update_delete::set_default` | `dev/schema/constraints/foreign_key.h` |  |  |
 | `internal::referential_actions::cascade` | `on_fk_update_delete::cascade` | `dev/schema/constraints/foreign_key.h` |  |  |
 | `sync_schema_result` | `sync_schema_result` | `dev/execution/sync_schema_result.h` |  |  |
+| `internal::table_methods` | `internal::ordinary_table` | `dev/schema/ordinary_table.h` |  | the base of the table of `make_table` with `.schema(...)`; other name of the class |
+| `internal::table_methods::schema` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `make_table<User>("users").schema("app")`: `"app"."users"` |
 | `now` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `default_value(now())`; also D7 |
 
 ## Statements and clauses
@@ -300,6 +302,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 
 - `internal::storage_t`
 - `internal::storage_base`
+- `internal::table_methods`
 - `internal::mapped_view`
 - `internal::mapped_iterator`
 - `internal::condition_methods`

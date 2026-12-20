@@ -58,6 +58,7 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/result_types_mock.cpp
         storage_tests/schema_integration.cpp
         storage_tests/schema_mock.cpp
+        storage_tests/schema_names_mock.cpp
         storage_tests/select_integration.cpp
         storage_tests/select_mock.cpp
         storage_tests/sync_schema_integration.cpp

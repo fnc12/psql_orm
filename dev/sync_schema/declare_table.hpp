@@ -74,7 +74,8 @@ namespace psql_orm {
         declared_table declare_table(const Tables &tables, const Table &table) {
             declared_table result;
             result.name = table.name;
-            result.create_sql = "CREATE TABLE " + quote_identifier(table.name) + " " +
+            result.schema_name = table.schema_name;
+            result.create_sql = "CREATE TABLE " + quote_table_name(table) + " " +
                                 table_elements_sql(tables, table, definition_parts::without_foreign_keys);
             iterate_tuple(table.elements, [&tables, &table, &result](auto &element) {
                 using Element = std::decay_t<decltype(element)>;

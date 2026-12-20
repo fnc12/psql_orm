@@ -235,3 +235,52 @@ TEST_CASE("sync_schema: a failed statement rolls everything back and is rethrown
             });
     REQUIRE(LibpqFake::liveResults == 0);
 }
+
+namespace {
+    const std::string schemaExistsSql = "SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)";
+}
+
+TEST_CASE("sync_schema of a table in a schema: the schema created first if the database has none") {
+    LibpqFake::reset();
+    auto storage = make_storage("dbname=app",
+                                LibpqFake::make(),
+                                make_table<Shop>("shops",
+                                                 make_column("id", &Shop::id, primary_key()),
+                                                 make_column("name", &Shop::name))
+                                    .schema("app"));
+    storage.open();
+    LibpqProxy::calls.clear();
+    const std::map<std::string, sync_schema_result> created = {{"app.shops", sync_schema_result::new_table_created}};
+    
+    SECTION("no schema yet") {
+        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(false), existsReply(false)};
+        REQUIRE(storage.sync_schema() == created);
+        REQUIRE(sentStatements() ==
+                std::vector<std::string>{
+                    "BEGIN",
+                    schemaExistsSql,
+                    tableExistsSql,
+                    "CREATE SCHEMA \"app\"",
+                    "CREATE TABLE \"app\".\"shops\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL)",
+                    "COMMIT",
+                });
+    }
+    SECTION("the schema is there: not created again") {
+        LibpqFake::replies = {LibpqFake::Reply{}, existsReply(true), existsReply(false)};
+        REQUIRE(storage.sync_schema() == created);
+        REQUIRE(sentStatements() ==
+                std::vector<std::string>{
+                    "BEGIN",
+                    schemaExistsSql,
+                    tableExistsSql,
+                    "CREATE TABLE \"app\".\"shops\" (\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL)",
+                    "COMMIT",
+                });
+    }
+    const auto schemaLookup = std::find_if(LibpqProxy::calls.begin(), LibpqProxy::calls.end(), [](auto &call) {
+        return std::holds_alternative<LibpqProxy::PQexecParamsCall>(call);
+    });
+    REQUIRE(std::get<LibpqProxy::PQexecParamsCall>(*schemaLookup).paramValues ==
+            std::vector<std::optional<std::string>>{"app"});
+    REQUIRE(LibpqFake::liveResults == 0);
+}

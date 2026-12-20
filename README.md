@@ -243,6 +243,18 @@ storage.drop_table_if_exists("lines");  // DROP TABLE IF EXISTS "lines"
   `primary_key(&O::a, &O::b)` on the table, in its order; `get` and `remove` take the ids in the order of the key.
 - A member pointer that is not a column of its table is `orm_error_code::column_not_found`.
 
+### Schemas
+
+```cpp
+auto storage = make_storage("host=localhost dbname=app",
+    make_table<User>("users", ...).schema("app"));  // "app"."users"
+storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."users" (...)
+```
+
+- `.schema("app")`: every statement names the table `"app"."users"`; without it the table is unqualified and the
+  server finds it by its `search_path`. Two tables of the same name in different schemas can be declared, but not
+  joined in one select: without aliases the server finds `"users"."id"` ambiguous.
+
 ## sync_schema
 
 `sync_schema()` brings every declared table to its declaration, in one transaction: either everything is applied
@@ -269,6 +281,8 @@ if (storage.table_exists("users")) { ... }  // by name, as in sqlite_orm: the ta
   `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. There is no
   `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default added to
   a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
+- The schemas of `.schema(...)` that the database does not have are created first (`CREATE SCHEMA`).
+- The results are keyed by the name of the table, `app.users` for one in a schema.
 - Tables of the database that the storage does not declare are left alone. In a transaction already open,
   `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
   are always kept.
