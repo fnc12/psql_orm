@@ -290,9 +290,11 @@ auto storage = make_storage("host=localhost dbname=app",
         make_column("quantity", &Line::quantity, default_value(1)),
         make_column("total", &Line::total, generated_always_as(c(&Line::price) * &Line::quantity).stored()),
         primary_key(&Line::orderId, &Line::position)));
-storage.create_table<Department>();  // CREATE TABLE "departments" ("id" bigint NOT NULL PRIMARY KEY
-                                     //   GENERATED ALWAYS AS IDENTITY, "name" text NOT NULL)
-storage.drop_table<Line>();          // DROP TABLE "lines"
+storage.sync_schema();       // CREATE TABLE "departments" ("id" bigint NOT NULL PRIMARY KEY
+                             //   GENERATED ALWAYS AS IDENTITY, "name" text NOT NULL), and the other tables
+storage.drop_table<Line>();  // DROP TABLE "lines"
+storage.drop_table("lines");            // DROP TABLE "lines", by name as in sqlite_orm
+storage.drop_table_if_exists("lines");  // DROP TABLE IF EXISTS "lines"
 ```
 
 - `NOT NULL` follows the C++ type: every column is `NOT NULL` except `std::optional` ones.
@@ -325,6 +327,7 @@ or, if a statement fails, nothing (D6). `sync_schema_simulate()` returns the sam
 std::map<std::string, sync_schema_result> results = storage.sync_schema();
 // {"departments": new_table_created, "users": altered, ...}
 if (storage.table_exists<User>()) { ... }
+if (storage.table_exists("users")) { ... }  // by name, as in sqlite_orm: the table need not be declared
 ```
 
 - A missing table is created; tables are created first and their foreign keys added after, so a table may
@@ -590,6 +593,33 @@ OFFSET, whatever the order of the arguments); for `get` and `remove` they are th
   new text under the same name.
 - Prepared statements are not transactional: one prepared in a transaction that is rolled back stays prepared.
 
+## Iteration
+
+```cpp
+for (const User &user : storage.iterate<User>(where(c(&User::visits) > 10), order_by(&User::id))) {
+    // one row at a time: the result is never held in memory as a whole
+}
+```
+
+`iterate<O>` takes the conditions of `get_all` and reads the rows as the server sends them: in chunks of 256 rows
+with libpq 17 or newer (`PQsetChunkedRowsMode`), one row per result otherwise (`PQsetSingleRowMode`). No server-side
+cursor (`DECLARE ... CURSOR`) is used, so it works outside a transaction too. The query is sent by `begin()`, and
+every `begin()` sends it again.
+
+- While the rows are read, the connection is busy. Any other query on the same storage, one inside the loop
+  included, throws `std::system_error` with `orm_error_code::connection_busy`; so do `reset()` and a second
+  iteration. Read what the loop needs into memory first, or use a second storage.
+- `commit()` and `rollback()` of a transaction guard throw `connection_busy` inside the loop too, and send nothing:
+  the guard is still active, end it after the loop. A guard destroyed during the loop (`storage.transaction(f)` with
+  an iterator kept after `f`) leaves its rollback to the iteration, which sends it once the rows are over.
+- Leaving the loop early (`break`, an exception) reads and drops the rows left, so the connection is ready for the
+  next query. The query is not cancelled: a cancel would abort the transaction it runs in.
+- An error of the server in the middle of the rows (`division by zero` at row 500) throws `pg_error` from `++` of the
+  iterator, after the rows before it were given to the loop: all of them in single-row mode, those of the whole
+  chunks before it in chunked rows mode (rows 1 to 256), since libpq drops the rows of the chunk the error cut.
+- The view and its iterators refer to the storage and must not outlive it; dereferencing the end iterator throws
+  `std::system_error` with `orm_error_code::trying_to_dereference_null_iterator`.
+
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
@@ -626,11 +656,12 @@ cmake --build build -j1
 ctest --test-dir build --output-on-failure
 ```
 
-ctest runs four tests:
+The tests ctest runs:
 
 | Test | What it checks | Needs |
 | --- | --- | --- |
 | `amalgamation_up_to_date` | `include/psql_orm/psql_orm.h` is what `scripts/amalgamate.py` generates | Python 3 |
+| `api_map` | every public name of the header has its row in `docs/api-map.md`; the tests of `scripts/check_api_map.py` | Python 3 |
 | `header_check` | the amalgamated header compiles alone and its storage reports a failed connection | — |
 | `unit` | Catch2 tests that need no server, libpq replaced through `libpq_api` by `tests/mocks/LibpqFake` | Catch2 3 (fetched if not installed) |
 | `integration` | Catch2 tests tagged `[integration]`, against a real server | PostgreSQL |
@@ -645,6 +676,15 @@ export PSQL_ORM_TEST_CONNINFO="host=localhost user=postgres password=psql_orm db
 ```
 
 Without a server, run `ctest --test-dir build -LE integration`.
+
+psql_orm repeats the contract of sqlite_orm: every public name has a row in `docs/api-map.md` with the name and the
+file of sqlite_orm `dev`, or is a new name with the date and the approval of the owner. A new public name comes with
+its row; the check against a checkout of sqlite_orm:
+
+```sh
+git clone --branch dev https://github.com/fnc12/sqlite_orm ../sqlite_orm
+python3 scripts/check_api_map.py --sqlite-orm ../sqlite_orm
+```
 
 CI (`.github/workflows/ci.yml`) builds every pull request with the compilers of D1 (the minimums, the minimums of the
 asynchronous part and current versions) on Linux, macOS and Windows, and runs the integration tests against the oldest

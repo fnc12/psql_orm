@@ -2,6 +2,7 @@
 
 #include <cstddef>  //  std::size_t
 #include <functional>  //  std::function
+#include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
 #include <tuple>  //  std::forward_as_tuple, std::get
@@ -13,11 +14,18 @@
 #include "connection/connection_params.hpp"
 #include "errors/orm_error_code.hpp"
 #include "executor/executor.hpp"
+#include "executor/parameters.hpp"
+#include "executor/row_stream.hpp"
+#include "statement_serializer/quote_identifier.hpp"
+#include "sync_schema/table_description.hpp"
 #include "transactions/transaction_guard.hpp"
 #include "transactions/transaction_options.hpp"
 
 namespace psql_orm {
     namespace internal {
+        template<class O, class Table>
+        class mapped_view;
+
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -59,6 +67,24 @@ namespace psql_orm {
              *  Sets a server setting for the session: `SELECT set_config($1, $2, false)`.
              */
             void set_config(const std::string &name, const std::string &value);
+            
+            /**
+             *  `DROP TABLE "tableName"`, as drop_table of sqlite_orm; fails if there is no such table or another
+             *  table references it.
+             */
+            void drop_table(const std::string &tableName);
+            
+            /**
+             *  `DROP TABLE IF EXISTS "tableName"`, as drop_table_if_exists of sqlite_orm.
+             */
+            void drop_table_if_exists(const std::string &tableName);
+            
+            /**
+             *  Whether the database has an ordinary or a partitioned table `tableName`, found by the search_path of
+             *  the session, as table_exists of sqlite_orm: the storage is not consulted, so the table need not be
+             *  declared in it.
+             */
+            bool table_exists(const std::string &tableName);
             
             /**
              *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
@@ -139,6 +165,15 @@ namespace psql_orm {
             void rollback();
             
         protected:
+            template<class O, class Table>
+            friend class mapped_view;
+
+            /**
+             *  Sends the query of an iteration (D14) and returns the stream of its rows, connecting first if needed;
+             *  std::system_error(orm_error_code::connection_busy) during another iteration.
+             */
+            std::shared_ptr<row_stream> begin_iteration(const std::string &sql, const parameters &values);
+
             const libpq_api &libpqApi() const {
                 return this->connection.api();
             }
@@ -229,6 +264,20 @@ namespace psql_orm {
             values.add(value);
             this->get_executor().execute("SELECT set_config($1, $2, false)", values, PGRES_TUPLES_OK);
         }
+
+        inline void storage_base::drop_table(const std::string &tableName) {
+            this->get_executor().execute("DROP TABLE " + quote_identifier(tableName), parameters(), PGRES_COMMAND_OK);
+        }
+
+        inline void storage_base::drop_table_if_exists(const std::string &tableName) {
+            this->get_executor().execute("DROP TABLE IF EXISTS " + quote_identifier(tableName),
+                                         parameters(),
+                                         PGRES_COMMAND_OK);
+        }
+
+        inline bool storage_base::table_exists(const std::string &tableName) {
+            return internal::table_exists(this->get_executor(), quote_identifier(tableName));
+        }
     
         inline void storage_base::commit() {
             this->open_connection();
@@ -241,8 +290,15 @@ namespace psql_orm {
 
         inline executor storage_base::get_executor() {
             this->open_connection();
+            this->connection.check_not_busy();
             this->connection.close_pending_statements();
             return this->connection.get_executor();
+        }
+
+        inline std::shared_ptr<row_stream> storage_base::begin_iteration(const std::string &sql,
+                                                                         const parameters &values) {
+            this->get_executor();
+            return std::make_shared<row_stream>(this->connection.link(), sql, values);
         }
 
         inline void storage_base::open_connection() {

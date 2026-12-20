@@ -68,6 +68,29 @@ namespace psql_orm {
             }
 
             /**
+             *  PQsendQueryParams of a query whose results are then read one by one with PQgetResult (D14), with the
+             *  parameters and the results in the binary format as execute; connection_error if libpq cannot send it.
+             */
+            void send(const std::string &sql, const parameters &values) const {
+                if (!values.named_types().empty()) {
+                    this->send(sql, this->with_type_oids(values));
+                    return;
+                }
+                const bound_parameters bound(values);
+                const int sent = this->libpqApi.PQsendQueryParams(this->conn,
+                                                                  sql.c_str(),
+                                                                  values.size(),
+                                                                  values.oids().data(),
+                                                                  bound.pointers.data(),
+                                                                  bound.lengths.data(),
+                                                                  bound.formats.data(),
+                                                                  1);
+                if (!sent) {
+                    this->throw_connection_error();
+                }
+            }
+
+            /**
              *  PQprepare of `sql` as the statement `name` of the session, the types of its parameters those of
              *  `values` (D13).
              */
@@ -150,6 +173,29 @@ namespace psql_orm {
                 "SELECT to_regtype(\"name\")::oid::bigint FROM unnest($1) WITH ORDINALITY AS \"names\"(\"name\", "
                 "\"position\") ORDER BY \"position\"";
 
+            /**
+             *  Throws for a result of the status `status` that is not the expected one: connection_error if the
+             *  connection is lost, pg_error with the fields of the server's error otherwise.
+             */
+            [[noreturn]] void throw_error(const PGresult *handle, ExecStatusType status) const {
+                if (this->libpqApi.PQstatus(this->conn) == CONNECTION_BAD) {
+                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                }
+                pg_error_fields fields = this->error_fields(handle);
+                if (fields.message.empty()) {
+                    fields.message = "unexpected result status " + std::to_string(int(status));
+                }
+                throw pg_error(std::move(fields));
+            }
+
+            /**
+             *  Throws connection_error with the message of libpq: no result where one was due, or a query libpq
+             *  could not send.
+             */
+            [[noreturn]] void throw_connection_error() const {
+                throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+            }
+
         private:
             /**
              *  `values` with the OIDs of its types without a fixed one filled in, looked up first if the connection
@@ -207,20 +253,13 @@ namespace psql_orm {
             result check(PGresult *handle, ExecStatusType expectedStatus) const {
                 result owner(this->libpqApi, handle, this->link ? &this->link->types : nullptr);
                 if (!handle) {
-                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                    this->throw_connection_error();
                 }
                 const ExecStatusType status = this->libpqApi.PQresultStatus(handle);
                 if (status == expectedStatus) {
                     return owner;
                 }
-                if (this->libpqApi.PQstatus(this->conn) == CONNECTION_BAD) {
-                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
-                }
-                pg_error_fields fields = this->error_fields(handle);
-                if (fields.message.empty()) {
-                    fields.message = "unexpected result status " + std::to_string(int(status));
-                }
-                throw pg_error(std::move(fields));
+                this->throw_error(handle, status);
             }
 
             pg_error_fields error_fields(const PGresult *handle) const {

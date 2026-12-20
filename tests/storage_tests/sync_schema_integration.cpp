@@ -151,12 +151,6 @@ TEST_CASE("sync_schema creates the declared tables, then finds them in sync", "[
     REQUIRE(storage.sync_schema_simulate() == inSync);
     REQUIRE(storage.sync_schema() == inSync);
     REQUIRE(storage.get<User>(1).email == "ann@example.com");
-    
-    //  tables made by create_table are in sync as well
-    dropSchemaTables(connectionString);
-    storage.create_table<Department>();
-    storage.create_table<User>();
-    REQUIRE(storage.sync_schema_simulate().at("users") == sync_schema_result::already_in_sync);
     REQUIRE(storage.transaction_status() == PQTRANS_IDLE);
     REQUIRE(execTestSql(connectionString, "SELECT count(*) FROM pg_class WHERE relname = 'psql_orm_sync_schema'") ==
             "0");

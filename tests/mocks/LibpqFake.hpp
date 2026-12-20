@@ -21,7 +21,7 @@ struct LibpqFake {
         //  the connection is BAD after this reply
         bool losesConnection = false;
         
-        //  PQexec, PQexecParams, PQprepare, PQexecPrepared or PQclosePrepared returns nullptr
+        //  PQexec, PQexecParams, PQprepare, PQexecPrepared, PQclosePrepared or PQgetResult returns nullptr
         bool noResult = false;
         
         //  PQtransactionStatus after this reply, as the server reports it: PQTRANS_INTRANS after BEGIN
@@ -38,6 +38,9 @@ struct LibpqFake {
     //  a libpq older than 17, without PQclosePrepared: prepared statements are closed with DEALLOCATE
     static libpq_api makeWithoutClosePrepared();
     
+    //  a libpq older than 17, without PQsetChunkedRowsMode: iterate reads in single-row mode
+    static libpq_api makeWithoutChunkedRows();
+    
     //  back to a server that accepts the connection and answers PGRES_COMMAND_OK
     static void reset();
     
@@ -49,7 +52,12 @@ struct LibpqFake {
     static int serverVersion;
     static int backendPID;
     static PGTransactionStatusType transactionStatus;
+    //  the replies of PQexec, PQexecParams, PQprepare, PQexecPrepared, PQclosePrepared and PQgetResult, in order;
+    //  PQgetResult returns nullptr, the end of the results of a query, when there are none left
     static std::deque<Reply> replies;
+    
+    //  what PQsendQueryParams returns: 0 when libpq cannot send the query
+    static int sendQueryResult;
     
     //  PGresults given out and not yet cleared
     static int liveResults;
@@ -82,6 +90,17 @@ struct LibpqFake {
                                     const int *paramFormats,
                                     int resultFormat);
     static PGresult* PQclosePrepared(PGconn *conn, const char *stmtName);
+    static int PQsendQueryParams(PGconn *conn,
+                                 const char *command,
+                                 int nParams,
+                                 const Oid *paramTypes,
+                                 const char *const *paramValues,
+                                 const int *paramLengths,
+                                 const int *paramFormats,
+                                 int resultFormat);
+    static int PQsetSingleRowMode(PGconn *conn);
+    static int PQsetChunkedRowsMode(PGconn *conn, int chunkSize);
+    static PGresult* PQgetResult(PGconn *conn);
     static ExecStatusType PQresultStatus(const PGresult *res);
     static char* PQresultErrorField(const PGresult *res, int fieldcode);
     static void PQclear(PGresult *res);

@@ -133,6 +133,58 @@ struct LibpqProxy {
     };
     static PGresult* PQclosePrepared(PGconn *conn, const char *stmtName);
     
+    struct PQsendQueryParamsCall {
+        Ignorable<PGconn *> conn;
+        std::string command;
+        std::vector<Oid> paramTypes;
+        //  std::nullopt for NULL
+        std::vector<std::optional<std::string>> paramValues;
+        std::vector<int> paramFormats;
+        int resultFormat = 0;
+        
+        bool operator==(const PQsendQueryParamsCall &other) const {
+            return this->conn == other.conn && this->command == other.command &&
+                this->paramTypes == other.paramTypes && this->paramValues == other.paramValues &&
+                this->paramFormats == other.paramFormats && this->resultFormat == other.resultFormat;
+        }
+    };
+    static int PQsendQueryParams(PGconn *conn,
+                                 const char *command,
+                                 int nParams,
+                                 const Oid *paramTypes,
+                                 const char *const *paramValues,
+                                 const int *paramLengths,
+                                 const int *paramFormats,
+                                 int resultFormat);
+    
+    struct PQsetSingleRowModeCall {
+        Ignorable<PGconn *> conn;
+        
+        bool operator==(const PQsetSingleRowModeCall &other) const {
+            return this->conn == other.conn;
+        }
+    };
+    static int PQsetSingleRowMode(PGconn *conn);
+    
+    struct PQsetChunkedRowsModeCall {
+        Ignorable<PGconn *> conn;
+        int chunkSize = 0;
+        
+        bool operator==(const PQsetChunkedRowsModeCall &other) const {
+            return this->conn == other.conn && this->chunkSize == other.chunkSize;
+        }
+    };
+    static int PQsetChunkedRowsMode(PGconn *conn, int chunkSize);
+    
+    struct PQgetResultCall {
+        Ignorable<PGconn *> conn;
+        
+        bool operator==(const PQgetResultCall &other) const {
+            return this->conn == other.conn;
+        }
+    };
+    static PGresult* PQgetResult(PGconn *conn);
+    
     struct PQresultStatusCall {
         Ignorable<const PGresult *> res;
         
@@ -306,6 +358,10 @@ struct LibpqProxy {
     PQprepareCall,
     PQexecPreparedCall,
     PQclosePreparedCall,
+    PQsendQueryParamsCall,
+    PQsetSingleRowModeCall,
+    PQsetChunkedRowsModeCall,
+    PQgetResultCall,
     PQresultStatusCall,
     PQresultErrorFieldCall,
     PQclearCall,
@@ -343,6 +399,10 @@ std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecParamsCall &e
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQprepareCall &prepareCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQexecPreparedCall &execPreparedCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclosePreparedCall &closePreparedCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQsendQueryParamsCall &sendQueryParamsCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQsetSingleRowModeCall &setSingleRowModeCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQsetChunkedRowsModeCall &setChunkedRowsModeCall);
+std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQgetResultCall &getResultCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultStatusCall &resultStatusCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQresultErrorFieldCall &resultErrorFieldCall);
 std::ostream& operator<<(std::ostream &os, const LibpqProxy::PQclearCall &clearCall);

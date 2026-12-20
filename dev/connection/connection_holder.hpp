@@ -90,14 +90,17 @@ namespace psql_orm {
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
                 return true;
             }
 
             /**
-             *  Reconnects with the same parameters (PQreset). Without a connection it opens one.
+             *  Reconnects with the same parameters (PQreset). Without a connection it opens one. During an
+             *  iteration it throws std::system_error(orm_error_code::connection_busy), as every query does.
              */
             void reset() {
+                this->check_not_busy();
                 if (this->open()) {
                     return;
                 }
@@ -110,6 +113,7 @@ namespace psql_orm {
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
             }
 
@@ -129,6 +133,8 @@ namespace psql_orm {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
                         this->connectionLink->types.clear();
+                        this->connectionLink->deferred_rollbacks.clear();
+                        this->connectionLink->busy = false;
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
@@ -139,7 +145,8 @@ namespace psql_orm {
              *  transaction is over: after `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`.
              */
             void close_pending_statements() noexcept {
-                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty()) {
+                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty() ||
+                    this->connectionLink->busy) {
                     return;
                 }
                 if (this->libpqApi.PQtransactionStatus(this->conn) == PQTRANS_INERROR) {
@@ -166,8 +173,19 @@ namespace psql_orm {
                 return this->libpqApi;
             }
 
+            /**
+             *  The executor of the connection; std::system_error(orm_error_code::connection_busy) while an iteration
+             *  reads the results of its query (D14).
+             */
             executor get_executor() const {
+                this->check_not_busy();
                 return {this->libpqApi, this->conn, this->connectionLink.get()};
+            }
+
+            void check_not_busy() const {
+                if (this->connectionLink && this->connectionLink->busy) {
+                    throw std::system_error(make_error_code(orm_error_code::connection_busy));
+                }
             }
 
             const std::shared_ptr<connection_link> &link() const noexcept {

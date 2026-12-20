@@ -87,8 +87,9 @@ namespace psql_orm {
              *  Closes the statement in the session it was prepared in, if it is still open: PQclosePrepared with
              *  libpq 17, which the server takes in an aborted transaction too, `DEALLOCATE` with an older libpq. The
              *  server refuses `DEALLOCATE` in an aborted transaction: there the name is left to the storage, which
-             *  sends it on its next operation after the transaction (connection_link::statements_to_close). An
-             *  error is not reported, the server drops the statement with the session anyway.
+             *  sends it on its next operation after the transaction (connection_link::statements_to_close). So it
+             *  does during an iteration (D14), when the connection takes no other query. An error is not reported,
+             *  the server drops the statement with the session anyway.
              */
             void close() noexcept {
                 if (!this->is_prepared_in_session()) {
@@ -96,15 +97,15 @@ namespace psql_orm {
                 }
                 connection_link &link = *this->connectionLink;
                 const libpq_api &api = *link.api;
-                if (api.PQclosePrepared) {
-                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
-                    if (handle) {
-                        api.PQclear(handle);
-                    }
-                } else if (api.PQtransactionStatus(link.conn) == PQTRANS_INERROR) {
+                if (link.busy || (!api.PQclosePrepared && api.PQtransactionStatus(link.conn) == PQTRANS_INERROR)) {
                     try {
                         link.statements_to_close.push_back(this->statementName);
                     } catch (...) {
+                    }
+                } else if (api.PQclosePrepared) {
+                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
+                    if (handle) {
+                        api.PQclear(handle);
                     }
                 } else {
                     deallocate_quietly(api, link.conn, this->statementName);
