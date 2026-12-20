@@ -126,3 +126,15 @@ TEST_CASE("sql_literal: numeric, uuid and bytea") {
             "'\\x000aff'::bytea");
     REQUIRE(sql_literal(std::vector<std::byte>()) == "'\\x'::bytea");
 }
+
+TEST_CASE("sql_literal: json, jsonb and arrays") {
+    REQUIRE(sql_literal(psql_orm::json<>(R"({"a": "it's"})")) == R"('{"a": "it''s"}'::json)");
+    REQUIRE(sql_literal(psql_orm::jsonb<>("[1, 2]")) == "'[1, 2]'::jsonb");
+    REQUIRE(sql_literal(std::vector<std::int32_t>{1, -2}) == R"('{"1","-2"}'::integer[])");
+    //  MSVC does not take a raw string with \" in the arguments of a macro
+    const std::string_view textArray = R"('{"it''s","a\"b"}'::text[])";
+    REQUIRE(sql_literal(std::vector<std::string>{"it's", "a\"b"}) == textArray);
+    REQUIRE(sql_literal(std::vector<std::optional<double>>{0.5, std::nullopt}) ==
+            R"('{"0.5",NULL}'::double precision[])");
+    REQUIRE(sql_literal(std::vector<psql_orm::numeric>()) == "'{}'::numeric[]");
+}

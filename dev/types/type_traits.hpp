@@ -2,17 +2,26 @@
 
 #include <cstddef>  //  std::size_t
 #include <cstdint>  //  std::uint8_t, std::uint16_t, std::uint32_t, std::uint64_t
+#include <cmath>  //  std::isnan, std::isinf
 #include <cstring>  //  std::memcpy
 #include <limits>  //  std::numeric_limits
+#include <optional>  //  std::optional, std::nullopt
 #include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
-#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same
+#include <type_traits>  //  std::enable_if_t, std::is_integral, std::is_signed, std::is_unsigned, std::is_same,
+                        //  std::is_enum, std::is_base_of, std::conjunction, std::void_t, std::false_type
+#include <utility>  //  std::declval
 #include <vector>  //  std::vector
 
 #include "../libpq_api.hpp"
 #include "../errors/orm_error_code.hpp"
+#include "array_binary.hpp"
 #include "big_endian.hpp"
+#include "enum_declaration.hpp"
+#include "floating_point_text.hpp"
+#include "json.hpp"
+#include "nullable.hpp"
 #include "numeric.hpp"
 #include "uuid.hpp"
 
@@ -31,6 +40,12 @@ namespace psql_orm {
                                             " bytes received, " + std::to_string(expected) + " expected");
             }
         }
+
+        template<class Traits, class SFINAE = void>
+        struct has_accepts : std::false_type {};
+
+        template<class Traits>
+        struct has_accepts<Traits, std::void_t<decltype(Traits::accepts(std::declval<Oid>()))>> : std::true_type {};
 
         template<class T, std::size_t Size>
         struct signed_integer_type_traits;
@@ -224,12 +239,27 @@ namespace psql_orm {
     }
 
     /**
-     *  How a C++ type travels to and from PostgreSQL, in the binary format (D8): the SQL type name, its OID,
-     *  `to_binary` for parameters and `from_binary` for result values. Optionally `accepts(Oid)`, when the C++ type
-     *  is also read from result columns of other types (std::string from varchar, char and name); without it only
-     *  `oid` is accepted. A NULL is never passed to these functions: std::optional<T> handles it around them.
+     *  How a C++ type travels to and from PostgreSQL, in the binary format (D8). The one extension point of psql_orm
+     *  for types: it does what type_printer, statement_binder and row_extractor do in sqlite_orm, since in PostgreSQL
+     *  the three always change together. A specialization has
      *
-     *  Specialize it for your own types.
+     *  - `sql_type_name`: the type of columns (CREATE TABLE) and casts, as format_type prints it (`text`,
+     *    `double precision`), a constexpr std::string_view;
+     *  - `oid`: the OID of the type in pg_type, sent with every parameter and checked against every result column;
+     *    0 for a type whose OID differs between databases (an extension type such as citext, an enum of make_enum):
+     *    its OID is looked up by `sql_type_name` when the storage connects;
+     *  - `static std::string to_binary(const T &)`: the binary form of a parameter, as the send function of the
+     *    type makes it;
+     *  - `static T from_binary(std::string_view)`: the value of a binary result, as the receive function of the type
+     *    reads it; bytes that are not that form throw std::system_error with orm_error_code::type_mismatch;
+     *  - optionally `static bool accepts(Oid)`, when T is also read from result columns of other types (std::string
+     *    from varchar, char and name); without it only `oid` is accepted;
+     *  - optionally `static std::string to_literal(const T &)`, the text form for constants of the schema
+     *    (default_value, check), written as `'<text>'::<sql_type_name>` (D7); without it T is not a constant of the
+     *    schema.
+     *
+     *  A NULL is never passed to these functions: std::optional<T> handles it around them. std::vector<T> of a type
+     *  with traits is an array of it with nothing more to declare.
      */
     template<class T, class SFINAE = void>
     struct type_traits {
@@ -416,6 +446,251 @@ namespace psql_orm {
 
         static std::string to_literal(const uuid &value) {
             return value.str();
+        }
+    };
+    /**
+     *  json: the text as it is, in both directions. Constants of the schema are `'<text>'::json`.
+     */
+    template<>
+    struct type_traits<json<std::string>, void> {
+        static constexpr std::string_view sql_type_name = "json";
+        static constexpr Oid oid = 114;
+
+        static std::string to_binary(const json<std::string> &value) {
+            return value.value();
+        }
+
+        static json<std::string> from_binary(std::string_view data) {
+            return json<std::string>(std::string(data));
+        }
+
+        static std::string to_literal(const json<std::string> &value) {
+            return value.value();
+        }
+    };
+
+    /**
+     *  jsonb: the version of the format, 1, then the text (jsonb_send). The server parses the text and sends back
+     *  its own form of it.
+     */
+    template<>
+    struct type_traits<jsonb<std::string>, void> {
+        static constexpr std::string_view sql_type_name = "jsonb";
+        static constexpr Oid oid = 3802;
+
+        static std::string to_binary(const jsonb<std::string> &value) {
+            return '\1' + value.value();
+        }
+
+        static jsonb<std::string> from_binary(std::string_view data) {
+            if (data.empty() || data[0] != '\1') {
+                throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                        data.empty() ? std::string("jsonb: 0 bytes received, at least 1 expected")
+                                                     : "jsonb: version " +
+                                                           std::to_string(static_cast<unsigned char>(data[0])) +
+                                                           " received, 1 expected");
+            }
+            return jsonb<std::string>(std::string(data.substr(1)));
+        }
+
+        static std::string to_literal(const jsonb<std::string> &value) {
+            return value.value();
+        }
+    };
+
+    namespace internal {
+        struct enum_type_traits_tag {};
+
+        /**
+         *  E is an enum whose traits are those of make_enum (not a specialization of the user's own).
+         */
+        template<class T>
+        struct is_declared_enum
+            : std::conjunction<std::is_enum<T>, std::is_base_of<enum_type_traits_tag, type_traits<T>>> {};
+    }
+
+    /**
+     *  An enum declared with make_enum<E>(name, labels): the PostgreSQL enum type `name`, its value the label,
+     *  in both directions (enum_send is the label as text). Its OID is looked up when the storage connects. A value
+     *  without a label, or a label the declaration does not have, throws type_mismatch. Specialize
+     *  type_traits<E> to store an enum differently, for example as an integer. std::byte, an enum too, is no enum
+     *  of PostgreSQL.
+     */
+    template<class E>
+    struct type_traits<E, std::enable_if_t<std::is_enum<E>::value && !std::is_same<E, std::byte>::value>>
+        : internal::enum_type_traits_tag {
+        static constexpr internal::enum_type_name<E> sql_type_name{};
+        static constexpr Oid oid = 0;
+
+        static std::string to_binary(E value) {
+            return internal::enum_label(value);
+        }
+
+        static E from_binary(std::string_view data) {
+            return internal::enum_value<E>(data);
+        }
+
+        static std::string to_literal(E value) {
+            return internal::enum_label(value);
+        }
+    };
+
+    namespace internal {
+        /**
+         *  A result value of type `oid` can be read as T: `oid` is the OID of T, or one its traits accept.
+         */
+        template<class T>
+        bool accepts_oid(Oid oid) {
+            using traits = type_traits<T>;
+            if constexpr (has_accepts<traits>::value) {
+                return traits::accepts(oid);
+            } else {
+                return oid == traits::oid;
+            }
+        }
+
+        template<class T>
+        struct is_std_vector : std::false_type {};
+
+        template<class T, class A>
+        struct is_std_vector<std::vector<T, A>> : std::true_type {};
+
+        /**
+         *  The name of the array type of T: `integer[]` made at compile time, `"role"[]` from the declaration of an
+         *  enum.
+         */
+        template<class T, class SFINAE = void>
+        struct array_type_name_of {
+            static constexpr std::string_view value = array_type_name<type_traits<T>>::value;
+        };
+
+        template<class E>
+        struct array_type_name_of<E, std::enable_if_t<is_declared_enum<E>::value>> {
+            static constexpr enum_array_type_name<E> value{};
+        };
+
+        template<class T, class SFINAE = void>
+        struct has_type_literal : std::false_type {};
+
+        template<class T>
+        struct has_type_literal<T, std::void_t<decltype(type_traits<T>::to_literal(std::declval<const T &>()))>>
+            : std::true_type {};
+
+        /**
+         *  T has a text form for an element of an array constant: bool, integers, floating point, text, and every
+         *  type with to_literal.
+         */
+        template<class T>
+        struct has_array_text_form
+            : std::integral_constant<bool,
+                                     std::is_same<T, bool>::value || std::is_integral<T>::value ||
+                                         std::is_floating_point<T>::value || std::is_same<T, std::string>::value ||
+                                         has_type_literal<T>::value> {};
+
+        template<class T>
+        std::string array_element_text(const T &value) {
+            if constexpr (std::is_same<T, bool>::value) {
+                return value ? "t" : "f";
+            } else if constexpr (std::is_integral<T>::value) {
+                return std::to_string(value);
+            } else if constexpr (std::is_floating_point<T>::value) {
+                if (std::isnan(value)) {
+                    return "NaN";
+                }
+                if (std::isinf(value)) {
+                    return value > 0 ? "Infinity" : "-Infinity";
+                }
+                return round_trip_digits(value);
+            } else if constexpr (std::is_same<T, std::string>::value) {
+                return value;
+            } else {
+                return type_traits<T>::to_literal(value);
+            }
+        }
+    }
+
+    /**
+     *  std::vector<T> is the one-dimensional array of T, `T[]`, for every T with traits but std::byte
+     *  (std::vector<std::byte> is bytea); std::vector<std::optional<T>> has NULL elements. A result array of more
+     *  than one dimension throws type_mismatch, its lower bound is not kept. Constants of the schema are
+     *  `'{"1","2"}'::integer[]`.
+     */
+    template<class T>
+    struct type_traits<std::vector<T>, std::enable_if_t<!std::is_same<T, std::byte>::value>> {
+        using element_nullable = internal::nullable_traits<T>;
+        using element_type = typename element_nullable::value_type;
+        using element_traits = type_traits<element_type>;
+
+        static_assert(!internal::is_std_vector<element_type>::value || std::is_same<element_type,
+                                                                                     std::vector<std::byte>>::value,
+                      "arrays of arrays are not supported: a std::vector of std::vector is no PostgreSQL type");
+
+        static constexpr auto sql_type_name = internal::array_type_name_of<element_type>::value;
+        static constexpr Oid oid = internal::array_oid_of(element_traits::oid);
+
+        /**
+         *  The arrays of the types the element is read from: text[] also from varchar[], char[] and name[].
+         */
+        static bool accepts(Oid resultOid) {
+            const Oid elementOid = internal::element_oid_of(resultOid);
+            return elementOid != 0 && internal::accepts_oid<element_type>(elementOid);
+        }
+
+        static std::string to_binary(const std::vector<T> &value) {
+            std::vector<std::optional<std::string>> elements;
+            elements.reserve(value.size());
+            for (const auto &element: value) {
+                //  a reference to a bool, as std::vector<bool> has only proxies
+                const T &field = element;
+                if (const auto *nonNull = element_nullable::value(field)) {
+                    elements.emplace_back(element_traits::to_binary(*nonNull));
+                } else {
+                    elements.emplace_back(std::nullopt);
+                }
+            }
+            return internal::array_to_binary(elements, element_traits::oid);
+        }
+
+        static std::vector<T> from_binary(std::string_view data) {
+            const internal::array_view array = internal::array_from_binary(data, sql_type_name);
+            if constexpr (element_traits::oid != 0) {
+                if (!internal::accepts_oid<element_type>(array.element_oid)) {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            std::string(std::string_view(sql_type_name)) + ": element type OID " +
+                                                std::to_string(array.element_oid) + " received, " +
+                                                std::to_string(element_traits::oid) + " expected");
+                }
+            }
+            std::vector<T> value;
+            value.reserve(array.elements.size());
+            for (const std::optional<std::string_view> &element: array.elements) {
+                if (element) {
+                    value.push_back(element_nullable::make(element_traits::from_binary(*element)));
+                } else if constexpr (element_nullable::is_nullable) {
+                    value.push_back(element_nullable::make_null());
+                } else {
+                    throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                            std::string(std::string_view(sql_type_name)) +
+                                                ": NULL element received, the C++ element type is not nullable "
+                                                "(use std::optional)");
+                }
+            }
+            return value;
+        }
+
+        template<class U = element_type, std::enable_if_t<internal::has_array_text_form<U>::value, int> = 0>
+        static std::string to_literal(const std::vector<T> &value) {
+            std::string result = "{";
+            for (const auto &element: value) {
+                const T &field = element;
+                if (result.size() > 1) {
+                    result += ",";
+                }
+                const auto *nonNull = element_nullable::value(field);
+                result += internal::array_text_element(
+                    nonNull ? std::optional<std::string>(internal::array_element_text(*nonNull)) : std::nullopt);
+            }
+            return result + "}";
         }
     };
 }

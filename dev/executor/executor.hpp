@@ -1,11 +1,17 @@
 #pragma once
 
+#include <cstdint>  //  std::int64_t
+#include <optional>  //  std::optional
 #include <string>  //  std::string, std::to_string
+#include <string_view>  //  std::string_view
+#include <system_error>  //  std::system_error
 #include <utility>  //  std::move
 #include <vector>  //  std::vector
 
 #include "../libpq_api.hpp"
+#include "../connection/connection_link.hpp"
 #include "../errors/connection_error.hpp"
+#include "../errors/orm_error_code.hpp"
 #include "../errors/pg_error.hpp"
 #include "../statement_serializer/quote_identifier.hpp"
 #include "parameters.hpp"
@@ -32,7 +38,11 @@ namespace psql_orm {
          */
         class executor {
         public:
-            executor(const libpq_api &libpqApi, PGconn *conn) : libpqApi(libpqApi), conn(conn) {}
+            /**
+             *  `link` keeps the OIDs of the types without a fixed one; without it such a type cannot be sent.
+             */
+            executor(const libpq_api &libpqApi, PGconn *conn, connection_link *link = nullptr) :
+                libpqApi(libpqApi), conn(conn), link(link) {}
 
             result execute(const std::string &sql, ExecStatusType expectedStatus) const {
                 return this->check(this->libpqApi.PQexec(this->conn, sql.c_str()), expectedStatus);
@@ -42,6 +52,9 @@ namespace psql_orm {
              *  A query with parameters $1, $2, ... (D7); parameters and the result are in the binary format (D8).
              */
             result execute(const std::string &sql, const parameters &values, ExecStatusType expectedStatus) const {
+                if (!values.named_types().empty()) {
+                    return this->execute(sql, this->with_type_oids(values), expectedStatus);
+                }
                 const bound_parameters bound(values);
                 PGresult *handle = this->libpqApi.PQexecParams(this->conn,
                                                                sql.c_str(),
@@ -59,6 +72,10 @@ namespace psql_orm {
              *  parameters and the results in the binary format as execute; connection_error if libpq cannot send it.
              */
             void send(const std::string &sql, const parameters &values) const {
+                if (!values.named_types().empty()) {
+                    this->send(sql, this->with_type_oids(values));
+                    return;
+                }
                 const bound_parameters bound(values);
                 const int sent = this->libpqApi.PQsendQueryParams(this->conn,
                                                                   sql.c_str(),
@@ -78,6 +95,10 @@ namespace psql_orm {
              *  `values` (D13).
              */
             void prepare(const std::string &name, const std::string &sql, const parameters &values) const {
+                if (!values.named_types().empty()) {
+                    this->prepare(name, sql, this->with_type_oids(values));
+                    return;
+                }
                 this->check(this->libpqApi.PQprepare(this->conn,
                                                      name.c_str(),
                                                      sql.c_str(),
@@ -91,6 +112,9 @@ namespace psql_orm {
              */
             result execute_prepared(const std::string &name, const parameters &values,
                                     ExecStatusType expectedStatus) const {
+                if (!values.named_types().empty()) {
+                    return this->execute_prepared(name, this->with_type_oids(values), expectedStatus);
+                }
                 const bound_parameters bound(values);
                 PGresult *handle = this->libpqApi.PQexecPrepared(this->conn,
                                                                  name.c_str(),
@@ -113,6 +137,41 @@ namespace psql_orm {
                     this->execute("DEALLOCATE " + quote_identifier(name), PGRES_COMMAND_OK);
                 }
             }
+
+            /**
+             *  Looks up the OIDs of `names` on the server (to_regtype, so a name is read as in a cast and resolved
+             *  through search_path) and keeps those found in the connection_link; a name not in the database is
+             *  left out.
+             */
+            void look_up_types(const std::vector<std::string> &names) const {
+                if (!this->link || names.empty()) {
+                    return;
+                }
+                parameters values;
+                values.add(names);
+                const result found = this->execute(look_up_types_sql, values, PGRES_TUPLES_OK);
+                const int rowsCount = found.rows_count();
+                for (int row = 0; row < rowsCount && std::size_t(row) < names.size(); ++row) {
+                    if (found.is_null(row, 0)) {
+                        continue;
+                    }
+                    const std::string_view value = found.value(row, 0);
+                    if (value.size() != 8) {
+                        throw std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                                "the OID of type " + names[std::size_t(row)] + ": " +
+                                                    std::to_string(value.size()) + " bytes received, 8 expected");
+                    }
+                    this->link->types[names[std::size_t(row)]] = Oid(read_big_endian<std::uint64_t>(value));
+                }
+            }
+
+            /**
+             *  The OIDs of types without a fixed one, one row per name in the order of $1, NULL for a name that is
+             *  not a type of the database.
+             */
+            static constexpr const char *look_up_types_sql =
+                "SELECT to_regtype(\"name\")::oid::bigint FROM unnest($1) WITH ORDINALITY AS \"names\"(\"name\", "
+                "\"position\") ORDER BY \"position\"";
 
             /**
              *  Throws for a result of the status `status` that is not the expected one: connection_error if the
@@ -139,6 +198,37 @@ namespace psql_orm {
 
         private:
             /**
+             *  `values` with the OIDs of its types without a fixed one filled in, looked up first if the connection
+             *  does not know them yet. A type not in the database throws type_mismatch.
+             */
+            parameters with_type_oids(const parameters &values) const {
+                const auto notInDatabase = [](const std::string &name) {
+                    return std::system_error(make_error_code(orm_error_code::type_mismatch),
+                                             "type " + name + " is not in the database");
+                };
+                if (!this->link) {
+                    throw notInDatabase(values.named_types().front().name);
+                }
+                std::vector<std::string> unknown;
+                for (const named_type_parameter &parameter: values.named_types()) {
+                    if (this->link->types.find(parameter.name) == this->link->types.end()) {
+                        unknown.push_back(parameter.name);
+                    }
+                }
+                this->look_up_types(unknown);
+                parameters resolved = values;
+                for (const named_type_parameter &parameter: values.named_types()) {
+                    const auto found = this->link->types.find(parameter.name);
+                    if (found == this->link->types.end()) {
+                        throw notInDatabase(parameter.name);
+                    }
+                    resolved.set_type(parameter, found->second);
+                }
+                resolved.clear_named_types();
+                return resolved;
+            }
+
+            /**
              *  The arrays libpq takes for the values of parameters: a pointer to each value (nullptr for NULL), its
              *  length and the binary format.
              */
@@ -161,7 +251,7 @@ namespace psql_orm {
             };
 
             result check(PGresult *handle, ExecStatusType expectedStatus) const {
-                result owner(this->libpqApi, handle);
+                result owner(this->libpqApi, handle, this->link ? &this->link->types : nullptr);
                 if (!handle) {
                     this->throw_connection_error();
                 }
@@ -192,6 +282,7 @@ namespace psql_orm {
 
             const libpq_api &libpqApi;
             PGconn *conn = nullptr;
+            connection_link *link = nullptr;
         };
     }
 }

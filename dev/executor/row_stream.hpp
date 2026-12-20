@@ -40,7 +40,7 @@ namespace psql_orm {
              */
             row_stream(const std::shared_ptr<connection_link> &link, const std::string &sql, const parameters &values) :
                 libpqApi(*link->api), connectionLink(link), conn(link->conn), session(link->session) {
-                executor(this->libpqApi, this->conn).send(sql, values);
+                executor(this->libpqApi, this->conn, link.get()).send(sql, values);
                 if (!this->set_chunked_rows_mode()) {
                     this->libpqApi.PQsetSingleRowMode(this->conn);
                 }
@@ -106,7 +106,7 @@ namespace psql_orm {
                     this->end();
                     return;
                 }
-                result owner(this->libpqApi, handle);
+                result owner(this->libpqApi, handle, &this->connectionLink->types);
                 const ExecStatusType status = this->libpqApi.PQresultStatus(handle);
                 if (is_rows_status(status)) {
                     this->current.emplace(std::move(owner));

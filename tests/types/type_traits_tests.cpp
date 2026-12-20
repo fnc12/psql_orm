@@ -250,3 +250,251 @@ TEST_CASE("type_traits: binary form of uuid is its 16 bytes") {
                            isTypeMismatch("uuid: 4 bytes received, 16 expected: "
                                           "Type of a result column does not match the C++ type"));
 }
+
+namespace {
+    enum class Role { admin, member, guest };
+    enum class Unknown { value };
+    enum class Twice { one, two };
+}
+
+TEST_CASE("type_traits: json is its text, jsonb the version 1 and the text") {
+    using psql_orm::json;
+    using psql_orm::jsonb;
+    REQUIRE(type_traits<json<>>::sql_type_name == "json");
+    REQUIRE(type_traits<json<>>::oid == 114);
+    REQUIRE(type_traits<jsonb<>>::sql_type_name == "jsonb");
+    REQUIRE(type_traits<jsonb<>>::oid == 3802);
+    //  encode(json_send('{"b": 1, "a":[1,2]}'::json), 'hex') and the same of jsonb_send on the server
+    REQUIRE(hexOf(type_traits<json<>>::to_binary(json<>(R"({"b": 1, "a":[1,2]})"))) ==
+            "7b2262223a20312c202261223a5b312c325d7d");
+    REQUIRE(type_traits<jsonb<>>::from_binary(fromHex("017b2261223a205b312c20325d2c202262223a20317d")) ==
+            jsonb<>(R"({"a": [1, 2], "b": 1})"));
+    REQUIRE(hexOf(type_traits<jsonb<>>::to_binary(jsonb<>("[]"))) == "015b5d");
+    REQUIRE(roundTrip(json<>(R"({"a": 1, "a": 2})")).value() == R"({"a": 1, "a": 2})");
+    REQUIRE(roundTrip(jsonb<>("null")) == jsonb<>("null"));
+    REQUIRE(json<>().value().empty());
+    REQUIRE_THROWS_MATCHES(type_traits<jsonb<>>::from_binary(fromHex("027b7d")),
+                           std::system_error,
+                           isTypeMismatch("jsonb: version 2 received, 1 expected: "
+                                          "Type of a result column does not match the C++ type"));
+    REQUIRE_THROWS_MATCHES(type_traits<jsonb<>>::from_binary(""),
+                           std::system_error,
+                           isTypeMismatch("jsonb: 0 bytes received, at least 1 expected: "
+                                          "Type of a result column does not match the C++ type"));
+}
+
+TEST_CASE("type_traits: std::vector is the array of its element") {
+    using psql_orm::json;
+    using psql_orm::jsonb;
+    using psql_orm::numeric;
+    using psql_orm::uuid;
+    //  format_type(typarray, NULL) and typarray of pg_type
+    REQUIRE(type_traits<std::vector<bool>>::sql_type_name == "boolean[]");
+    REQUIRE(type_traits<std::vector<bool>>::oid == 1000);
+    REQUIRE(type_traits<std::vector<std::vector<std::byte>>>::sql_type_name == "bytea[]");
+    REQUIRE(type_traits<std::vector<std::vector<std::byte>>>::oid == 1001);
+    REQUIRE(type_traits<std::vector<std::int16_t>>::sql_type_name == "smallint[]");
+    REQUIRE(type_traits<std::vector<std::int16_t>>::oid == 1005);
+    REQUIRE(type_traits<std::vector<std::int32_t>>::sql_type_name == "integer[]");
+    REQUIRE(type_traits<std::vector<std::int32_t>>::oid == 1007);
+    REQUIRE(type_traits<std::vector<std::int64_t>>::sql_type_name == "bigint[]");
+    REQUIRE(type_traits<std::vector<std::int64_t>>::oid == 1016);
+    REQUIRE(type_traits<std::vector<float>>::sql_type_name == "real[]");
+    REQUIRE(type_traits<std::vector<float>>::oid == 1021);
+    REQUIRE(type_traits<std::vector<double>>::sql_type_name == "double precision[]");
+    REQUIRE(type_traits<std::vector<double>>::oid == 1022);
+    REQUIRE(type_traits<std::vector<std::string>>::sql_type_name == "text[]");
+    REQUIRE(type_traits<std::vector<std::string>>::oid == 1009);
+    REQUIRE(type_traits<std::vector<numeric>>::sql_type_name == "numeric[]");
+    REQUIRE(type_traits<std::vector<numeric>>::oid == 1231);
+    REQUIRE(type_traits<std::vector<uuid>>::sql_type_name == "uuid[]");
+    REQUIRE(type_traits<std::vector<uuid>>::oid == 2951);
+    REQUIRE(type_traits<std::vector<json<>>>::sql_type_name == "json[]");
+    REQUIRE(type_traits<std::vector<json<>>>::oid == 199);
+    REQUIRE(type_traits<std::vector<jsonb<>>>::sql_type_name == "jsonb[]");
+    REQUIRE(type_traits<std::vector<jsonb<>>>::oid == 3807);
+    REQUIRE(type_traits<std::vector<std::optional<std::int32_t>>>::sql_type_name == "integer[]");
+    REQUIRE(type_traits<std::vector<std::optional<std::int32_t>>>::oid == 1007);
+    REQUIRE(type_traits<std::vector<std::byte>>::sql_type_name == "bytea");
+    
+    //  text[] is read also from varchar[], char[] and name[]
+    REQUIRE(type_traits<std::vector<std::string>>::accepts(1015));
+    REQUIRE(type_traits<std::vector<std::string>>::accepts(1014));
+    REQUIRE(type_traits<std::vector<std::string>>::accepts(1003));
+    REQUIRE_FALSE(type_traits<std::vector<std::string>>::accepts(1007));
+    REQUIRE_FALSE(type_traits<std::vector<std::string>>::accepts(25));
+    REQUIRE(type_traits<std::vector<std::int32_t>>::accepts(1007));
+    REQUIRE_FALSE(type_traits<std::vector<std::int32_t>>::accepts(1016));
+}
+
+TEST_CASE("type_traits: binary form of an array is what array_send gives") {
+    using Ints = std::vector<std::int32_t>;
+    using NullableBigints = std::vector<std::optional<std::int64_t>>;
+    //  encode(array_send('{1,2,3}'::int4[]), 'hex') and the like on the server
+    REQUIRE(hexOf(type_traits<Ints>::to_binary({1, 2, 3})) ==
+            "0000000100000000000000170000000300000001000000040000000100000004000000020000000400000003");
+    REQUIRE(hexOf(type_traits<Ints>::to_binary({})) == "000000000000000000000017");
+    REQUIRE(hexOf(type_traits<NullableBigints>::to_binary({1, std::nullopt, -3})) ==
+            "0000000100000001000000140000000300000001000000080000000000000001ffffffff00000008fffffffffffffffd");
+    REQUIRE(hexOf(type_traits<std::vector<std::string>>::to_binary({"a", "b c", ""})) ==
+            "000000010000000000000019000000030000000100000001610000000362206300000000");
+    REQUIRE(hexOf(type_traits<std::vector<bool>>::to_binary({true, false})) ==
+            "000000010000000000000010000000020000000100000001010000000100");
+    
+    REQUIRE(type_traits<Ints>::from_binary(fromHex(
+                "0000000100000000000000170000000300000001000000040000000100000004000000020000000400000003")) ==
+            Ints{1, 2, 3});
+    REQUIRE(type_traits<Ints>::from_binary(fromHex("000000000000000000000017")).empty());
+    REQUIRE(type_traits<NullableBigints>::from_binary(fromHex(
+                "0000000100000001000000140000000300000001000000080000000000000001ffffffff00000008fffffffffffffffd")) ==
+            NullableBigints{1, std::nullopt, -3});
+    //  '[0:1]={5,6}'::int4[]: the lower bound is not kept
+    REQUIRE(type_traits<Ints>::from_binary(fromHex("000000010000000000000017000000020000000000000004000000050000000400000006")) ==
+            Ints{5, 6});
+    //  '{x}'::varchar[] into std::vector<std::string>
+    REQUIRE(type_traits<std::vector<std::string>>::from_binary(
+                fromHex("00000001000000000000041300000001000000010000000178")) == std::vector<std::string>{"x"});
+    REQUIRE(roundTrip(std::vector<bool>{false, true, true}) == std::vector<bool>{false, true, true});
+    REQUIRE(roundTrip(std::vector<double>{1.5, -0.0}) == std::vector<double>{1.5, -0.0});
+    REQUIRE(roundTrip(std::vector<psql_orm::numeric>{psql_orm::numeric("12.50")})[0].str() == "12.50");
+    REQUIRE(roundTrip(std::vector<psql_orm::jsonb<>>{psql_orm::jsonb<>("{}")})[0].value() == "{}");
+    REQUIRE(roundTrip(std::vector<std::vector<std::byte>>{{std::byte(0)}, {}}) ==
+            std::vector<std::vector<std::byte>>{{std::byte(0)}, {}});
+    
+    const std::string mismatch = ": Type of a result column does not match the C++ type";
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex(
+                               "00000001000000010000001700000002000000010000000400000001ffffffff")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: NULL element received, the C++ element type is not nullable "
+                                          "(use std::optional)" + mismatch));
+    //  '{{1,2},{3,4}}'::int4[]
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex(
+                               "0000000200000000000000170000000200000001000000020000000100000004000000010000000400000002"
+                               "0000000400000003000000040000000004")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: 2 dimensions received, one expected" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex(
+                               "0000000100000001000000140000000300000001000000080000000000000001ffffffff00000008fffffffffffffffd")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: element type OID 20 received, 23 expected" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex("0000000100000000")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: 8 bytes received, more expected" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex("0000000000000000000000170000")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: 14 bytes received, 12 expected" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex("00000001000000020000001700000001000000010000000400000001")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: flags 2 are not known" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex(
+                               "000000010000000000000017000000010000000100000008000000010000")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: element 1 of 8 bytes does not fit in 30 bytes" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Ints>::from_binary(fromHex(
+                               "0000000100000000000000170000000100000001000000040000000100")),
+                           std::system_error,
+                           isTypeMismatch("integer[]: 29 bytes received, 28 expected" + mismatch));
+}
+
+TEST_CASE("type_traits: text form of an array for constants of the schema") {
+    using psql_orm::internal::has_to_literal;
+    REQUIRE(type_traits<std::vector<std::int32_t>>::to_literal({1, -2}) == R"({"1","-2"})");
+    REQUIRE(type_traits<std::vector<std::int32_t>>::to_literal({}) == "{}");
+    //  MSVC does not take a raw string with \" in the arguments of a macro
+    const std::string_view texts = R"({"a\"b","c\\d","","NULL"})";
+    REQUIRE(type_traits<std::vector<std::string>>::to_literal({"a\"b", "c\\d", "", "NULL"}) == texts);
+    REQUIRE(type_traits<std::vector<std::optional<std::string>>>::to_literal({std::nullopt, "x"}) == R"({NULL,"x"})");
+    REQUIRE(type_traits<std::vector<bool>>::to_literal({true, false}) == R"({"t","f"})");
+    REQUIRE(type_traits<std::vector<double>>::to_literal({std::numeric_limits<double>::quiet_NaN(),
+                                                          std::numeric_limits<double>::infinity(),
+                                                          -std::numeric_limits<double>::infinity()}) ==
+            R"({"NaN","Infinity","-Infinity"})");
+    REQUIRE(type_traits<std::vector<psql_orm::uuid>>::to_literal({psql_orm::uuid()}) ==
+            R"({"00000000-0000-0000-0000-000000000000"})");
+    const std::string_view documents = R"({"{\"a\": 1}"})";
+    REQUIRE(type_traits<std::vector<psql_orm::jsonb<>>>::to_literal({psql_orm::jsonb<>(R"({"a": 1})")}) == documents);
+    REQUIRE(has_to_literal<std::vector<std::int64_t>>::value);
+    REQUIRE(has_to_literal<std::vector<std::vector<std::byte>>>::value);
+}
+
+TEST_CASE("type_traits: an enum of make_enum is its label") {
+    using psql_orm::make_enum;
+    const auto declaration = make_enum<Role>("Role", {{Role::admin, "admin"}, {Role::member, "member"}});
+    REQUIRE(declaration.name == "Role");
+    REQUIRE(declaration.labels.size() == 2);
+    REQUIRE(std::string_view(type_traits<Role>::sql_type_name) == "\"Role\"");
+    REQUIRE(type_traits<Role>::oid == 0);
+    REQUIRE(std::string_view(type_traits<std::vector<Role>>::sql_type_name) == "\"Role\"[]");
+    REQUIRE(type_traits<std::vector<Role>>::oid == 0);
+    //  encode(enum_send('admin'::role), 'hex')
+    REQUIRE(hexOf(type_traits<Role>::to_binary(Role::admin)) == "61646d696e");
+    REQUIRE(type_traits<Role>::from_binary("member") == Role::member);
+    REQUIRE(type_traits<Role>::to_literal(Role::member) == "member");
+    REQUIRE(psql_orm::internal::sql_literal(Role::admin) == R"('admin'::"Role")");
+    //  the element type is the OID of the enum on the connection, written in by the executor; 0 until then
+    REQUIRE(hexOf(type_traits<std::vector<Role>>::to_binary({Role::admin, Role::member})) ==
+            "00000001000000000000000000000002000000010000000561646d696e000000066d656d626572");
+    REQUIRE(type_traits<std::vector<Role>>::from_binary(fromHex(
+                "00000001000000000000400100000002000000010000000561646d696e000000066d656d626572")) ==
+            std::vector<Role>{Role::admin, Role::member});
+    
+    const std::string mismatch = ": Type of a result column does not match the C++ type";
+    REQUIRE_THROWS_MATCHES(type_traits<Role>::to_binary(Role::guest),
+                           std::system_error,
+                           isTypeMismatch("enum \"Role\": the value has no label" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Role>::from_binary("owner"),
+                           std::system_error,
+                           isTypeMismatch("enum \"Role\": label \"owner\" received, it is not declared" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Unknown>::to_binary(Unknown::value),
+                           std::system_error,
+                           isTypeMismatch("the enum is not declared with make_enum" + mismatch));
+    REQUIRE_THROWS_MATCHES(type_traits<Unknown>::from_binary("value"),
+                           std::system_error,
+                           isTypeMismatch("the enum is not declared with make_enum" + mismatch));
+    
+    //  the same declaration again, as a storage made again declares it
+    REQUIRE_NOTHROW(make_enum<Role>("Role", {{Role::admin, "admin"}, {Role::member, "member"}}));
+    REQUIRE_THROWS_MATCHES(make_enum<Role>("Role", {{Role::admin, "admin"}}),
+                           std::system_error,
+                           isTypeMismatch("enum \"Role\": the C++ enum is declared already as \"Role\" with other "
+                                          "labels or another name" + mismatch));
+    REQUIRE_THROWS_MATCHES(make_enum<Role>("role", {{Role::admin, "admin"}, {Role::member, "member"}}),
+                           std::system_error,
+                           isTypeMismatch("enum \"role\": the C++ enum is declared already as \"Role\" with other "
+                                          "labels or another name" + mismatch));
+    REQUIRE_THROWS_MATCHES(make_enum<Twice>("twice", {{Twice::one, "one"}, {Twice::two, "one"}}),
+                           std::system_error,
+                           isTypeMismatch("enum \"twice\": label \"one\" repeats a value or a label of \"one\"" +
+                                          mismatch));
+    REQUIRE_THROWS_MATCHES(make_enum<Twice>("twice", {{Twice::one, "one"}, {Twice::one, "two"}}),
+                           std::system_error,
+                           isTypeMismatch("enum \"twice\": label \"two\" repeats a value or a label of \"one\"" +
+                                          mismatch));
+    //  a declaration that threw is not kept
+    REQUIRE_THROWS_MATCHES(type_traits<Twice>::to_binary(Twice::one),
+                           std::system_error,
+                           isTypeMismatch("the enum is not declared with make_enum" + mismatch));
+}
+
+TEST_CASE("parameters: a type without a fixed OID is named for the executor") {
+    using psql_orm::internal::parameters;
+    psql_orm::make_enum<Role>("Role", {{Role::admin, "admin"}, {Role::member, "member"}});
+    parameters values;
+    values.add(std::int32_t(1));
+    values.add(Role::admin);
+    values.add(std::vector<Role>{Role::member});
+    values.add(std::optional<std::vector<Role>>());
+    REQUIRE(values.oids() == std::vector<Oid>{23, 0, 0, 0});
+    const auto &named = values.named_types();
+    REQUIRE(named.size() == 4);
+    REQUIRE((named[0].index == 1 && named[0].name == "\"Role\"" && !named[0].element));
+    REQUIRE((named[1].index == 2 && named[1].name == "\"Role\"[]" && !named[1].element));
+    REQUIRE((named[2].index == 2 && named[2].name == "\"Role\"" && named[2].element));
+    //  a NULL array has no element type to write
+    REQUIRE((named[3].index == 3 && named[3].name == "\"Role\"[]" && !named[3].element));
+    
+    values.set_type(named[0], 16385);
+    values.set_type(named[2], 16385);
+    REQUIRE(values.oids() == std::vector<Oid>{23, 16385, 0, 0});
+    REQUIRE(hexOf(values.value(2)) == "0000000100000000000040010000000100000001000000066d656d626572");
+}

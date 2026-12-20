@@ -1,13 +1,8 @@
 #pragma once
 
-#include <charconv>  //  std::to_chars, __cpp_lib_to_chars
 #include <cmath>  //  std::isnan, std::isinf, std::signbit
 #include <cstddef>  //  std::nullptr_t
-#include <iomanip>  //  std::setprecision
-#include <limits>  //  std::numeric_limits
-#include <locale>  //  std::locale
 #include <optional>  //  std::optional, std::nullopt_t
-#include <sstream>  //  std::ostringstream
 #include <string>  //  std::string, std::to_string
 #include <string_view>  //  std::string_view
 #include <system_error>  //  std::system_error
@@ -15,6 +10,7 @@
                         //  std::is_signed, std::void_t
 
 #include "../errors/orm_error_code.hpp"
+#include "../types/floating_point_text.hpp"
 #include "../types/nullable.hpp"
 #include "../types/type_traits.hpp"
 
@@ -79,11 +75,9 @@ namespace psql_orm {
         }
 
         /**
-         *  A round-trip form: the shortest one through std::to_chars where the standard library has it for floating
-         *  point, otherwise max_digits10 significant digits (17 for double, 9 for float) in the classic locale. A
-         *  number without a point or an exponent gets `.0`, so that the server reads it as numeric and not as an
-         *  integer (`100.0 / 3` must not become the integer division `100 / 3`). NaN and the infinities have no
-         *  numeric form and are written as typed strings.
+         *  A round-trip form (round_trip_digits). A number without a point or an exponent gets `.0`, so that the
+         *  server reads it as numeric and not as an integer (`100.0 / 3` must not become the integer division
+         *  `100 / 3`). NaN and the infinities have no numeric form and are written as typed strings.
          */
         template<class F>
         std::string floating_point_literal(F value) {
@@ -94,17 +88,7 @@ namespace psql_orm {
             if (std::isinf(value)) {
                 return (value > 0 ? "'Infinity'::" : "'-Infinity'::") + std::string(sqlType);
             }
-            std::string digits;
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-            char buffer[64];
-            const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), value);
-            digits.assign(buffer, converted.ptr);
-#else
-            std::ostringstream stream;
-            stream.imbue(std::locale::classic());
-            stream << std::setprecision(std::numeric_limits<F>::max_digits10) << value;
-            digits = stream.str();
-#endif
+            std::string digits = round_trip_digits(value);
             if (digits.find_first_of(".e") == std::string::npos) {
                 digits += ".0";
             }
