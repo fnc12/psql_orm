@@ -2,6 +2,7 @@
 
 #include <cstddef>  //  std::size_t
 #include <functional>  //  std::function
+#include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
 #include <tuple>  //  std::forward_as_tuple, std::get
@@ -14,6 +15,7 @@
 #include "errors/orm_error_code.hpp"
 #include "executor/executor.hpp"
 #include "executor/parameters.hpp"
+#include "executor/row_stream.hpp"
 #include "statement_serializer/quote_identifier.hpp"
 #include "sync_schema/table_description.hpp"
 #include "transactions/transaction_guard.hpp"
@@ -21,6 +23,9 @@
 
 namespace psql_orm {
     namespace internal {
+        template<class O, class Table>
+        class mapped_view;
+
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -160,6 +165,15 @@ namespace psql_orm {
             void rollback();
             
         protected:
+            template<class O, class Table>
+            friend class mapped_view;
+
+            /**
+             *  Sends the query of an iteration (D14) and returns the stream of its rows, connecting first if needed;
+             *  std::system_error(orm_error_code::connection_busy) during another iteration.
+             */
+            std::shared_ptr<row_stream> begin_iteration(const std::string &sql, const parameters &values);
+
             const libpq_api &libpqApi() const {
                 return this->connection.api();
             }
@@ -275,8 +289,15 @@ namespace psql_orm {
 
         inline executor storage_base::get_executor() {
             this->open_connection();
+            this->connection.check_not_busy();
             this->connection.close_pending_statements();
             return this->connection.get_executor();
+        }
+
+        inline std::shared_ptr<row_stream> storage_base::begin_iteration(const std::string &sql,
+                                                                         const parameters &values) {
+            this->get_executor();
+            return std::make_shared<row_stream>(this->connection.link(), sql, values);
         }
 
         inline void storage_base::open_connection() {

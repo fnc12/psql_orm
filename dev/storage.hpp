@@ -28,6 +28,7 @@
 #include "statements/select.hpp"
 #include "statements/select_row.hpp"
 #include "prepared/prepared_statement.hpp"
+#include "result_set/mapped_view.hpp"
 #include "prepared/statements.hpp"
 #include "expressions/aggregates.hpp"
 #include "expressions/cast.hpp"
@@ -42,6 +43,7 @@
 #include "sync_schema/table_plan.hpp"
 #include "types/field_reader.hpp"
 #include "types/nullable.hpp"
+#include "types/object_reader.hpp"
 #include "types/primary_key_value.hpp"
 #include "types/row_reader.hpp"
 
@@ -124,6 +126,28 @@ namespace psql_orm {
                 const std::string sql = this->get_all_sql(table, std::forward_as_tuple(conditions...), values);
                 auto queryResult = this->get_executor().execute(sql, values, PGRES_TUPLES_OK);
                 return read_objects<O>(table, queryResult);
+            }
+            
+            /**
+             *  The objects of get_all with the same conditions, read from the server row by row instead of all at
+             *  once (D14): chunked rows mode with libpq 17, single-row mode with an older libpq.
+             *
+             *      for (const User &user : storage.iterate<User>(where(c(&User::visits) > 10))) { ... }
+             *
+             *  The query is sent by begin() of the view and every begin() sends it again. Until its last row is read
+             *  (or its last iterator is destroyed) the connection is busy: any other query on this storage, one
+             *  inside the loop included, throws std::system_error(orm_error_code::connection_busy). Leaving the loop
+             *  early reads and drops the rows left. A failure on the server in the middle of the rows throws
+             *  pg_error from the increment of the iterator. No server-side cursor is used.
+             */
+            template<class O, class ...Conditions>
+            auto iterate(const Conditions &...conditions) {
+                auto &table = find_table_by_object<O>(this->tables);
+                using table_type = std::decay_t<decltype(table)>;
+                
+                parameters values;
+                std::string sql = this->get_all_sql(table, std::forward_as_tuple(conditions...), values);
+                return mapped_view<O, table_type>(*this, table, std::move(sql), std::move(values));
             }
             
             /**
@@ -983,36 +1007,6 @@ namespace psql_orm {
                     using field_type = typename std::decay_t<decltype(column)>::field_type;
                     values.add(primary_key_value<field_type>(id, column.name));
                 });
-            }
-            
-            /**
-             *  The result has one column per table column, each of a type its C++ field can be read from.
-             */
-            template<class Table>
-            static void check_columns(const Table &table, const result &queryResult) {
-                const int columnsCount = queryResult.columns_count();
-                if (columnsCount != Table::columns_count) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
-                                            std::to_string(columnsCount) + " received, " +
-                                                std::to_string(Table::columns_count) + " expected");
-                }
-                int columnIndex = 0;
-                table.for_each_column([&queryResult, &columnIndex](auto &column) {
-                    using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    check_column_type<field_type>(queryResult, columnIndex++, column.name);
-                });
-            }
-            
-            template<class O, class Table>
-            static O read_object(const Table &table, const result &queryResult, int row) {
-                O object;
-                int columnIndex = 0;
-                table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
-                    using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    object.*column.member_pointer =
-                        read_field<field_type>(queryResult, row, columnIndex++, column.name);
-                });
-                return object;
             }
             
             template<class O, class Table>

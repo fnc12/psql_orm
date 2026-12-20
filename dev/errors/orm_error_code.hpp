@@ -25,6 +25,8 @@ namespace psql_orm {
         statement_of_another_storage,
         invalid_numeric,
         invalid_uuid,
+        connection_busy,
+        trying_to_dereference_null_iterator,
     };
 
     namespace internal {
@@ -64,6 +66,10 @@ namespace psql_orm {
                         return "Text is not a numeric value";
                     case orm_error_code::invalid_uuid:
                         return "Text is not a uuid";
+                    case orm_error_code::connection_busy:
+                        return "Connection is busy with an iteration: finish it before the next query";
+                    case orm_error_code::trying_to_dereference_null_iterator:
+                        return "Trying to dereference null iterator";
                 }
                 return "Unknown error";
             }

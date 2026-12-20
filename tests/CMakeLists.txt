@@ -48,6 +48,8 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/conditions_integration.cpp
         storage_tests/conditions_mock.cpp
         storage_tests/crud.cpp
+        storage_tests/iterate_integration.cpp
+        storage_tests/iterate_mock.cpp
         storage_tests/non_crud.cpp
         storage_tests/prepared_integration.cpp
         storage_tests/prepared_mock.cpp

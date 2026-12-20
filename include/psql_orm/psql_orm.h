@@ -32,6 +32,8 @@ namespace psql_orm {
         statement_of_another_storage,
         invalid_numeric,
         invalid_uuid,
+        connection_busy,
+        trying_to_dereference_null_iterator,
     };
 
     namespace internal {
@@ -71,6 +73,10 @@ namespace psql_orm {
                         return "Text is not a numeric value";
                     case orm_error_code::invalid_uuid:
                         return "Text is not a uuid";
+                    case orm_error_code::connection_busy:
+                        return "Connection is busy with an iteration: finish it before the next query";
+                    case orm_error_code::trying_to_dereference_null_iterator:
+                        return "Trying to dereference null iterator";
                 }
                 return "Unknown error";
             }
@@ -715,6 +721,18 @@ struct libpq_api {
                                 int resultFormat);
     //  libpq 17 (LIBPQ_HAS_CLOSE_PREPARED, D3); nullptr with an older libpq, which closes with `DEALLOCATE`
     PGresult* (*PQclosePrepared)(PGconn *conn, const char *stmtName);
+    int (*PQsendQueryParams)(PGconn *conn,
+                             const char *command,
+                             int nParams,
+                             const Oid *paramTypes,
+                             const char *const *paramValues,
+                             const int *paramLengths,
+                             const int *paramFormats,
+                             int resultFormat);
+    int (*PQsetSingleRowMode)(PGconn *conn);
+    //  libpq 17 (LIBPQ_HAS_CHUNK_MODE, D3); nullptr with an older libpq, which iterates in single-row mode
+    int (*PQsetChunkedRowsMode)(PGconn *conn, int chunkSize);
+    PGresult* (*PQgetResult)(PGconn *conn);
     ExecStatusType (*PQresultStatus)(const PGresult *res);
     char* (*PQresultErrorField)(const PGresult *res, int fieldcode);
     void (*PQclear)(PGresult *res);
@@ -748,6 +766,14 @@ PQclosePrepared(::PQclosePrepared),
 #else
 PQclosePrepared(nullptr),
 #endif
+PQsendQueryParams(::PQsendQueryParams),
+PQsetSingleRowMode(::PQsetSingleRowMode),
+#ifdef LIBPQ_HAS_CHUNK_MODE
+PQsetChunkedRowsMode(::PQsetChunkedRowsMode),
+#else
+PQsetChunkedRowsMode(nullptr),
+#endif
+PQgetResult(::PQgetResult),
 PQresultStatus(::PQresultStatus),
 PQresultErrorField(::PQresultErrorField),
 PQclear(::PQclear),
@@ -1361,6 +1387,7 @@ namespace psql_orm {
 
 // #include "transactions/transaction_guard.hpp"
 
+#include <memory>  //  std::shared_ptr
 #include <string>  //  std::string
 #include <system_error>  //  std::system_error
 #include <utility>  //  std::move, std::exchange
@@ -1626,6 +1653,25 @@ namespace psql_orm {
             }
 
             /**
+             *  PQsendQueryParams of a query whose results are then read one by one with PQgetResult (D14), with the
+             *  parameters and the results in the binary format as execute; connection_error if libpq cannot send it.
+             */
+            void send(const std::string &sql, const parameters &values) const {
+                const bound_parameters bound(values);
+                const int sent = this->libpqApi.PQsendQueryParams(this->conn,
+                                                                  sql.c_str(),
+                                                                  values.size(),
+                                                                  values.oids().data(),
+                                                                  bound.pointers.data(),
+                                                                  bound.lengths.data(),
+                                                                  bound.formats.data(),
+                                                                  1);
+                if (!sent) {
+                    this->throw_connection_error();
+                }
+            }
+
+            /**
              *  PQprepare of `sql` as the statement `name` of the session, the types of its parameters those of
              *  `values` (D13).
              */
@@ -1666,6 +1712,29 @@ namespace psql_orm {
                 }
             }
 
+            /**
+             *  Throws for a result of the status `status` that is not the expected one: connection_error if the
+             *  connection is lost, pg_error with the fields of the server's error otherwise.
+             */
+            [[noreturn]] void throw_error(const PGresult *handle, ExecStatusType status) const {
+                if (this->libpqApi.PQstatus(this->conn) == CONNECTION_BAD) {
+                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                }
+                pg_error_fields fields = this->error_fields(handle);
+                if (fields.message.empty()) {
+                    fields.message = "unexpected result status " + std::to_string(int(status));
+                }
+                throw pg_error(std::move(fields));
+            }
+
+            /**
+             *  Throws connection_error with the message of libpq: no result where one was due, or a query libpq
+             *  could not send.
+             */
+            [[noreturn]] void throw_connection_error() const {
+                throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+            }
+
         private:
             /**
              *  The arrays libpq takes for the values of parameters: a pointer to each value (nullptr for NULL), its
@@ -1692,20 +1761,13 @@ namespace psql_orm {
             result check(PGresult *handle, ExecStatusType expectedStatus) const {
                 result owner(this->libpqApi, handle);
                 if (!handle) {
-                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
+                    this->throw_connection_error();
                 }
                 const ExecStatusType status = this->libpqApi.PQresultStatus(handle);
                 if (status == expectedStatus) {
                     return owner;
                 }
-                if (this->libpqApi.PQstatus(this->conn) == CONNECTION_BAD) {
-                    throw connection_error(libpq_message(this->libpqApi.PQerrorMessage(this->conn)));
-                }
-                pg_error_fields fields = this->error_fields(handle);
-                if (fields.message.empty()) {
-                    fields.message = "unexpected result status " + std::to_string(int(status));
-                }
-                throw pg_error(std::move(fields));
+                this->throw_error(handle, status);
             }
 
             pg_error_fields error_fields(const PGresult *handle) const {
@@ -1759,20 +1821,47 @@ namespace psql_orm {
             //  the statements destroyed in an aborted transaction without PQclosePrepared: the server refuses
             //  `DEALLOCATE` there, the storage sends it on its next operation outside of such a transaction
             std::vector<std::string> statements_to_close;
+
+            //  an iteration (D14) is reading the results of its query: until it ends, nothing else is sent
+            bool busy = false;
+
+            //  the rollbacks of the transaction guards destroyed during an iteration, in the order they were due:
+            //  the iteration sends them when it frees the connection
+            std::vector<std::string> deferred_rollbacks;
         };
 
         /**
-         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         *  Executes `sql` (PQexec); an error is not reported.
          */
-        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+        inline void execute_quietly(const libpq_api &api, PGconn *conn, const std::string &sql) noexcept {
             try {
-                const std::string sql = "DEALLOCATE " + quote_identifier(name);
                 PGresult *handle = api.PQexec(conn, sql.c_str());
                 if (handle) {
                     api.PQclear(handle);
                 }
             } catch (...) {
             }
+        }
+
+        /**
+         *  `DEALLOCATE "name"`; an error is not reported, the server drops the statement with the session anyway.
+         */
+        inline void deallocate_quietly(const libpq_api &api, PGconn *conn, const std::string &name) noexcept {
+            try {
+                execute_quietly(api, conn, "DEALLOCATE " + quote_identifier(name));
+            } catch (...) {
+            }
+        }
+
+        /**
+         *  Sends the rollbacks deferred by an iteration (connection_link::deferred_rollbacks), once it is over;
+         *  an error is not reported, as in the destructor of a transaction guard.
+         */
+        inline void send_deferred_rollbacks(connection_link &link, const libpq_api &api, PGconn *conn) noexcept {
+            for (const std::string &sql: link.deferred_rollbacks) {
+                execute_quietly(api, conn, sql);
+            }
+            link.deferred_rollbacks.clear();
         }
     }
 }
@@ -1852,14 +1941,17 @@ namespace psql_orm {
                 this->connectionLink->conn = handle;
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
                 return true;
             }
 
             /**
-             *  Reconnects with the same parameters (PQreset). Without a connection it opens one.
+             *  Reconnects with the same parameters (PQreset). Without a connection it opens one. During an
+             *  iteration it throws std::system_error(orm_error_code::connection_busy), as every query does.
              */
             void reset() {
+                this->check_not_busy();
                 if (this->open()) {
                     return;
                 }
@@ -1872,6 +1964,7 @@ namespace psql_orm {
                 //  a new session: the statements prepared in the old one are gone with it
                 ++this->connectionLink->session;
                 this->connectionLink->statements_to_close.clear();
+                this->connectionLink->deferred_rollbacks.clear();
                 this->check_server_settings();
             }
 
@@ -1880,6 +1973,8 @@ namespace psql_orm {
                     if (this->connectionLink) {
                         this->connectionLink->conn = nullptr;
                         this->connectionLink->statements_to_close.clear();
+                        this->connectionLink->deferred_rollbacks.clear();
+                        this->connectionLink->busy = false;
                     }
                     this->libpqApi.PQfinish(std::exchange(this->conn, nullptr));
                 }
@@ -1890,7 +1985,8 @@ namespace psql_orm {
              *  transaction is over: after `ROLLBACK`, `COMMIT` or `ROLLBACK TO SAVEPOINT`.
              */
             void close_pending_statements() noexcept {
-                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty()) {
+                if (!this->conn || !this->connectionLink || this->connectionLink->statements_to_close.empty() ||
+                    this->connectionLink->busy) {
                     return;
                 }
                 if (this->libpqApi.PQtransactionStatus(this->conn) == PQTRANS_INERROR) {
@@ -1917,8 +2013,19 @@ namespace psql_orm {
                 return this->libpqApi;
             }
 
+            /**
+             *  The executor of the connection; std::system_error(orm_error_code::connection_busy) while an iteration
+             *  reads the results of its query (D14).
+             */
             executor get_executor() const {
+                this->check_not_busy();
                 return {this->libpqApi, this->conn};
+            }
+
+            void check_not_busy() const {
+                if (this->connectionLink && this->connectionLink->busy) {
+                    throw std::system_error(make_error_code(orm_error_code::connection_busy));
+                }
             }
 
             const std::shared_ptr<connection_link> &link() const noexcept {
@@ -2009,10 +2116,27 @@ namespace psql_orm {
         }
 
         /**
+         *  Leaves the rollback of a transaction (a savepoint) to the iteration that keeps the connection busy:
+         *  connection_link::deferred_rollbacks, sent when the iteration ends. The transaction status is not known
+         *  until then, and `ROLLBACK` outside a transaction is only a warning of the server.
+         */
+        inline void defer_rollback(connection_link &link, const std::string &savepointName) {
+            if (savepointName.empty()) {
+                link.deferred_rollbacks.push_back("ROLLBACK");
+                return;
+            }
+            const std::string savepoint = quote_identifier(savepointName);
+            link.deferred_rollbacks.push_back("ROLLBACK TO SAVEPOINT " + savepoint);
+            link.deferred_rollbacks.push_back("RELEASE SAVEPOINT " + savepoint);
+        }
+
+        /**
          *  A transaction (or a savepoint, in a transaction already open) begun by storage.transaction_guard():
          *  commit() commits it, rollback() rolls it back, and the destructor rolls it back if neither was called.
          *  An error of the rollback in the destructor is not thrown: the destructor runs while an exception
          *  unwinds the stack, and a transaction the server could not roll back ends with the connection anyway.
+         *  A guard destroyed during an iteration (D14) leaves its rollback to the iteration, which sends it when
+         *  the rows are over (storage.transaction(f) with an iterator kept after f, for example).
          *
          *  The guard refers to the storage and must not outlive it; it is movable, not copyable.
          */
@@ -2030,12 +2154,22 @@ namespace psql_orm {
             transaction_guard_t &operator=(transaction_guard_t &&) = delete;
 
             ~transaction_guard_t() {
-                if (this->active) {
-                    this->active = false;
+                if (!this->active) {
+                    return;
+                }
+                this->active = false;
+                const std::shared_ptr<connection_link> &link = this->connection->link();
+                if (link && link->busy) {
+                    //  an iteration reads its rows: the rollback is sent when it frees the connection
                     try {
-                        end_transaction(*this->connection, this->savepointName, false);
+                        defer_rollback(*link, this->savepointName);
                     } catch (...) {
                     }
+                    return;
+                }
+                try {
+                    end_transaction(*this->connection, this->savepointName, false);
+                } catch (...) {
                 }
             }
 
@@ -2043,13 +2177,17 @@ namespace psql_orm {
              *  `COMMIT`, or `RELEASE SAVEPOINT` for a savepoint. If the server fails it (a deferred constraint, a
              *  serialization failure), pg_error is thrown and the transaction (the savepoint) is rolled back. Either
              *  way the guard is done after it, as after rollback().
+             *
+             *  During an iteration (D14) it throws std::system_error(orm_error_code::connection_busy) and sends
+             *  nothing: the guard is still active, commit() or rollback() after the loop ends it.
              */
             void commit() {
                 this->finish(true);
             }
 
             /**
-             *  `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` for a savepoint.
+             *  `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` and `RELEASE SAVEPOINT` for a savepoint. connection_busy
+             *  during an iteration, as commit(): the guard is still active.
              */
             void rollback() {
                 this->finish(false);
@@ -2067,6 +2205,8 @@ namespace psql_orm {
                 if (!this->active) {
                     throw std::system_error(make_error_code(orm_error_code::transaction_finished));
                 }
+                //  before the guard is done: a busy connection has sent nothing, the transaction is still open
+                this->connection->check_not_busy();
                 this->active = false;
                 end_transaction(*this->connection, this->savepointName, commit);
             }
@@ -2099,12 +2239,177 @@ namespace psql_orm {
 
 #include <cstddef>  //  std::size_t
 #include <functional>  //  std::function
+#include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
 #include <tuple>  //  std::forward_as_tuple, std::get
 #include <type_traits>  //  std::is_same
 #include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
+
+// #include "executor/row_stream.hpp"
+
+#include <cstdint>  //  std::uint64_t
+#include <memory>  //  std::shared_ptr
+#include <optional>  //  std::optional
+#include <string>  //  std::string
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The rows of one query, read from the server as they come instead of all at once (D14): PQsendQueryParams,
+         *  then chunked rows mode with libpq 17 (LIBPQ_HAS_CHUNK_MODE) or single-row mode with an older libpq, and
+         *  PQgetResult for every next chunk or row. One result is held at a time.
+         *
+         *  While the rows are read, the connection takes no other query: the stream marks it busy
+         *  (connection_link::busy) from the moment the query is sent until the last result is read, an error is
+         *  thrown or the stream is destroyed; then it sends the rollbacks of the transaction guards destroyed
+         *  meanwhile (connection_link::deferred_rollbacks). The destructor reads and drops the results left, so
+         *  that the connection is ready for the next query; the query is not cancelled, since a cancel would abort
+         *  the transaction it runs in.
+         *
+         *  The stream copies the libpq of the storage: a result it holds is cleared even after the storage is gone.
+         *  Neither copyable nor movable, the results it holds refer to it.
+         */
+        class row_stream {
+        public:
+            //  the rows of a chunk in chunked rows mode
+            static constexpr int chunk_rows = 256;
+
+            /**
+             *  Sends the query on the connection of `link`, which must be open and not busy.
+             */
+            row_stream(const std::shared_ptr<connection_link> &link, const std::string &sql, const parameters &values) :
+                libpqApi(*link->api), connectionLink(link), conn(link->conn), session(link->session) {
+                executor(this->libpqApi, this->conn).send(sql, values);
+                if (!this->set_chunked_rows_mode()) {
+                    this->libpqApi.PQsetSingleRowMode(this->conn);
+                }
+                link->busy = true;
+            }
+
+            row_stream(const row_stream &) = delete;
+            row_stream &operator=(const row_stream &) = delete;
+
+            ~row_stream() {
+                this->drain();
+            }
+
+            /**
+             *  Moves to the next row: true if there is one, false after the last. A failure of the query on the
+             *  server throws pg_error, a lost connection connection_error; the stream is over after either. In
+             *  chunked rows mode the rows of the chunk an error cut never come: libpq drops them.
+             */
+            bool next() {
+                ++this->row;
+                while (!this->current || this->row >= this->current->rows_count()) {
+                    if (this->finished) {
+                        return false;
+                    }
+                    this->fetch();
+                }
+                return true;
+            }
+
+            /**
+             *  The result that holds the current row.
+             */
+            const result &rows() const {
+                return *this->current;
+            }
+
+            /**
+             *  The number of the current row in rows(), from 0.
+             */
+            int row_index() const noexcept {
+                return this->row;
+            }
+
+        private:
+            bool set_chunked_rows_mode() {
+#ifdef LIBPQ_HAS_CHUNK_MODE
+                if (this->libpqApi.PQsetChunkedRowsMode) {
+                    return this->libpqApi.PQsetChunkedRowsMode(this->conn, chunk_rows) != 0;
+                }
+#endif
+                return false;
+            }
+
+            void fetch() {
+                this->current.reset();
+                this->row = 0;
+                if (!this->is_connected()) {
+                    this->finished = true;
+                    throw connection_error("connection of the iteration is closed");
+                }
+                PGresult *handle = this->libpqApi.PQgetResult(this->conn);
+                if (!handle) {
+                    this->end();
+                    return;
+                }
+                result owner(this->libpqApi, handle);
+                const ExecStatusType status = this->libpqApi.PQresultStatus(handle);
+                if (is_rows_status(status)) {
+                    this->current.emplace(std::move(owner));
+                    return;
+                }
+                //  the results after an error are read first: the connection is ready when the error is thrown
+                this->drain();
+                executor(this->libpqApi, this->conn).throw_error(handle, status);
+            }
+
+            static bool is_rows_status(ExecStatusType status) noexcept {
+#ifdef LIBPQ_HAS_CHUNK_MODE
+                if (status == PGRES_TUPLES_CHUNK) {
+                    return true;
+                }
+#endif
+                //  PGRES_TUPLES_OK ends the rows; it has them all if libpq did not take the row mode
+                return status == PGRES_SINGLE_TUPLE || status == PGRES_TUPLES_OK;
+            }
+
+            /**
+             *  Reads and drops the results left, then frees the connection.
+             */
+            void drain() noexcept {
+                this->current.reset();
+                if (!this->finished && this->is_connected()) {
+                    while (PGresult *handle = this->libpqApi.PQgetResult(this->conn)) {
+                        this->libpqApi.PQclear(handle);
+                    }
+                }
+                this->end();
+            }
+
+            void end() noexcept {
+                //  a stream over already must not free the connection of the next iteration
+                if (this->finished) {
+                    return;
+                }
+                this->finished = true;
+                if (this->is_connected()) {
+                    this->connectionLink->busy = false;
+                    send_deferred_rollbacks(*this->connectionLink, this->libpqApi, this->conn);
+                }
+            }
+
+            //  the connection the query was sent on is still that of the storage, in the same session
+            bool is_connected() const noexcept {
+                return this->connectionLink->conn == this->conn && this->connectionLink->session == this->session;
+            }
+
+            libpq_api libpqApi;
+            std::shared_ptr<connection_link> connectionLink;
+            PGconn *conn = nullptr;
+            std::uint64_t session = 0;
+            std::optional<result> current;
+            int row = -1;
+            bool finished = false;
+        };
+    }
+}
 
 // #include "sync_schema/table_description.hpp"
 
@@ -2370,6 +2675,9 @@ namespace psql_orm {
 
 namespace psql_orm {
     namespace internal {
+        template<class O, class Table>
+        class mapped_view;
+
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -2509,6 +2817,15 @@ namespace psql_orm {
             void rollback();
             
         protected:
+            template<class O, class Table>
+            friend class mapped_view;
+
+            /**
+             *  Sends the query of an iteration (D14) and returns the stream of its rows, connecting first if needed;
+             *  std::system_error(orm_error_code::connection_busy) during another iteration.
+             */
+            std::shared_ptr<row_stream> begin_iteration(const std::string &sql, const parameters &values);
+
             const libpq_api &libpqApi() const {
                 return this->connection.api();
             }
@@ -2624,8 +2941,15 @@ namespace psql_orm {
 
         inline executor storage_base::get_executor() {
             this->open_connection();
+            this->connection.check_not_busy();
             this->connection.close_pending_statements();
             return this->connection.get_executor();
+        }
+
+        inline std::shared_ptr<row_stream> storage_base::begin_iteration(const std::string &sql,
+                                                                         const parameters &values) {
+            this->get_executor();
+            return std::make_shared<row_stream>(this->connection.link(), sql, values);
         }
 
         inline void storage_base::open_connection() {
@@ -5314,8 +5638,9 @@ namespace psql_orm {
              *  Closes the statement in the session it was prepared in, if it is still open: PQclosePrepared with
              *  libpq 17, which the server takes in an aborted transaction too, `DEALLOCATE` with an older libpq. The
              *  server refuses `DEALLOCATE` in an aborted transaction: there the name is left to the storage, which
-             *  sends it on its next operation after the transaction (connection_link::statements_to_close). An
-             *  error is not reported, the server drops the statement with the session anyway.
+             *  sends it on its next operation after the transaction (connection_link::statements_to_close). So it
+             *  does during an iteration (D14), when the connection takes no other query. An error is not reported,
+             *  the server drops the statement with the session anyway.
              */
             void close() noexcept {
                 if (!this->is_prepared_in_session()) {
@@ -5323,15 +5648,15 @@ namespace psql_orm {
                 }
                 connection_link &link = *this->connectionLink;
                 const libpq_api &api = *link.api;
-                if (api.PQclosePrepared) {
-                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
-                    if (handle) {
-                        api.PQclear(handle);
-                    }
-                } else if (api.PQtransactionStatus(link.conn) == PQTRANS_INERROR) {
+                if (link.busy || (!api.PQclosePrepared && api.PQtransactionStatus(link.conn) == PQTRANS_INERROR)) {
                     try {
                         link.statements_to_close.push_back(this->statementName);
                     } catch (...) {
+                    }
+                } else if (api.PQclosePrepared) {
+                    PGresult *handle = api.PQclosePrepared(link.conn, this->statementName.c_str());
+                    if (handle) {
+                        api.PQclear(handle);
                     }
                 } else {
                     deallocate_quietly(api, link.conn, this->statementName);
@@ -5368,6 +5693,190 @@ namespace psql_orm {
     template<int N, class S>
     const auto &get(const internal::prepared_statement_t<S> &statement) {
         return get<N>(const_cast<internal::prepared_statement_t<S> &>(statement));
+    }
+}
+
+// #include "result_set/mapped_view.hpp"
+
+#include <string>  //  std::string
+#include <utility>  //  std::move
+
+
+// #include "result_set/mapped_iterator.hpp"
+
+#include <cstddef>  //  std::ptrdiff_t
+#include <iterator>  //  std::input_iterator_tag
+#include <memory>  //  std::shared_ptr, std::make_shared
+#include <system_error>  //  std::system_error
+#include <utility>  //  std::move
+
+
+// #include "types/object_reader.hpp"
+
+#include <string>  //  std::to_string
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::decay_t
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The result has one column per table column, each of a type its C++ field can be read from.
+         */
+        template<class Table>
+        void check_columns(const Table &table, const result &queryResult) {
+            const int columnsCount = queryResult.columns_count();
+            if (columnsCount != Table::columns_count) {
+                throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
+                                        std::to_string(columnsCount) + " received, " +
+                                            std::to_string(Table::columns_count) + " expected");
+            }
+            int columnIndex = 0;
+            table.for_each_column([&queryResult, &columnIndex](auto &column) {
+                using field_type = typename std::decay_t<decltype(column)>::field_type;
+                check_column_type<field_type>(queryResult, columnIndex++, column.name);
+            });
+        }
+
+        /**
+         *  The object of the row `row` of a result checked by check_columns.
+         */
+        template<class O, class Table>
+        O read_object(const Table &table, const result &queryResult, int row) {
+            O object;
+            int columnIndex = 0;
+            table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
+                using field_type = typename std::decay_t<decltype(column)>::field_type;
+                object.*column.member_pointer = read_field<field_type>(queryResult, row, columnIndex++, column.name);
+            });
+            return object;
+        }
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  Input iterator over the objects of a query read row by row (D14), as mapped_iterator of sqlite_orm. The
+         *  copies of an iterator share its stream; the default constructed iterator is the end. A failure of the
+         *  query on the server throws pg_error from operator++ (from begin() for the first row), and the iterator
+         *  is the end after it.
+         */
+        template<class O, class Table>
+        class mapped_iterator {
+        public:
+            using iterator_category = std::input_iterator_tag;
+            using difference_type = std::ptrdiff_t;
+            using value_type = O;
+            using reference = O &;
+            using pointer = O *;
+
+            mapped_iterator() = default;
+
+            mapped_iterator(const Table &table, std::shared_ptr<row_stream> stream) :
+                table(&table), stream(std::move(stream)) {
+                this->step();
+            }
+
+            value_type &operator*() const {
+                if (!this->current) {
+                    throw std::system_error(make_error_code(orm_error_code::trying_to_dereference_null_iterator));
+                }
+                return *this->current;
+            }
+
+            mapped_iterator &operator++() {
+                this->step();
+                return *this;
+            }
+
+            mapped_iterator operator++(int) {
+                auto copy = *this;
+                ++*this;
+                return copy;
+            }
+
+            friend bool operator==(const mapped_iterator &lhs, const mapped_iterator &rhs) {
+                return lhs.current == rhs.current;
+            }
+
+            friend bool operator!=(const mapped_iterator &lhs, const mapped_iterator &rhs) {
+                return !(lhs == rhs);
+            }
+
+        private:
+            void step() {
+                this->current.reset();
+                if (!this->stream) {
+                    return;
+                }
+                try {
+                    if (this->stream->next()) {
+                        const result &rows = this->stream->rows();
+                        if (this->stream->row_index() == 0) {
+                            check_columns(*this->table, rows);
+                        }
+                        const int row = this->stream->row_index();
+                        this->current = std::make_shared<O>(read_object<O>(*this->table, rows, row));
+                        return;
+                    }
+                } catch (...) {
+                    this->stream.reset();
+                    throw;
+                }
+                this->stream.reset();
+            }
+
+            const Table *table = nullptr;
+            std::shared_ptr<row_stream> stream;
+            std::shared_ptr<O> current;
+        };
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The objects of a table as storage.iterate<O>(...) gives them (D14), as mapped_view of sqlite_orm: an
+         *  input range whose begin() sends the query and reads the rows one at a time (chunked rows mode with
+         *  libpq 17, single-row mode with an older libpq), so the result is never held in memory as a whole.
+         *
+         *      for (const User &user : storage.iterate<User>(where(c(&User::visits) > 10))) { ... }
+         *
+         *  Until the last row is read or the last iterator is destroyed, the connection is busy: a query on the same
+         *  storage, inside the loop for example, throws std::system_error(orm_error_code::connection_busy). Leaving
+         *  the loop early reads and drops the rows left. Every begin() runs the query again.
+         *
+         *  The view and its iterators refer to the storage and must not outlive it; the iterators do not refer to
+         *  the view.
+         */
+        template<class O, class Table>
+        class mapped_view {
+        public:
+            mapped_view(storage_base &storage, const Table &table, std::string sql, parameters values) :
+                storage(&storage), table(&table), sql(std::move(sql)), values(std::move(values)) {}
+
+            /**
+             *  Sends the query: connects first if needed, throws std::system_error(orm_error_code::connection_busy)
+             *  during another iteration of the storage.
+             */
+            mapped_iterator<O, Table> begin() {
+                return {*this->table, this->storage->begin_iteration(this->sql, this->values)};
+            }
+
+            mapped_iterator<O, Table> end() {
+                return {};
+            }
+
+        private:
+            storage_base *storage = nullptr;
+            const Table *table = nullptr;
+            std::string sql;
+            parameters values;
+        };
     }
 }
 
@@ -7800,6 +8309,28 @@ namespace psql_orm {
             }
             
             /**
+             *  The objects of get_all with the same conditions, read from the server row by row instead of all at
+             *  once (D14): chunked rows mode with libpq 17, single-row mode with an older libpq.
+             *
+             *      for (const User &user : storage.iterate<User>(where(c(&User::visits) > 10))) { ... }
+             *
+             *  The query is sent by begin() of the view and every begin() sends it again. Until its last row is read
+             *  (or its last iterator is destroyed) the connection is busy: any other query on this storage, one
+             *  inside the loop included, throws std::system_error(orm_error_code::connection_busy). Leaving the loop
+             *  early reads and drops the rows left. A failure on the server in the middle of the rows throws
+             *  pg_error from the increment of the iterator. No server-side cursor is used.
+             */
+            template<class O, class ...Conditions>
+            auto iterate(const Conditions &...conditions) {
+                auto &table = find_table_by_object<O>(this->tables);
+                using table_type = std::decay_t<decltype(table)>;
+                
+                parameters values;
+                std::string sql = this->get_all_sql(table, std::forward_as_tuple(conditions...), values);
+                return mapped_view<O, table_type>(*this, table, std::move(sql), std::move(values));
+            }
+            
+            /**
              *  The rows of `SELECT`: `select(&User::email, where(...))` gives the values of one expression,
              *  `select(columns(&User::id, count()), from<User>(), inner_join<Department>(on(...)), where(...),
              *  group_by(&User::id).having(...), order_by(...), limit(...))` a std::tuple per row. The clauses are
@@ -8656,36 +9187,6 @@ namespace psql_orm {
                     using field_type = typename std::decay_t<decltype(column)>::field_type;
                     values.add(primary_key_value<field_type>(id, column.name));
                 });
-            }
-            
-            /**
-             *  The result has one column per table column, each of a type its C++ field can be read from.
-             */
-            template<class Table>
-            static void check_columns(const Table &table, const result &queryResult) {
-                const int columnsCount = queryResult.columns_count();
-                if (columnsCount != Table::columns_count) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
-                                            std::to_string(columnsCount) + " received, " +
-                                                std::to_string(Table::columns_count) + " expected");
-                }
-                int columnIndex = 0;
-                table.for_each_column([&queryResult, &columnIndex](auto &column) {
-                    using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    check_column_type<field_type>(queryResult, columnIndex++, column.name);
-                });
-            }
-            
-            template<class O, class Table>
-            static O read_object(const Table &table, const result &queryResult, int row) {
-                O object;
-                int columnIndex = 0;
-                table.for_each_column([&queryResult, &columnIndex, &object, row](auto &column) {
-                    using field_type = typename std::decay_t<decltype(column)>::field_type;
-                    object.*column.member_pointer =
-                        read_field<field_type>(queryResult, row, columnIndex++, column.name);
-                });
-                return object;
             }
             
             template<class O, class Table>
