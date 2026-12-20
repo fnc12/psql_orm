@@ -3181,7 +3181,8 @@ namespace psql_orm {
 #include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
-#include <tuple>  //  std::forward_as_tuple, std::get
+#include <tuple>  //  std::tuple, std::forward_as_tuple, std::get
+#include <vector>  //  std::vector
 #include <type_traits>  //  std::is_same
 #include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
@@ -3612,11 +3613,205 @@ namespace psql_orm {
     }
 }
 
+// #include "types/row_reader.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <string>  //  std::string, std::to_string
+#include <system_error>  //  std::system_error
+#include <tuple>  //  std::tuple, std::get
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::move
+#include <vector>  //  std::vector
+
+
+// #include "statements/returning.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction, std::is_member_object_pointer
+
+
+// #include "column_traits.hpp"
+
+namespace psql_orm {
+    namespace internal {
+    
+        template<class T>
+        struct member_field_type {};
+
+        template<class F, class O>
+        struct member_field_type<F O::*> {
+            using type = F;
+        };
+
+        template<class T>
+        using member_field_type_t = typename member_field_type<T>::type;
+
+        /**
+         *  `O` of a member pointer `F O::*`: the class whose table the column belongs to.
+         */
+        template<class T>
+        struct member_object_type {};
+
+        template<class F, class O>
+        struct member_object_type<F O::*> {
+            using type = O;
+        };
+
+        template<class T>
+        using member_object_type_t = typename member_object_type<T>::type;
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `RETURNING "a", "b"`: columns of the written table, by their member pointers.
+         */
+        template<class ...Ms>
+        struct returning_t {
+            using members_type = std::tuple<Ms...>;
+
+            /**
+             *  The C++ types of the returned columns.
+             */
+            using fields_type = std::tuple<member_field_type_t<Ms>...>;
+
+            members_type members;
+        };
+
+        template<class T>
+        struct is_returning : std::false_type {};
+
+        template<class ...Ms>
+        struct is_returning<returning_t<Ms...>> : std::true_type {};
+
+        /**
+         *  A returned row as the caller gets it: the value itself for one column, a std::tuple for several.
+         */
+        template<class Fields>
+        struct row_type {
+            using type = Fields;
+        };
+
+        template<class F>
+        struct row_type<std::tuple<F>> {
+            using type = F;
+        };
+
+        template<class Fields>
+        using row_type_t = typename row_type<Fields>::type;
+    }
+
+    /**
+     *  The columns a write returns: `storage.insert(user, returning(&User::id, &User::createdAt))` gives a
+     *  `std::tuple<int64_t, std::string>`, `returning(&User::id)` the `int64_t` alone.
+     */
+    template<class M, class ...Ms>
+    internal::returning_t<M, Ms...> returning(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
+                      "returning(...) takes member pointers of the columns: returning(&User::id)");
+        return {{member, members...}};
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class Fields>
+        struct row_reader;
+
+        /**
+         *  Rows of a result with one column per field of `Fs`, in this order, named `names` in error messages.
+         */
+        template<class ...Fs>
+        struct row_reader<std::tuple<Fs...>> {
+            using row_type = row_type_t<std::tuple<Fs...>>;
+
+            static std::vector<row_type> read_all(const result &queryResult, const std::vector<std::string> &names) {
+                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
+                const int rowsCount = queryResult.rows_count();
+                std::vector<row_type> rows;
+                rows.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    rows.push_back(read(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
+                }
+                return rows;
+            }
+
+            /**
+             *  As read_all, a std::tuple for every row, even of one field.
+             */
+            static std::vector<std::tuple<Fs...>> read_all_tuples(const result &queryResult,
+                                                                  const std::vector<std::string> &names) {
+                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
+                const int rowsCount = queryResult.rows_count();
+                std::vector<std::tuple<Fs...>> rows;
+                rows.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    rows.push_back(read_tuple(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
+                }
+                return rows;
+            }
+
+        private:
+            template<std::size_t ...Is>
+            static void check(const result &queryResult, const std::vector<std::string> &names,
+                              std::index_sequence<Is...>) {
+                const int columnsCount = queryResult.columns_count();
+                if (columnsCount != int(sizeof...(Fs))) {
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
+                                            std::to_string(columnsCount) + " received, " +
+                                                std::to_string(sizeof...(Fs)) + " expected");
+                }
+                (check_column_type<Fs>(queryResult, int(Is), names[Is]), ...);
+            }
+
+            template<std::size_t ...Is>
+            static std::tuple<Fs...> read_tuple(const result &queryResult, int row,
+                                                const std::vector<std::string> &names, std::index_sequence<Is...>) {
+                //  braces: the fields are read in order
+                return std::tuple<Fs...>{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
+            }
+
+            template<std::size_t ...Is>
+            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
+                                 std::index_sequence<Is...> indexes) {
+                std::tuple<Fs...> fields = read_tuple(queryResult, row, names, indexes);
+                if constexpr (sizeof...(Fs) == 1) {
+                    return std::get<0>(std::move(fields));
+                } else {
+                    return fields;
+                }
+            }
+        };
+
+        template<class Fields>
+        std::vector<row_type_t<Fields>> read_rows(const result &queryResult, const std::vector<std::string> &names) {
+            return row_reader<Fields>::read_all(queryResult, names);
+        }
+    }
+}
+
 namespace psql_orm {
     namespace internal {
         template<class O, class Table>
         class mapped_view;
 
+        /**
+         *  The fields of a row of select_sql: those of a std::tuple, or the one type of a result of one column.
+         */
+        template<class Row>
+        struct raw_row_fields {
+            using type = std::tuple<Row>;
+            static constexpr bool is_tuple = false;
+        };
+        
+        template<class ...Fs>
+        struct raw_row_fields<std::tuple<Fs...>> {
+            using type = std::tuple<Fs...>;
+            static constexpr bool is_tuple = true;
+        };
+        
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -3676,6 +3871,57 @@ namespace psql_orm {
              *  declared in it.
              */
             bool table_exists(const std::string &tableName);
+            
+            /**
+             *  Raw SQL for what the DSL does not cover (D9): views, triggers, functions, sequences. Without values
+             *  the text goes as it is (`PQexec`) and may hold several statements; with values, `$1`, `$2`, ... in it
+             *  are bound to them by type_traits as every query binds its values (D7, D8), and the text is one
+             *  statement. A statement that returns rows is an error: select_sql reads rows.
+             *
+             *      storage.execute_sql("CREATE VIEW adults AS SELECT * FROM users WHERE age >= 18");
+             *      storage.execute_sql("UPDATE users SET visits = visits + 1 WHERE id = $1", id);
+             */
+            template<class ...Vs>
+            void execute_sql(const std::string &sql, const Vs &...values) {
+                if constexpr (sizeof...(Vs) == 0) {
+                    this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                } else {
+                    parameters parameterValues;
+                    (parameterValues.add(values), ...);
+                    this->get_executor().execute(sql, parameterValues, PGRES_COMMAND_OK);
+                }
+            }
+            
+            /**
+             *  The rows of a raw `SELECT` (D9), one statement with `$1`, `$2`, ... bound to `values` by type_traits;
+             *  values never go into the text. `Row` is a std::tuple with a field for every column of the result, in
+             *  order, or one type for a result of one column:
+             *
+             *      auto rows = storage.select_sql<std::tuple<int64_t, std::string>>(
+             *          "SELECT id, email FROM users WHERE id > $1", 42);
+             *      auto emails = storage.select_sql<std::string>("SELECT email FROM users");
+             *
+             *  The columns are checked as every result is: std::system_error(orm_error_code::column_count_mismatch)
+             *  for another number of columns, orm_error_code::type_mismatch for a column whose type is not the one
+             *  of its field, `column "2": type OID 25 received, 20 (bigint) expected`.
+             */
+            template<class Row, class ...Vs>
+            std::vector<Row> select_sql(const std::string &sql, const Vs &...values) {
+                parameters parameterValues;
+                (parameterValues.add(values), ...);
+                const result queryResult = this->get_executor().execute(sql, parameterValues, PGRES_TUPLES_OK);
+                using Fields = typename raw_row_fields<Row>::type;
+                //  a raw query has no names of its own: a column is named by its number, from 1
+                std::vector<std::string> names;
+                for (std::size_t column = 1; column <= std::tuple_size<Fields>::value; ++column) {
+                    names.push_back(std::to_string(column));
+                }
+                if constexpr (raw_row_fields<Row>::is_tuple) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, names);
+                } else {
+                    return row_reader<Fields>::read_all(queryResult, names);
+                }
+            }
             
             /**
              *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
@@ -3918,38 +4164,6 @@ namespace psql_orm {
 #include <tuple>    //  std::tuple, std::tuple_element
 #include <type_traits>  //  std::is_same, std::enable_if, std::decay_t
 
-
-// #include "column_traits.hpp"
-
-namespace psql_orm {
-    namespace internal {
-    
-        template<class T>
-        struct member_field_type {};
-
-        template<class F, class O>
-        struct member_field_type<F O::*> {
-            using type = F;
-        };
-
-        template<class T>
-        using member_field_type_t = typename member_field_type<T>::type;
-
-        /**
-         *  `O` of a member pointer `F O::*`: the class whose table the column belongs to.
-         */
-        template<class T>
-        struct member_object_type {};
-
-        template<class F, class O>
-        struct member_object_type<F O::*> {
-            using type = O;
-        };
-
-        template<class T>
-        using member_object_type_t = typename member_object_type<T>::type;
-    }
-}
 
 // #include "tuple_helper.hpp"
 
@@ -4676,65 +4890,6 @@ namespace psql_orm {
     template<class M, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
     internal::excluded_t<M> excluded(M memberPointer) {
         return internal::excluded_t<M>(memberPointer);
-    }
-}
-
-// #include "statements/returning.hpp"
-
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::conjunction, std::is_member_object_pointer
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `RETURNING "a", "b"`: columns of the written table, by their member pointers.
-         */
-        template<class ...Ms>
-        struct returning_t {
-            using members_type = std::tuple<Ms...>;
-
-            /**
-             *  The C++ types of the returned columns.
-             */
-            using fields_type = std::tuple<member_field_type_t<Ms>...>;
-
-            members_type members;
-        };
-
-        template<class T>
-        struct is_returning : std::false_type {};
-
-        template<class ...Ms>
-        struct is_returning<returning_t<Ms...>> : std::true_type {};
-
-        /**
-         *  A returned row as the caller gets it: the value itself for one column, a std::tuple for several.
-         */
-        template<class Fields>
-        struct row_type {
-            using type = Fields;
-        };
-
-        template<class F>
-        struct row_type<std::tuple<F>> {
-            using type = F;
-        };
-
-        template<class Fields>
-        using row_type_t = typename row_type<Fields>::type;
-    }
-
-    /**
-     *  The columns a write returns: `storage.insert(user, returning(&User::id, &User::createdAt))` gives a
-     *  `std::tuple<int64_t, std::string>`, `returning(&User::id)` the `int64_t` alone.
-     */
-    template<class M, class ...Ms>
-    internal::returning_t<M, Ms...> returning(M member, Ms ...members) {
-        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
-                      "returning(...) takes member pointers of the columns: returning(&User::id)");
-        return {{member, members...}};
     }
 }
 
@@ -9074,94 +9229,6 @@ namespace psql_orm {
             } else {
                 return value_type(id);
             }
-        }
-    }
-}
-
-// #include "types/row_reader.hpp"
-
-#include <cstddef>  //  std::size_t
-#include <string>  //  std::string, std::to_string
-#include <system_error>  //  std::system_error
-#include <tuple>  //  std::tuple, std::get
-#include <utility>  //  std::index_sequence, std::make_index_sequence, std::move
-#include <vector>  //  std::vector
-
-
-namespace psql_orm {
-    namespace internal {
-
-        template<class Fields>
-        struct row_reader;
-
-        /**
-         *  Rows of a result with one column per field of `Fs`, in this order, named `names` in error messages.
-         */
-        template<class ...Fs>
-        struct row_reader<std::tuple<Fs...>> {
-            using row_type = row_type_t<std::tuple<Fs...>>;
-
-            static std::vector<row_type> read_all(const result &queryResult, const std::vector<std::string> &names) {
-                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
-                const int rowsCount = queryResult.rows_count();
-                std::vector<row_type> rows;
-                rows.reserve(std::size_t(rowsCount));
-                for (int row = 0; row < rowsCount; ++row) {
-                    rows.push_back(read(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
-                }
-                return rows;
-            }
-
-            /**
-             *  As read_all, a std::tuple for every row, even of one field.
-             */
-            static std::vector<std::tuple<Fs...>> read_all_tuples(const result &queryResult,
-                                                                  const std::vector<std::string> &names) {
-                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
-                const int rowsCount = queryResult.rows_count();
-                std::vector<std::tuple<Fs...>> rows;
-                rows.reserve(std::size_t(rowsCount));
-                for (int row = 0; row < rowsCount; ++row) {
-                    rows.push_back(read_tuple(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
-                }
-                return rows;
-            }
-
-        private:
-            template<std::size_t ...Is>
-            static void check(const result &queryResult, const std::vector<std::string> &names,
-                              std::index_sequence<Is...>) {
-                const int columnsCount = queryResult.columns_count();
-                if (columnsCount != int(sizeof...(Fs))) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
-                                            std::to_string(columnsCount) + " received, " +
-                                                std::to_string(sizeof...(Fs)) + " expected");
-                }
-                (check_column_type<Fs>(queryResult, int(Is), names[Is]), ...);
-            }
-
-            template<std::size_t ...Is>
-            static std::tuple<Fs...> read_tuple(const result &queryResult, int row,
-                                                const std::vector<std::string> &names, std::index_sequence<Is...>) {
-                //  braces: the fields are read in order
-                return std::tuple<Fs...>{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
-            }
-
-            template<std::size_t ...Is>
-            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
-                                 std::index_sequence<Is...> indexes) {
-                std::tuple<Fs...> fields = read_tuple(queryResult, row, names, indexes);
-                if constexpr (sizeof...(Fs) == 1) {
-                    return std::get<0>(std::move(fields));
-                } else {
-                    return fields;
-                }
-            }
-        };
-
-        template<class Fields>
-        std::vector<row_type_t<Fields>> read_rows(const result &queryResult, const std::vector<std::string> &names) {
-            return row_reader<Fields>::read_all(queryResult, names);
         }
     }
 }
