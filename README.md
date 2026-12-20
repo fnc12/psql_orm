@@ -367,9 +367,10 @@ write their constants as literals (D7): `check(c(&Task::state).in({"new", "done"
 ## Select
 
 `select` reads expressions rather than objects: one expression gives a `std::vector` of its values, `columns(...)` a
-`std::vector` of `std::tuple`s (even of one element). It takes the clauses of `get_all` and `from<T...>()`, joins and
-`group_by(...)`, in any order; the SQL has them in the order `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
-`LIMIT`, `OFFSET`, and the parameters are numbered in that order. Without `from<T>()` the tables of `FROM` are those of
+`std::vector` of `std::tuple`s (even of one element). It takes the clauses of `get_all` and `from<T...>()`, joins,
+`group_by(...)`, `distinct_on(...)` and `window(...)`, in any order; the SQL has them in the order `DISTINCT ON`, the
+selected expressions, `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `OFFSET`, row locks,
+and the parameters are numbered in that order. Without `from<T>()` the tables of `FROM` are those of
 the columns in the select, the `ON` of its joins, its `where`, `group_by` and `order_by` that are not joined; with none,
 `SELECT $1` has no `FROM`, and a join with no table left for `FROM` (`select(count(), cross_join<Team>())`) throws
 `orm_error_code::join_without_from` before anything is sent. Several tables of `FROM` are joined with `CROSS JOIN`
@@ -415,6 +416,9 @@ The C++ type of each expression is the type the server gives it, so that the bin
 | `avg(a)` of `real` or `double precision` | `std::optional<double>` |
 | `min(a)`, `max(a)` | `std::optional` of the type of `a` |
 | `cast<T>(a)` (`CAST(a AS type)`) | `T` |
+| `select(a, ...)`, a subquery as a value | `std::optional` of the type of `a` |
+| `exists(select(...))` | `bool` |
+| `column<cnt>(f)` of a common table expression | the type its query selects |
 
 `sum` of `bigint` and `avg` of an integer are `numeric` in PostgreSQL and are read as `psql_orm::numeric`, exact past
 the range of `bigint`; `cast<std::optional<int64_t>>(sum(...))` and `cast<std::optional<double>>(avg(...))` read them
@@ -427,6 +431,98 @@ aggregate; `storage.sum` of a `bigint` column and `storage.avg` of an integer on
 not fit `bigint` throws `pg_error` with `sqlstate::numeric_value_out_of_range`; of a `numeric` column both give
 `std::optional<numeric>`. When the clauses leave no row at all
 (`group_by`, `limit(0)`, `offset`), `count` is 0 and the others `std::nullopt`.
+
+## Subqueries, compound selects, DISTINCT, row locks, window functions, common table expressions
+
+`select(...)` outside of the storage is a query to put into another one, as in sqlite_orm: `IN (SELECT ...)`,
+`EXISTS (SELECT ...)` or a value `(SELECT ...)`, read as its one selected expression, `std::optional` as it is NULL
+without rows. Its parameters are numbered where it stands in the text. A subquery that names columns of the query
+around it (correlated) gives its tables with `from<T>()`; without it the tables of its `FROM` are those of all its
+columns, the outer ones too.
+
+```cpp
+auto busy = storage.select(&User::email, where(in(&User::departmentId,
+                                                  select(&Department::id, where(c(&Department::budget) > 1.0)))));
+// ... WHERE "users"."department_id" IN (SELECT "departments"."id" FROM "departments" WHERE ... > $1)
+auto staffed = storage.select(&Department::name,
+                              where(exists(select(1, from<User>(), where(c(&User::departmentId) == &Department::id)))));
+// !exists(...) is NOT EXISTS
+auto sizes = storage.select(columns(&Department::name,
+                                    select(count(), from<User>(), where(c(&User::departmentId) == &Department::id))));
+// std::vector<std::tuple<std::string, std::optional<int64_t>>>
+```
+
+`union_`, `union_all`, `intersect` and `except` take two queries or more, selects or compounds, which select the same
+C++ types (`cast<T>(...)` where they differ); the rows are those of the first query. A nested compound and a query
+with `ORDER BY`, `LIMIT` or `OFFSET` are written in parentheses. `storage.select(union_(...))` runs one,
+`storage.prepare(union_(...))` prepares it, and `in(&User::id, union_(...))` takes it as a subquery.
+
+`distinct(...)` is `SELECT DISTINCT` around the selected expressions, `select(distinct(columns(&User::name,
+&User::departmentId)))`, and `DISTINCT` of the argument of an aggregate, `count(distinct(&User::name))`.
+`distinct_on(a, ...)` is `SELECT DISTINCT ON (a, ...)`: the first row of each group of rows equal in the
+expressions, in the order of `order_by`, which begins with them.
+
+Row locks are conditions of `get_all`, `iterate` and `select`, written after `LIMIT` and `OFFSET`: `for_update()`,
+`for_no_key_update()`, `for_share()`, `for_key_share()`, each with `.of<T...>()` (only the rows of these tables of
+`FROM`), `.nowait()` (a locked row throws `pg_error` with `sqlstate::lock_not_available`) or `.skip_locked()`. The
+rows stay locked until the end of the transaction they were read in. `remove_all` and `update_all` take none.
+
+```cpp
+storage.transaction([&] {
+    auto jobs = storage.get_all<Job>(where(c(&Job::done) == false), order_by(&Job::id), limit(10),
+                                     for_update().skip_locked());
+    // SELECT ... FROM "jobs" WHERE "jobs"."done" = $1 ORDER BY "jobs"."id" LIMIT $2 FOR UPDATE SKIP LOCKED
+    ...
+    return true;
+});
+```
+
+Window functions take `.over(...)` with `partition_by(...)`, `order_by(...)` or `multi_order_by(...)` and a frame,
+`rows(start, end)`, `range(start, end)` or `groups(start, end)` of `unbounded_preceding()`, `preceding(n)`,
+`current_row()`, `following(n)` and `unbounded_following()`, with `.exclude_current_row()`, `.exclude_group()`,
+`.exclude_ties()`; or `over(window_ref("w"))` for `window("w", ...)` among the clauses of the select. An aggregate
+takes `.over(...)` too, after `.filter(...)` if any. The offsets of a frame are parameters, as every value.
+
+```cpp
+auto ranked = storage.select(
+    columns(&User::email,
+            row_number().over(partition_by(&User::departmentId), order_by(&User::visits).desc()),
+            sum(&User::visits).over(order_by(&User::id), rows(preceding(2), current_row()))));
+// row_number() OVER (PARTITION BY "users"."department_id" ORDER BY "users"."visits" DESC),
+// sum("users"."visits") OVER (ORDER BY "users"."id" ROWS BETWEEN $1 PRECEDING AND CURRENT ROW)
+```
+
+| Window function | C++ type |
+| --- | --- |
+| `row_number()`, `rank()`, `dense_rank()` | `int64_t` |
+| `percent_rank()`, `cume_dist()` | `double` |
+| `ntile(n)` | `int32_t` |
+| `lag(a [, offset [, default]])`, `lead(...)`, `first_value(a)`, `last_value(a)`, `nth_value(a, n)` | `std::optional` of the type of `a` |
+| an aggregate with `.over(...)` | that of the aggregate |
+
+Common table expressions are those of sqlite_orm: a moniker names one (`using cnt = decltype(1_ctealias);`, in C++20
+also `constexpr auto cnt = "cnt"_cte;`), `cte<cnt>(aliases...).as(query)` defines it, and `storage.with(cte,
+query)` or `storage.with_recursive(cte, query)` reads the rows of the query, which reads the common table expression
+as a table (`from<cnt>()`, joins). Several go into a `std::tuple`. `column<cnt>(f)` is one of its columns: `f` a
+column alias (`colalias_a` ... `colalias_i`, your own derived from `alias_tag`, `"a"_col` in C++20), a numeric alias
+(`1_colalias`, the first column) or the member pointer the query selected. The columns are named by the aliases of
+`cte<cnt>(...)`, or by the query: `as<colalias_a>(expression)` (`expression >>= colalias_a{}`), the name of a selected
+column, the position of anything else; their C++ types are those the first query selects, so the recursive part of
+`union_all(...)` selects the same types.
+
+```cpp
+using cnt = decltype(1_ctealias);
+std::vector<int> numbers = storage.with_recursive(
+    cte<cnt>(colalias_i{}).as(union_all(select(1),
+                                        select(cast<int>(column<cnt>(colalias_i{}) + 1),
+                                               where(column<cnt>(colalias_i{}) < 10)))),
+    select(column<cnt>(colalias_i{})));
+// WITH RECURSIVE "1"("i") AS (SELECT $1 UNION ALL SELECT CAST("1"."i" + $2 AS integer) FROM "1"
+//     WHERE "1"."i" < $3) SELECT "1"."i" FROM "1"
+```
+
+`storage.prepare(with(...))` and `with_recursive(...)` prepare one; the values of `get<N>` are numbered as the text,
+those of the common table expressions first.
 
 ## Transactions
 
