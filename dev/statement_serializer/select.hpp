@@ -375,8 +375,8 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...), offset(...), distinct_on(...) or a row lock, "
-                          "for_update()");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...), distinct_on(...), "
+                          "window(...) or a row lock, for_update()");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
