@@ -70,15 +70,15 @@ namespace psql_orm {
 
         /**
          *  The C++ type of a selected expression: that of expression_type, and std::optional for a column that an
-         *  outer join can leave NULL.
+         *  outer join can leave NULL. `Ctx`: the common table expressions of the statement, as of expression_type.
          */
-        template<class E, class Joins>
+        template<class E, class Joins, class Ctx = std::tuple<>>
         struct select_field_type {
-            using type = expression_type_t<E>;
+            using type = expression_type_t<E, Ctx>;
         };
 
-        template<class M, class Joins>
-        struct select_field_type<column_pointer_t<M>, Joins> {
+        template<class M, class Joins, class Ctx>
+        struct select_field_type<column_pointer_t<M>, Joins, Ctx> {
             using field_type = member_field_type_t<M>;
             using type = std::conditional_t<!nullable_traits<field_type>::is_nullable &&
                                                 is_nullable_object<member_object_type_t<M>, Joins>::value,
@@ -89,54 +89,54 @@ namespace psql_orm {
         /**
          *  The fields of a row of `select(S, ...)`: one for an expression, one per expression of columns(...).
          */
-        template<class S, class Joins>
+        template<class S, class Joins, class Ctx = std::tuple<>>
         struct select_fields {
-            using type = std::tuple<typename select_field_type<S, Joins>::type>;
+            using type = std::tuple<typename select_field_type<S, Joins, Ctx>::type>;
         };
 
-        template<class ...Es, class Joins>
-        struct select_fields<columns_t<Es...>, Joins> {
-            using type = std::tuple<typename select_field_type<Es, Joins>::type...>;
+        template<class ...Es, class Joins, class Ctx>
+        struct select_fields<columns_t<Es...>, Joins, Ctx> {
+            using type = std::tuple<typename select_field_type<Es, Joins, Ctx>::type...>;
         };
 
         /**
          *  A row as select returns it: the value for an expression, a std::tuple for columns(...), even of one.
          */
-        template<class S, class Joins>
+        template<class S, class Joins, class Ctx = std::tuple<>>
         struct select_row {
-            using type = std::tuple_element_t<0, typename select_fields<S, Joins>::type>;
+            using type = std::tuple_element_t<0, typename select_fields<S, Joins, Ctx>::type>;
         };
 
-        template<class ...Es, class Joins>
-        struct select_row<columns_t<Es...>, Joins> {
-            using type = typename select_fields<columns_t<Es...>, Joins>::type;
+        template<class ...Es, class Joins, class Ctx>
+        struct select_row<columns_t<Es...>, Joins, Ctx> {
+            using type = typename select_fields<columns_t<Es...>, Joins, Ctx>::type;
         };
 
         /**
          *  DISTINCT keeps the rows as they are.
          */
-        template<class S, class Joins>
-        struct select_fields<distinct_t<S>, Joins> : select_fields<S, Joins> {};
+        template<class S, class Joins, class Ctx>
+        struct select_fields<distinct_t<S>, Joins, Ctx> : select_fields<S, Joins, Ctx> {};
 
-        template<class S, class Joins>
-        struct select_row<distinct_t<S>, Joins> : select_row<S, Joins> {};
+        template<class S, class Joins, class Ctx>
+        struct select_row<distinct_t<S>, Joins, Ctx> : select_row<S, Joins, Ctx> {};
 
         /**
          *  The fields of a row of a query: those of the selected expressions of a select, of the first query of a
          *  compound, whose queries select the same C++ types.
          */
-        template<class Q>
+        template<class Q, class Ctx = std::tuple<>>
         struct query_fields;
 
-        template<class S, class ...Args>
-        struct query_fields<select_t<S, Args...>> {
-            using type = typename select_fields<S, joins_of_t<Args...>>::type;
+        template<class S, class ...Args, class Ctx>
+        struct query_fields<select_t<S, Args...>, Ctx> {
+            using type = typename select_fields<S, joins_of_t<Args...>, Ctx>::type;
         };
 
-        template<class Q, class ...Qs>
-        struct query_fields<compound_t<Q, Qs...>> {
-            using type = typename query_fields<Q>::type;
-            static_assert(std::conjunction<std::is_same<type, typename query_fields<Qs>::type>...>::value,
+        template<class Q, class ...Qs, class Ctx>
+        struct query_fields<compound_t<Q, Qs...>, Ctx> {
+            using type = typename query_fields<Q, Ctx>::type;
+            static_assert(std::conjunction<std::is_same<type, typename query_fields<Qs, Ctx>::type>...>::value,
                           "the queries of a compound select select the same C++ types: cast<T>(...) where they "
                           "differ");
         };
@@ -144,26 +144,26 @@ namespace psql_orm {
         /**
          *  A row of a query as storage.select returns it: as select_row, of the first query for a compound.
          */
-        template<class Q>
+        template<class Q, class Ctx = std::tuple<>>
         struct query_row;
 
-        template<class S, class ...Args>
-        struct query_row<select_t<S, Args...>> {
-            using type = typename select_row<S, joins_of_t<Args...>>::type;
+        template<class S, class ...Args, class Ctx>
+        struct query_row<select_t<S, Args...>, Ctx> {
+            using type = typename select_row<S, joins_of_t<Args...>, Ctx>::type;
         };
 
-        template<class Q, class ...Qs>
-        struct query_row<compound_t<Q, Qs...>> {
-            using fields_type = typename query_fields<compound_t<Q, Qs...>>::type;
-            using type = typename query_row<Q>::type;
+        template<class Q, class ...Qs, class Ctx>
+        struct query_row<compound_t<Q, Qs...>, Ctx> {
+            using fields_type = typename query_fields<compound_t<Q, Qs...>, Ctx>::type;
+            using type = typename query_row<Q, Ctx>::type;
         };
 
         /**
          *  A subquery as a value: its only selected expression, std::optional as it is NULL without rows.
          */
-        template<class Q>
+        template<class Q, class Ctx>
         struct subquery_value_type {
-            using fields_type = typename query_fields<Q>::type;
+            using fields_type = typename query_fields<Q, Ctx>::type;
             static_assert(std::tuple_size<fields_type>::value == 1, "a subquery as a value selects one expression");
             using field_type = std::tuple_element_t<0, fields_type>;
             using type = std::conditional_t<nullable_traits<field_type>::is_nullable,
@@ -171,10 +171,10 @@ namespace psql_orm {
                                             std::optional<field_type>>;
         };
 
-        template<class S, class ...Args>
-        struct expression_type<select_t<S, Args...>> : subquery_value_type<select_t<S, Args...>> {};
+        template<class S, class ...Args, class Ctx>
+        struct expression_type<select_t<S, Args...>, Ctx> : subquery_value_type<select_t<S, Args...>, Ctx> {};
 
-        template<class ...Qs>
-        struct expression_type<compound_t<Qs...>> : subquery_value_type<compound_t<Qs...>> {};
+        template<class ...Qs, class Ctx>
+        struct expression_type<compound_t<Qs...>, Ctx> : subquery_value_type<compound_t<Qs...>, Ctx> {};
     }
 }

@@ -5859,6 +5859,7 @@ namespace psql_orm {
 
 #include <cstdint>  //  std::int64_t, std::int32_t
 #include <optional>  //  std::optional
+#include <tuple>  //  std::tuple
 #include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::is_floating_point,
                         //  std::integral_constant, std::conditional_t
 
@@ -6078,56 +6079,57 @@ namespace psql_orm {
 
         /**
          *  The C++ type a select reads an expression as: the type of a column or a constant, `T` of cast<T>, and
-         *  for an aggregate the type the server gives it. Other expressions are read through cast<T>(...).
+         *  for an aggregate the type the server gives it. Other expressions are read through cast<T>(...). `Ctx`:
+         *  the std::tuple of the common table expressions of the statement, which give the types of their columns.
          */
-        template<class E>
+        template<class E, class Ctx = std::tuple<>>
         struct expression_type {
             static_assert(always_false<E>::value,
                           "the type of this expression is not known: select it as cast<T>(expression)");
         };
 
-        template<class M>
-        struct expression_type<column_pointer_t<M>> {
+        template<class M, class Ctx>
+        struct expression_type<column_pointer_t<M>, Ctx> {
             using type = member_field_type_t<M>;
         };
 
-        template<class T>
-        struct expression_type<literal_t<T>> {
+        template<class T, class Ctx>
+        struct expression_type<literal_t<T>, Ctx> {
             using type = T;
         };
 
-        template<class T, class E>
-        struct expression_type<cast_t<T, E>> {
+        template<class T, class E, class Ctx>
+        struct expression_type<cast_t<T, E>, Ctx> {
             using type = T;
         };
 
-        template<class Q>
-        struct expression_type<exists_t<Q>> {
+        template<class Q, class Ctx>
+        struct expression_type<exists_t<Q>, Ctx> {
             using type = bool;
         };
 
         /**
          *  The argument of `count(DISTINCT ...)`, of the type of its expression.
          */
-        template<class E>
-        struct expression_type<distinct_t<E>> : expression_type<E> {};
+        template<class E, class Ctx>
+        struct expression_type<distinct_t<E>, Ctx> : expression_type<E, Ctx> {};
 
-        template<class E>
-        using expression_type_t = typename expression_type<E>::type;
+        template<class E, class Ctx = std::tuple<>>
+        using expression_type_t = typename expression_type<E, Ctx>::type;
 
         /**
          *  The type of the argument of an aggregate without std::optional: aggregates skip NULL.
          */
-        template<class E>
-        using aggregated_type_t = typename nullable_traits<expression_type_t<E>>::value_type;
+        template<class E, class Ctx = std::tuple<>>
+        using aggregated_type_t = typename nullable_traits<expression_type_t<E, Ctx>>::value_type;
 
         template<class T>
         struct is_small_integer
             : std::integral_constant<bool, std::is_integral<T>::value && std::is_signed<T>::value &&
                                                !std::is_same<T, bool>::value && sizeof(T) <= 4> {};
 
-        template<class E, class F>
-        struct expression_type<aggregate_t<count_function, E, F>> {
+        template<class E, class F, class Ctx>
+        struct expression_type<aggregate_t<count_function, E, F>, Ctx> {
             using type = std::int64_t;
         };
 
@@ -6144,9 +6146,9 @@ namespace psql_orm {
          *  sum of smallint and integer is bigint, of bigint and numeric numeric, of real and double precision the
          *  type itself.
          */
-        template<class E, class F>
-        struct expression_type<aggregate_t<sum_function, E, F>> {
-            using value_type = aggregated_type_t<E>;
+        template<class E, class F, class Ctx>
+        struct expression_type<aggregate_t<sum_function, E, F>, Ctx> {
+            using value_type = aggregated_type_t<E, Ctx>;
             static_assert(is_summable<value_type>::value,
                           "sum(...) takes smallint, integer, bigint, numeric, real or double precision");
             using sum_type = std::conditional_t<std::is_same<value_type, std::int64_t>::value, numeric, value_type>;
@@ -6157,23 +6159,23 @@ namespace psql_orm {
         /**
          *  avg of the integers and numeric is numeric, of real and double precision double precision.
          */
-        template<class E, class F>
-        struct expression_type<aggregate_t<avg_function, E, F>> {
-            using value_type = aggregated_type_t<E>;
+        template<class E, class F, class Ctx>
+        struct expression_type<aggregate_t<avg_function, E, F>, Ctx> {
+            using value_type = aggregated_type_t<E, Ctx>;
             static_assert(is_summable<value_type>::value,
                           "avg(...) takes smallint, integer, bigint, numeric, real or double precision");
             using type =
                 std::optional<std::conditional_t<std::is_floating_point<value_type>::value, double, numeric>>;
         };
 
-        template<class E, class F>
-        struct expression_type<aggregate_t<min_function, E, F>> {
-            using type = std::optional<aggregated_type_t<E>>;
+        template<class E, class F, class Ctx>
+        struct expression_type<aggregate_t<min_function, E, F>, Ctx> {
+            using type = std::optional<aggregated_type_t<E, Ctx>>;
         };
 
-        template<class E, class F>
-        struct expression_type<aggregate_t<max_function, E, F>> {
-            using type = std::optional<aggregated_type_t<E>>;
+        template<class E, class F, class Ctx>
+        struct expression_type<aggregate_t<max_function, E, F>, Ctx> {
+            using type = std::optional<aggregated_type_t<E, Ctx>>;
         };
 
         /**
@@ -6181,66 +6183,66 @@ namespace psql_orm {
          *  ranks, integer for ntile, the type of the value as std::optional for those that read a value of
          *  another row.
          */
-        template<class Function, class ...Args>
+        template<class Ctx, class Function, class ...Args>
         struct window_function_type;
 
-        template<>
-        struct window_function_type<row_number_function> {
+        template<class Ctx>
+        struct window_function_type<Ctx, row_number_function> {
             using type = std::int64_t;
         };
 
-        template<>
-        struct window_function_type<rank_function> {
+        template<class Ctx>
+        struct window_function_type<Ctx, rank_function> {
             using type = std::int64_t;
         };
 
-        template<>
-        struct window_function_type<dense_rank_function> {
+        template<class Ctx>
+        struct window_function_type<Ctx, dense_rank_function> {
             using type = std::int64_t;
         };
 
-        template<>
-        struct window_function_type<percent_rank_function> {
+        template<class Ctx>
+        struct window_function_type<Ctx, percent_rank_function> {
             using type = double;
         };
 
-        template<>
-        struct window_function_type<cume_dist_function> {
+        template<class Ctx>
+        struct window_function_type<Ctx, cume_dist_function> {
             using type = double;
         };
 
-        template<class N>
-        struct window_function_type<ntile_function, N> {
+        template<class Ctx, class N>
+        struct window_function_type<Ctx, ntile_function, N> {
             using type = std::int32_t;
         };
 
-        template<class E, class ...Rest>
-        struct window_function_type<lag_function, E, Rest...> {
-            using type = std::optional<typename nullable_traits<expression_type_t<E>>::value_type>;
+        template<class Ctx, class E, class ...Rest>
+        struct window_function_type<Ctx, lag_function, E, Rest...> {
+            using type = std::optional<aggregated_type_t<E, Ctx>>;
         };
 
-        template<class E, class ...Rest>
-        struct window_function_type<lead_function, E, Rest...> : window_function_type<lag_function, E> {};
+        template<class Ctx, class E, class ...Rest>
+        struct window_function_type<Ctx, lead_function, E, Rest...> : window_function_type<Ctx, lag_function, E> {};
 
-        template<class E>
-        struct window_function_type<first_value_function, E> : window_function_type<lag_function, E> {};
+        template<class Ctx, class E>
+        struct window_function_type<Ctx, first_value_function, E> : window_function_type<Ctx, lag_function, E> {};
 
-        template<class E>
-        struct window_function_type<last_value_function, E> : window_function_type<lag_function, E> {};
+        template<class Ctx, class E>
+        struct window_function_type<Ctx, last_value_function, E> : window_function_type<Ctx, lag_function, E> {};
 
-        template<class E, class N>
-        struct window_function_type<nth_value_function, E, N> : window_function_type<lag_function, E> {};
+        template<class Ctx, class E, class N>
+        struct window_function_type<Ctx, nth_value_function, E, N> : window_function_type<Ctx, lag_function, E> {};
 
-        template<class Function, class ...Args, class ...OverArgs>
-        struct expression_type<over_t<window_function_t<Function, Args...>, OverArgs...>>
-            : window_function_type<Function, Args...> {};
+        template<class Ctx, class Function, class ...Args, class ...OverArgs>
+        struct expression_type<over_t<window_function_t<Function, Args...>, OverArgs...>, Ctx>
+            : window_function_type<Ctx, Function, Args...> {};
 
         /**
          *  An aggregate over a window is of the type of the aggregate.
          */
-        template<class Function, class E, class F, class ...OverArgs>
-        struct expression_type<over_t<aggregate_t<Function, E, F>, OverArgs...>>
-            : expression_type<aggregate_t<Function, E, F>> {};
+        template<class Ctx, class Function, class E, class F, class ...OverArgs>
+        struct expression_type<over_t<aggregate_t<Function, E, F>, OverArgs...>, Ctx>
+            : expression_type<aggregate_t<Function, E, F>, Ctx> {};
     }
 }
 
@@ -6539,15 +6541,15 @@ namespace psql_orm {
 
         /**
          *  The C++ type of a selected expression: that of expression_type, and std::optional for a column that an
-         *  outer join can leave NULL.
+         *  outer join can leave NULL. `Ctx`: the common table expressions of the statement, as of expression_type.
          */
-        template<class E, class Joins>
+        template<class E, class Joins, class Ctx = std::tuple<>>
         struct select_field_type {
-            using type = expression_type_t<E>;
+            using type = expression_type_t<E, Ctx>;
         };
 
-        template<class M, class Joins>
-        struct select_field_type<column_pointer_t<M>, Joins> {
+        template<class M, class Joins, class Ctx>
+        struct select_field_type<column_pointer_t<M>, Joins, Ctx> {
             using field_type = member_field_type_t<M>;
             using type = std::conditional_t<!nullable_traits<field_type>::is_nullable &&
                                                 is_nullable_object<member_object_type_t<M>, Joins>::value,
@@ -6558,54 +6560,54 @@ namespace psql_orm {
         /**
          *  The fields of a row of `select(S, ...)`: one for an expression, one per expression of columns(...).
          */
-        template<class S, class Joins>
+        template<class S, class Joins, class Ctx = std::tuple<>>
         struct select_fields {
-            using type = std::tuple<typename select_field_type<S, Joins>::type>;
+            using type = std::tuple<typename select_field_type<S, Joins, Ctx>::type>;
         };
 
-        template<class ...Es, class Joins>
-        struct select_fields<columns_t<Es...>, Joins> {
-            using type = std::tuple<typename select_field_type<Es, Joins>::type...>;
+        template<class ...Es, class Joins, class Ctx>
+        struct select_fields<columns_t<Es...>, Joins, Ctx> {
+            using type = std::tuple<typename select_field_type<Es, Joins, Ctx>::type...>;
         };
 
         /**
          *  A row as select returns it: the value for an expression, a std::tuple for columns(...), even of one.
          */
-        template<class S, class Joins>
+        template<class S, class Joins, class Ctx = std::tuple<>>
         struct select_row {
-            using type = std::tuple_element_t<0, typename select_fields<S, Joins>::type>;
+            using type = std::tuple_element_t<0, typename select_fields<S, Joins, Ctx>::type>;
         };
 
-        template<class ...Es, class Joins>
-        struct select_row<columns_t<Es...>, Joins> {
-            using type = typename select_fields<columns_t<Es...>, Joins>::type;
+        template<class ...Es, class Joins, class Ctx>
+        struct select_row<columns_t<Es...>, Joins, Ctx> {
+            using type = typename select_fields<columns_t<Es...>, Joins, Ctx>::type;
         };
 
         /**
          *  DISTINCT keeps the rows as they are.
          */
-        template<class S, class Joins>
-        struct select_fields<distinct_t<S>, Joins> : select_fields<S, Joins> {};
+        template<class S, class Joins, class Ctx>
+        struct select_fields<distinct_t<S>, Joins, Ctx> : select_fields<S, Joins, Ctx> {};
 
-        template<class S, class Joins>
-        struct select_row<distinct_t<S>, Joins> : select_row<S, Joins> {};
+        template<class S, class Joins, class Ctx>
+        struct select_row<distinct_t<S>, Joins, Ctx> : select_row<S, Joins, Ctx> {};
 
         /**
          *  The fields of a row of a query: those of the selected expressions of a select, of the first query of a
          *  compound, whose queries select the same C++ types.
          */
-        template<class Q>
+        template<class Q, class Ctx = std::tuple<>>
         struct query_fields;
 
-        template<class S, class ...Args>
-        struct query_fields<select_t<S, Args...>> {
-            using type = typename select_fields<S, joins_of_t<Args...>>::type;
+        template<class S, class ...Args, class Ctx>
+        struct query_fields<select_t<S, Args...>, Ctx> {
+            using type = typename select_fields<S, joins_of_t<Args...>, Ctx>::type;
         };
 
-        template<class Q, class ...Qs>
-        struct query_fields<compound_t<Q, Qs...>> {
-            using type = typename query_fields<Q>::type;
-            static_assert(std::conjunction<std::is_same<type, typename query_fields<Qs>::type>...>::value,
+        template<class Q, class ...Qs, class Ctx>
+        struct query_fields<compound_t<Q, Qs...>, Ctx> {
+            using type = typename query_fields<Q, Ctx>::type;
+            static_assert(std::conjunction<std::is_same<type, typename query_fields<Qs, Ctx>::type>...>::value,
                           "the queries of a compound select select the same C++ types: cast<T>(...) where they "
                           "differ");
         };
@@ -6613,26 +6615,26 @@ namespace psql_orm {
         /**
          *  A row of a query as storage.select returns it: as select_row, of the first query for a compound.
          */
-        template<class Q>
+        template<class Q, class Ctx = std::tuple<>>
         struct query_row;
 
-        template<class S, class ...Args>
-        struct query_row<select_t<S, Args...>> {
-            using type = typename select_row<S, joins_of_t<Args...>>::type;
+        template<class S, class ...Args, class Ctx>
+        struct query_row<select_t<S, Args...>, Ctx> {
+            using type = typename select_row<S, joins_of_t<Args...>, Ctx>::type;
         };
 
-        template<class Q, class ...Qs>
-        struct query_row<compound_t<Q, Qs...>> {
-            using fields_type = typename query_fields<compound_t<Q, Qs...>>::type;
-            using type = typename query_row<Q>::type;
+        template<class Q, class ...Qs, class Ctx>
+        struct query_row<compound_t<Q, Qs...>, Ctx> {
+            using fields_type = typename query_fields<compound_t<Q, Qs...>, Ctx>::type;
+            using type = typename query_row<Q, Ctx>::type;
         };
 
         /**
          *  A subquery as a value: its only selected expression, std::optional as it is NULL without rows.
          */
-        template<class Q>
+        template<class Q, class Ctx>
         struct subquery_value_type {
-            using fields_type = typename query_fields<Q>::type;
+            using fields_type = typename query_fields<Q, Ctx>::type;
             static_assert(std::tuple_size<fields_type>::value == 1, "a subquery as a value selects one expression");
             using field_type = std::tuple_element_t<0, fields_type>;
             using type = std::conditional_t<nullable_traits<field_type>::is_nullable,
@@ -6640,11 +6642,11 @@ namespace psql_orm {
                                             std::optional<field_type>>;
         };
 
-        template<class S, class ...Args>
-        struct expression_type<select_t<S, Args...>> : subquery_value_type<select_t<S, Args...>> {};
+        template<class S, class ...Args, class Ctx>
+        struct expression_type<select_t<S, Args...>, Ctx> : subquery_value_type<select_t<S, Args...>, Ctx> {};
 
-        template<class ...Qs>
-        struct expression_type<compound_t<Qs...>> : subquery_value_type<compound_t<Qs...>> {};
+        template<class ...Qs, class Ctx>
+        struct expression_type<compound_t<Qs...>, Ctx> : subquery_value_type<compound_t<Qs...>, Ctx> {};
     }
 }
 
@@ -11677,9 +11679,9 @@ namespace psql_orm {
                 return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
             }
             
-            template<class Selected, class Clauses>
+            template<class Selected, class Clauses, class Ctx = std::tuple<>>
             static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
-                using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>>::type;
+                using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>, Ctx>::type;
                 if constexpr (is_columns<undistinct_t<Selected>>::value) {
                     return row_reader<Fields>::read_all_tuples(queryResult, names);
                 } else {
@@ -11688,16 +11690,17 @@ namespace psql_orm {
             }
             
             /**
-             *  The rows of a select or a compound select, as those of its first query.
+             *  The rows of a select or a compound select, as those of its first query; `Ctx`, the common table
+             *  expressions of with(...) around it.
              */
-            template<class Q>
+            template<class Q, class Ctx = std::tuple<>>
             static auto read_query(const result &queryResult, const std::vector<std::string> &names) {
                 if constexpr (is_compound<Q>::value) {
-                    std::vector<typename query_row<Q>::type> rows =
-                        read_query<std::tuple_element_t<0, typename Q::queries_type>>(queryResult, names);
+                    std::vector<typename query_row<Q, Ctx>::type> rows =
+                        read_query<std::tuple_element_t<0, typename Q::queries_type>, Ctx>(queryResult, names);
                     return rows;
                 } else {
-                    return read_selected<typename Q::selected_type, typename Q::clauses_type>(queryResult, names);
+                    return read_selected<typename Q::selected_type, typename Q::clauses_type, Ctx>(queryResult, names);
                 }
             }
             

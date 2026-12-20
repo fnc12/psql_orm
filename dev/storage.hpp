@@ -1046,9 +1046,9 @@ namespace psql_orm {
                 return only_row(read_rows<typename Table::primary_key_fields_type>(queryResult, names));
             }
             
-            template<class Selected, class Clauses>
+            template<class Selected, class Clauses, class Ctx = std::tuple<>>
             static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
-                using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>>::type;
+                using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>, Ctx>::type;
                 if constexpr (is_columns<undistinct_t<Selected>>::value) {
                     return row_reader<Fields>::read_all_tuples(queryResult, names);
                 } else {
@@ -1057,16 +1057,17 @@ namespace psql_orm {
             }
             
             /**
-             *  The rows of a select or a compound select, as those of its first query.
+             *  The rows of a select or a compound select, as those of its first query; `Ctx`, the common table
+             *  expressions of with(...) around it.
              */
-            template<class Q>
+            template<class Q, class Ctx = std::tuple<>>
             static auto read_query(const result &queryResult, const std::vector<std::string> &names) {
                 if constexpr (is_compound<Q>::value) {
-                    std::vector<typename query_row<Q>::type> rows =
-                        read_query<std::tuple_element_t<0, typename Q::queries_type>>(queryResult, names);
+                    std::vector<typename query_row<Q, Ctx>::type> rows =
+                        read_query<std::tuple_element_t<0, typename Q::queries_type>, Ctx>(queryResult, names);
                     return rows;
                 } else {
-                    return read_selected<typename Q::selected_type, typename Q::clauses_type>(queryResult, names);
+                    return read_selected<typename Q::selected_type, typename Q::clauses_type, Ctx>(queryResult, names);
                 }
             }
             
