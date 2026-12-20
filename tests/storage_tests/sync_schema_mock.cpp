@@ -263,7 +263,7 @@ namespace {
     auto makeIndexedShopStorage() {
         return make_storage("dbname=app",
                             LibpqFake::make(),
-                            make_index("shops_name", &Shop::name).where(c(&Shop::id) > 0),
+                            make_index("shops_name", &Shop::name, where(c(&Shop::id) > 0)),
                             make_table<Shop>("shops",
                                              make_column("id", &Shop::id, primary_key()),
                                              make_column("name", &Shop::name)));

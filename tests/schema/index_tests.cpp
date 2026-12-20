@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 #include "psql_orm.hpp"
 
@@ -15,6 +17,11 @@ namespace {
         std::optional<std::string> name;
         bool active = false;
         int32_t visits = 0;
+    };
+    
+    struct Order {
+        int64_t id = 0;
+        int64_t accountId = 0;
     };
     
     auto makeAccounts() {
@@ -82,18 +89,18 @@ TEST_CASE("make_index: using_, include and where") {
                                           .include(&Account::name, &Account::visits)) ==
                 "CREATE UNIQUE INDEX \"accounts_email\" ON \"accounts\" (\"email\") INCLUDE (\"name\", \"visits\")");
     }
-    SECTION("where: a partial index, its constants as literals") {
-        REQUIRE(createIndexSql(table, make_index("accounts_active_email", &Account::email)
-                                          .where(c(&Account::active) == true && c(&Account::visits) > 10)) ==
+    SECTION("where(...), the last argument: a partial index, its constants as literals") {
+        REQUIRE(createIndexSql(table, make_index("accounts_active_email",
+                                                     &Account::email,
+                                                     where(c(&Account::active) == true && c(&Account::visits) > 10))) ==
                 "CREATE INDEX \"accounts_active_email\" ON \"accounts\" (\"email\") WHERE (\"active\" = TRUE) AND "
                 "(\"visits\" > 10)");
         REQUIRE(createIndexSql(table,
-                               make_index("accounts_named", &Account::email).where(is_not_null(&Account::name))) ==
+                               make_index("accounts_named", &Account::email, where(is_not_null(&Account::name)))) ==
                 "CREATE INDEX \"accounts_named\" ON \"accounts\" (\"email\") WHERE \"name\" IS NOT NULL");
     }
     SECTION("all of them, in the order of CREATE INDEX whatever the order of the calls") {
-        const auto index = make_unique_index("accounts_all", &Account::email)
-                               .where(c(&Account::active) == true)
+        const auto index = make_unique_index("accounts_all", &Account::email, where(c(&Account::active) == true))
                                .include(&Account::name)
                                .using_(index_method::btree);
         REQUIRE(createIndexSql(table, index) ==
@@ -105,4 +112,34 @@ TEST_CASE("make_index: using_, include and where") {
         REQUIRE(createIndexSql(inSchema, make_index("accounts_email", &Account::email)) ==
                 "CREATE INDEX \"accounts_email\" ON \"app\".\"accounts\" (\"email\")");
     }
+}
+
+TEST_CASE("make_index: where(...) as the last argument, as in sqlite_orm") {
+    const auto table = makeAccounts();
+    const auto index = make_index("accounts_visited", &Account::email, &Account::visits, where(c(&Account::visits) > 0));
+    STATIC_REQUIRE(std::tuple_size<decltype(index)::columns_type>::value == 2);
+    REQUIRE(createIndexSql(table, index) ==
+            "CREATE INDEX \"accounts_visited\" ON \"accounts\" (\"email\", \"visits\") WHERE \"visits\" > 0");
+    REQUIRE(createIndexSql(table, make_unique_index<Account>("accounts_lower", lower(&Account::email), where(true))) ==
+            "CREATE UNIQUE INDEX \"accounts_lower\" ON \"accounts\" ((lower(\"email\"))) WHERE TRUE");
+}
+
+TEST_CASE("make_index: every column of an element or of where(...) is of the table of the index") {
+    using internal::is_index_element_of;
+    using internal::operand_t;
+    STATIC_REQUIRE(is_index_element_of<Account, decltype(in(&Account::id, 1, 2))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(in(&Order::id, 1, 2))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(in(&Account::id, &Order::id, 2))>::value);
+    STATIC_REQUIRE(is_index_element_of<Account, decltype(in(&Account::id, std::vector<int64_t>{1, 2}))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(in(&Order::id, std::vector<int64_t>{1, 2}))>::value);
+    STATIC_REQUIRE(is_index_element_of<Account, decltype(c(&Account::visits).between(1, 10))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(c(&Order::id).between(1, 10))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(c(&Account::id).between(&Order::id, 10))>::value);
+    STATIC_REQUIRE(is_index_element_of<Account, decltype(cast<int64_t>(&Account::visits))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(cast<int64_t>(&Order::accountId))>::value);
+    
+    //  the second operand of an expression counts as well as the first
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(c(&Account::id) == c(&Order::accountId))>::value);
+    STATIC_REQUIRE_FALSE(is_index_element_of<Account, decltype(lower(&Account::email) || lower(&Order::id))>::value);
+    STATIC_REQUIRE(is_index_element_of<Account, operand_t<int>>::value);
 }

@@ -250,7 +250,7 @@ auto storage = make_storage("host=localhost dbname=app",
     make_table<User>("users", ...).schema("app"),                  // "app"."users"
     make_index("users_email_lower", lower(&User::email)).using_(index_method::btree),
     make_unique_index("users_email", &User::email).include(&User::name),
-    make_index("users_active", &User::email).where(c(&User::active) == true));
+    make_index("users_active", &User::email, where(c(&User::active) == true)));
 storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."users" (...), then
                         // CREATE INDEX "users_email_lower" ON "app"."users" USING btree ((lower("email"))), ...
 ```
@@ -260,9 +260,9 @@ storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."u
   joined in one select: without aliases the server finds `"users"."id"` ambiguous.
 - `make_index` / `make_unique_index` over columns (`&O::m`, `c(&O::m)`) and expressions, which are written in
   parentheses with their constants as literals, as checks are. The table is that of the columns, or
-  `make_index<User>(...)`. `.where(...)` makes a partial index, `.using_(index_method::gin)` picks the access method
-  (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`), `.include(...)` adds columns stored without being in the key.
-  The index is in the schema of its table.
+  `make_index<User>(...)`. `where(...)` as the last argument makes a partial index, as in sqlite_orm,
+  `.using_(index_method::gin)` picks the access method (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`),
+  `.include(...)` adds columns stored without being in the key. The index is in the schema of its table.
 
 ## sync_schema
 

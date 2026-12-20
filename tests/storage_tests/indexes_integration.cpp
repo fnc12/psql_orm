@@ -38,7 +38,7 @@ namespace {
                             articlesTable(),
                             make_index("idx_articles_title_lower", lower(&Article::title)).using_(index_method::btree),
                             make_unique_index("idx_articles_slug", &Article::slug).include(&Article::title),
-                            make_index("idx_articles_popular", &Article::views).where(c(&Article::published) == true),
+                            make_index("idx_articles_popular", &Article::views, where(c(&Article::published) == true)),
                             make_index("idx_articles_body", &Article::body).using_(index_method::hash),
                             make_index("idx_articles_views", &Article::views).using_(index_method::brin));
     }
@@ -50,8 +50,9 @@ namespace {
             articlesTable(),
             make_index("idx_articles_title_lower", lower(&Article::title)).using_(index_method::btree),
             make_unique_index("idx_articles_slug", &Article::slug).include(&Article::title, &Article::views),
-            make_index("idx_articles_popular", &Article::views)
-                .where(c(&Article::published) == true && c(&Article::views) > 100),
+            make_index("idx_articles_popular",
+                       &Article::views,
+                       where(c(&Article::published) == true && c(&Article::views) > 100)),
             make_index("idx_articles_body", &Article::body),
             make_index("idx_articles_views", &Article::views).using_(index_method::brin));
     }

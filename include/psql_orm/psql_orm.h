@@ -4704,13 +4704,46 @@ namespace psql_orm {
 
 // #include "schema/index.hpp"
 
+#include <cstddef>  //  std::size_t
 #include <optional>  //  std::optional
 #include <string>  //  std::string
-#include <tuple>  //  std::tuple, std::make_tuple
+#include <tuple>  //  std::tuple, std::make_tuple, std::tuple_element_t, std::get
 #include <type_traits>  //  std::conditional_t, std::enable_if_t, std::is_void, std::is_member_object_pointer,
-                        //  std::is_same, std::false_type, std::true_type, std::conjunction
+                        //  std::is_same, std::false_type, std::true_type, std::conjunction, std::disjunction
+#include <utility>  //  std::move, std::index_sequence, std::make_index_sequence
+
+
+// #include "expressions/cast.hpp"
+
 #include <utility>  //  std::move
 
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
+         */
+        template<class T, class E>
+        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
+            using type = T;
+            using expression_type = E;
+
+            explicit cast_t(E expression) : expression(std::move(expression)) {}
+
+            E expression;
+        };
+    }
+
+    /**
+     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
+     *  it can be NULL. The SQL type is that of `T` without std::optional.
+     */
+    template<class T, class E>
+    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
+        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
+    }
+}
 
 // #include "expressions/functions.hpp"
 
@@ -5088,6 +5121,228 @@ namespace psql_orm {
     }
 }
 
+// #include "statements/conditions.hpp"
+
+#include <cstdint>  //  std::int64_t
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `WHERE condition`.
+         */
+        template<class E>
+        struct where_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        /**
+         *  `ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST]`; an empty direction or nulls order is left
+         *  to the server: ascending, NULL after every value when ascending and before when descending.
+         */
+        template<class E>
+        struct order_by_t {
+            using expression_type = E;
+
+            explicit order_by_t(E expression) : expression(std::move(expression)) {}
+
+            order_by_t asc() const {
+                order_by_t result = *this;
+                result.direction = "ASC";
+                return result;
+            }
+
+            order_by_t desc() const {
+                order_by_t result = *this;
+                result.direction = "DESC";
+                return result;
+            }
+
+            order_by_t nulls_first() const {
+                order_by_t result = *this;
+                result.nulls = "NULLS FIRST";
+                return result;
+            }
+
+            order_by_t nulls_last() const {
+                order_by_t result = *this;
+                result.nulls = "NULLS LAST";
+                return result;
+            }
+
+            E expression;
+            std::string_view direction;
+            std::string_view nulls;
+        };
+
+        template<class T>
+        struct is_order_by : std::false_type {};
+
+        template<class E>
+        struct is_order_by<order_by_t<E>> : std::true_type {};
+
+        /**
+         *  `ORDER BY a, b DESC`: the terms in the order they are written.
+         */
+        template<class ...Os>
+        struct multi_order_by_t {
+            using terms_type = std::tuple<Os...>;
+
+            terms_type terms;
+        };
+
+        struct offset_t {
+            std::int64_t count;
+        };
+
+        /**
+         *  `LIMIT $n`: the number is a parameter, as every value of a query (D7).
+         */
+        struct limit_t {
+            std::int64_t count;
+        };
+
+        /**
+         *  `LIMIT $n OFFSET $m` of limit(count, offset(n)): a type of its own, so that only it takes the place of
+         *  offset(...).
+         */
+        struct limit_offset_t {
+            std::int64_t count;
+            std::int64_t offset;
+        };
+
+        /**
+         *  What a condition of get_all, remove_all and update_all is; each clause is taken once.
+         */
+        template<class T>
+        struct condition_traits {
+            static constexpr bool is_condition = false;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+        };
+
+        struct condition_traits_base {
+            static constexpr bool is_condition = true;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+        };
+
+        template<class E>
+        struct condition_traits<where_t<E>> : condition_traits_base {
+            static constexpr int wheres = 1;
+        };
+
+        template<class E>
+        struct condition_traits<order_by_t<E>> : condition_traits_base {
+            static constexpr int orders = 1;
+        };
+
+        template<class ...Os>
+        struct condition_traits<multi_order_by_t<Os...>> : condition_traits_base {
+            static constexpr int orders = 1;
+        };
+
+        template<>
+        struct condition_traits<limit_t> : condition_traits_base {
+            static constexpr int limits = 1;
+        };
+
+        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
+        template<>
+        struct condition_traits<limit_offset_t> : condition_traits_base {
+            static constexpr int limits = 1;
+            static constexpr int offsets = 1;
+        };
+
+        template<>
+        struct condition_traits<offset_t> : condition_traits_base {
+            static constexpr int offsets = 1;
+        };
+
+        /**
+         *  The sums of condition_traits over the arguments (recursion, not a fold: Visual Studio 2017 takes no
+         *  fold expression in the initializer of a static member).
+         */
+        template<class ...Cs>
+        struct conditions_check {
+            static constexpr bool all_conditions = true;
+            static constexpr int wheres = 0;
+            static constexpr int orders = 0;
+            static constexpr int limits = 0;
+            static constexpr int offsets = 0;
+            static constexpr bool where_only = true;
+        };
+
+        template<class C, class ...Cs>
+        struct conditions_check<C, Cs...> {
+            using rest = conditions_check<Cs...>;
+            using traits = condition_traits<C>;
+
+            static constexpr bool all_conditions = traits::is_condition && rest::all_conditions;
+            static constexpr int wheres = traits::wheres + rest::wheres;
+            static constexpr int orders = traits::orders + rest::orders;
+            static constexpr int limits = traits::limits + rest::limits;
+            static constexpr int offsets = traits::offsets + rest::offsets;
+            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
+        };
+    }
+
+    /**
+     *  The condition of a query: `where(c(&User::age) >= 18 && c(&User::email).ilike("%@example.com"))`.
+     */
+    template<class E>
+    internal::where_t<internal::operand_t<E>> where(E expression) {
+        return {internal::make_operand(std::move(expression))};
+    }
+
+    /**
+     *  `order_by(&User::name)`, `order_by(c(&User::visits) * 2).desc().nulls_last()`.
+     */
+    template<class E>
+    internal::order_by_t<internal::operand_t<E>> order_by(E expression) {
+        return internal::order_by_t<internal::operand_t<E>>(internal::make_operand(std::move(expression)));
+    }
+
+    /**
+     *  Several terms of ORDER BY: `multi_order_by(order_by(&User::name), order_by(&User::id).desc())`.
+     */
+    template<class O, class ...Os>
+    internal::multi_order_by_t<O, Os...> multi_order_by(O term, Os ...terms) {
+        static_assert(std::conjunction<internal::is_order_by<O>, internal::is_order_by<Os>...>::value,
+                      "multi_order_by(...) takes order_by(...) terms");
+        return {{std::move(term), std::move(terms)...}};
+    }
+
+    /**
+     *  `OFFSET $n`: rows skipped before the first returned one; alone or in limit(count, offset(n)).
+     */
+    inline internal::offset_t offset(std::int64_t count) {
+        return {count};
+    }
+
+    /**
+     *  `LIMIT $n`: at most this many rows; `limit(20, offset(40))` is the third page of twenty.
+     */
+    inline internal::limit_t limit(std::int64_t count) {
+        return {count};
+    }
+
+    inline internal::limit_offset_t limit(std::int64_t count, internal::offset_t skipped) {
+        return {count, skipped.count};
+    }
+}
+
 namespace psql_orm {
 
     /**
@@ -5165,17 +5420,67 @@ namespace psql_orm {
         template<class... Args>
         struct index_object_type<function_call_t<Args...>> : first_index_object_type<Args...> {};
 
-        /**
-         *  An element of an index names columns of `O` only: a column of `O` or an expression over them.
-         */
-        template<class O, class E>
-        struct is_index_element_of
-            : std::conditional_t<std::is_void<typename index_object_type<E>::type>::value ||
-                                     std::is_same<typename index_object_type<E>::type, O>::value,
-                                 std::true_type,
-                                 std::false_type> {};
+        template<class E, class... Vs>
+        struct index_object_type<in_t<E, Vs...>> : first_index_object_type<E, Vs...> {};
 
-        //  the condition of an index without .where(...)
+        template<class E, class T>
+        struct index_object_type<in_values_t<E, T>> : index_object_type<E> {};
+
+        template<class E, class Low, class High>
+        struct index_object_type<between_t<E, Low, High>> : first_index_object_type<E, Low, High> {};
+
+        template<class T, class E>
+        struct index_object_type<cast_t<T, E>> : index_object_type<E> {};
+
+        /**
+         *  An element of an index names columns of `O` only: a column of `O` or an expression whose every column
+         *  is of `O`. A constant names none.
+         */
+        template<class O, class E, class SFINAE = void>
+        struct is_index_element_of : std::true_type {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, M, std::enable_if_t<std::is_member_object_pointer<M>::value>>
+            : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, column_pointer_t<M>> : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class L, class R>
+        struct is_index_element_of<O, binary_operator_t<L, R>>
+            : std::conjunction<is_index_element_of<O, L>, is_index_element_of<O, R>> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, prefix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, postfix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class... Args>
+        struct is_index_element_of<O, function_call_t<Args...>> : std::conjunction<is_index_element_of<O, Args>...> {};
+
+        template<class O, class E, class... Vs>
+        struct is_index_element_of<O, in_t<E, Vs...>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Vs>...> {};
+
+        template<class O, class E, class T>
+        struct is_index_element_of<O, in_values_t<E, T>> : is_index_element_of<O, E> {};
+
+        template<class O, class E, class Low, class High>
+        struct is_index_element_of<O, between_t<E, Low, High>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Low>, is_index_element_of<O, High>> {
+        };
+
+        template<class O, class T, class E>
+        struct is_index_element_of<O, cast_t<T, E>> : is_index_element_of<O, E> {};
+
+        template<class T>
+        struct is_where : std::false_type {};
+
+        template<class E>
+        struct is_where<where_t<E>> : std::true_type {};
+
+        //  the condition of an index without where(...)
         struct no_index_condition_t {};
 
         struct index_base {
@@ -5188,7 +5493,8 @@ namespace psql_orm {
 
         /**
          *  An index of the table of `O` (D5): the key `Columns` (member pointers and expressions), the columns of
-         *  `.include(...)` and the condition of `.where(...)`. Each method returns the index with what it adds.
+         *  `.include(...)` and the condition of the argument where(...). Each method returns the index with what it
+         *  adds.
          */
         template<class O, class Columns, class Included, class Condition>
         struct index_t : index_base {
@@ -5204,18 +5510,6 @@ namespace psql_orm {
             index_t(index_base base, Columns columns, Included included, Condition condition) :
             index_base(std::move(base)), columns(std::move(columns)), included(std::move(included)),
             condition(std::move(condition)) {}
-
-            /**
-             *  A partial index: `WHERE condition`, over columns of the table of the index. Its constants are
-             *  written into `CREATE INDEX` as literals (D7).
-             */
-            template<class E>
-            index_t<O, Columns, Included, E> where(E condition) const {
-                static_assert(std::is_same<Condition, no_index_condition_t>::value,
-                              "one where(...) of an index: join the conditions with && or ||");
-                static_assert(is_index_element_of<O, E>::value, "where(...) of an index names columns of its table");
-                return {*this, this->columns, this->included, std::move(condition)};
-            }
 
             /**
              *  `USING method`: index_method::gin, index_method::gist and the others; btree without it.
@@ -5247,18 +5541,48 @@ namespace psql_orm {
         template<class O, class Columns, class Included, class Condition>
         struct is_index<index_t<O, Columns, Included, Condition>> : std::true_type {};
 
-        template<class O, class... Cs>
-        index_t<O, std::tuple<Cs...>, std::tuple<>, no_index_condition_t>
-        make_index_of(std::string name, bool unique, Cs... columns) {
-            static_assert(sizeof...(Cs) > 0, "an index takes columns or expressions");
+        template<class O, class Arguments, std::size_t... Is, class Condition>
+        index_t<O, std::tuple<std::tuple_element_t<Is, Arguments>...>, std::tuple<>, Condition>
+        make_index_from(std::string name,
+                        bool unique,
+                        Arguments &arguments,
+                        std::index_sequence<Is...>,
+                        Condition condition) {
+            static_assert(sizeof...(Is) > 0, "an index takes columns or expressions");
+            static_assert(!std::disjunction<is_where<std::tuple_element_t<Is, Arguments>>...>::value,
+                          "one where(...) of an index, its last argument: join the conditions with && or ||");
             static_assert(!std::is_void<O>::value,
                           "the table of the index is not known: make_index<User>(name, ...) or name a column");
-            static_assert(std::conjunction<is_index_element_of<O, Cs>...>::value,
+            static_assert(std::conjunction<is_index_element_of<O, std::tuple_element_t<Is, Arguments>>...>::value,
                           "the columns and expressions of an index name columns of one table");
+            static_assert(is_index_element_of<O, Condition>::value, "where(...) of an index names columns of its table");
             return {index_base{std::move(name), unique, std::nullopt},
-                    std::make_tuple(std::move(columns)...),
+                    std::make_tuple(std::move(std::get<Is>(arguments))...),
                     std::tuple<>(),
-                    no_index_condition_t{}};
+                    std::move(condition)};
+        }
+
+        /**
+         *  The index of the arguments of make_index: columns and expressions, then where(...) for a partial index.
+         */
+        template<class O, class... Args>
+        auto make_index_of(std::string name, bool unique, Args... args) {
+            constexpr std::size_t count = sizeof...(Args);
+            std::tuple<Args...> arguments(std::move(args)...);
+            using last_type = std::tuple_element_t<count - 1, std::tuple<Args...>>;
+            if constexpr (is_where<last_type>::value) {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count - 1>{},
+                                          std::move(std::get<count - 1>(arguments).expression));
+            } else {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count>{},
+                                          no_index_condition_t{});
+            }
         }
     }
 
@@ -5267,9 +5591,10 @@ namespace psql_orm {
      *
      *      make_index("users_email", &User::email)
      *      make_index("users_email_lower", lower(&User::email)).using_(index_method::btree)
-     *      make_index("users_active_email", &User::email).where(c(&User::active) == true).include(&User::name)
+     *      make_index("users_active_email", &User::email, where(c(&User::active) == true)).include(&User::name)
      *
-     *  The table is that of the columns, or `make_index<User>(...)`.
+     *  The table is that of the columns, or `make_index<User>(...)`. A partial index takes where(...) as its last
+     *  argument, as in sqlite_orm; its constants are written into `CREATE INDEX` as literals (D7).
      */
     template<class O, class C, class... Cs>
     auto make_index(std::string name, C column, Cs... columns) {
@@ -5499,228 +5824,6 @@ namespace psql_orm {
     template<class M, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
     internal::excluded_t<M> excluded(M memberPointer) {
         return internal::excluded_t<M>(memberPointer);
-    }
-}
-
-// #include "statements/conditions.hpp"
-
-#include <cstdint>  //  std::int64_t
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `WHERE condition`.
-         */
-        template<class E>
-        struct where_t {
-            using expression_type = E;
-
-            E expression;
-        };
-
-        /**
-         *  `ORDER BY expression [ASC | DESC] [NULLS FIRST | NULLS LAST]`; an empty direction or nulls order is left
-         *  to the server: ascending, NULL after every value when ascending and before when descending.
-         */
-        template<class E>
-        struct order_by_t {
-            using expression_type = E;
-
-            explicit order_by_t(E expression) : expression(std::move(expression)) {}
-
-            order_by_t asc() const {
-                order_by_t result = *this;
-                result.direction = "ASC";
-                return result;
-            }
-
-            order_by_t desc() const {
-                order_by_t result = *this;
-                result.direction = "DESC";
-                return result;
-            }
-
-            order_by_t nulls_first() const {
-                order_by_t result = *this;
-                result.nulls = "NULLS FIRST";
-                return result;
-            }
-
-            order_by_t nulls_last() const {
-                order_by_t result = *this;
-                result.nulls = "NULLS LAST";
-                return result;
-            }
-
-            E expression;
-            std::string_view direction;
-            std::string_view nulls;
-        };
-
-        template<class T>
-        struct is_order_by : std::false_type {};
-
-        template<class E>
-        struct is_order_by<order_by_t<E>> : std::true_type {};
-
-        /**
-         *  `ORDER BY a, b DESC`: the terms in the order they are written.
-         */
-        template<class ...Os>
-        struct multi_order_by_t {
-            using terms_type = std::tuple<Os...>;
-
-            terms_type terms;
-        };
-
-        struct offset_t {
-            std::int64_t count;
-        };
-
-        /**
-         *  `LIMIT $n`: the number is a parameter, as every value of a query (D7).
-         */
-        struct limit_t {
-            std::int64_t count;
-        };
-
-        /**
-         *  `LIMIT $n OFFSET $m` of limit(count, offset(n)): a type of its own, so that only it takes the place of
-         *  offset(...).
-         */
-        struct limit_offset_t {
-            std::int64_t count;
-            std::int64_t offset;
-        };
-
-        /**
-         *  What a condition of get_all, remove_all and update_all is; each clause is taken once.
-         */
-        template<class T>
-        struct condition_traits {
-            static constexpr bool is_condition = false;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-        };
-
-        struct condition_traits_base {
-            static constexpr bool is_condition = true;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-        };
-
-        template<class E>
-        struct condition_traits<where_t<E>> : condition_traits_base {
-            static constexpr int wheres = 1;
-        };
-
-        template<class E>
-        struct condition_traits<order_by_t<E>> : condition_traits_base {
-            static constexpr int orders = 1;
-        };
-
-        template<class ...Os>
-        struct condition_traits<multi_order_by_t<Os...>> : condition_traits_base {
-            static constexpr int orders = 1;
-        };
-
-        template<>
-        struct condition_traits<limit_t> : condition_traits_base {
-            static constexpr int limits = 1;
-        };
-
-        //  limit(n, offset(m)) counts as an offset too: it can't be given offset(...) again
-        template<>
-        struct condition_traits<limit_offset_t> : condition_traits_base {
-            static constexpr int limits = 1;
-            static constexpr int offsets = 1;
-        };
-
-        template<>
-        struct condition_traits<offset_t> : condition_traits_base {
-            static constexpr int offsets = 1;
-        };
-
-        /**
-         *  The sums of condition_traits over the arguments (recursion, not a fold: Visual Studio 2017 takes no
-         *  fold expression in the initializer of a static member).
-         */
-        template<class ...Cs>
-        struct conditions_check {
-            static constexpr bool all_conditions = true;
-            static constexpr int wheres = 0;
-            static constexpr int orders = 0;
-            static constexpr int limits = 0;
-            static constexpr int offsets = 0;
-            static constexpr bool where_only = true;
-        };
-
-        template<class C, class ...Cs>
-        struct conditions_check<C, Cs...> {
-            using rest = conditions_check<Cs...>;
-            using traits = condition_traits<C>;
-
-            static constexpr bool all_conditions = traits::is_condition && rest::all_conditions;
-            static constexpr int wheres = traits::wheres + rest::wheres;
-            static constexpr int orders = traits::orders + rest::orders;
-            static constexpr int limits = traits::limits + rest::limits;
-            static constexpr int offsets = traits::offsets + rest::offsets;
-            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
-        };
-    }
-
-    /**
-     *  The condition of a query: `where(c(&User::age) >= 18 && c(&User::email).ilike("%@example.com"))`.
-     */
-    template<class E>
-    internal::where_t<internal::operand_t<E>> where(E expression) {
-        return {internal::make_operand(std::move(expression))};
-    }
-
-    /**
-     *  `order_by(&User::name)`, `order_by(c(&User::visits) * 2).desc().nulls_last()`.
-     */
-    template<class E>
-    internal::order_by_t<internal::operand_t<E>> order_by(E expression) {
-        return internal::order_by_t<internal::operand_t<E>>(internal::make_operand(std::move(expression)));
-    }
-
-    /**
-     *  Several terms of ORDER BY: `multi_order_by(order_by(&User::name), order_by(&User::id).desc())`.
-     */
-    template<class O, class ...Os>
-    internal::multi_order_by_t<O, Os...> multi_order_by(O term, Os ...terms) {
-        static_assert(std::conjunction<internal::is_order_by<O>, internal::is_order_by<Os>...>::value,
-                      "multi_order_by(...) takes order_by(...) terms");
-        return {{std::move(term), std::move(terms)...}};
-    }
-
-    /**
-     *  `OFFSET $n`: rows skipped before the first returned one; alone or in limit(count, offset(n)).
-     */
-    inline internal::offset_t offset(std::int64_t count) {
-        return {count};
-    }
-
-    /**
-     *  `LIMIT $n`: at most this many rows; `limit(20, offset(40))` is the third page of twenty.
-     */
-    inline internal::limit_t limit(std::int64_t count) {
-        return {count};
-    }
-
-    inline internal::limit_offset_t limit(std::int64_t count, internal::offset_t skipped) {
-        return {count, skipped.count};
     }
 }
 
@@ -6145,38 +6248,6 @@ namespace psql_orm {
     internal::aggregate_t<internal::max_function, internal::operand_t<E>> max(E expression) {
         return internal::aggregate_t<internal::max_function, internal::operand_t<E>>(
             internal::make_operand(std::move(expression)));
-    }
-}
-
-// #include "expressions/cast.hpp"
-
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
-         */
-        template<class T, class E>
-        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
-            using type = T;
-            using expression_type = E;
-
-            explicit cast_t(E expression) : expression(std::move(expression)) {}
-
-            E expression;
-        };
-    }
-
-    /**
-     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
-     *  it can be NULL. The SQL type is that of `T` without std::optional.
-     */
-    template<class T, class E>
-    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
-        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
     }
 }
 

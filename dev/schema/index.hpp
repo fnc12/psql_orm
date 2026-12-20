@@ -1,16 +1,19 @@
 #pragma once
 
+#include <cstddef>  //  std::size_t
 #include <optional>  //  std::optional
 #include <string>  //  std::string
-#include <tuple>  //  std::tuple, std::make_tuple
+#include <tuple>  //  std::tuple, std::make_tuple, std::tuple_element_t, std::get
 #include <type_traits>  //  std::conditional_t, std::enable_if_t, std::is_void, std::is_member_object_pointer,
-                        //  std::is_same, std::false_type, std::true_type, std::conjunction
-#include <utility>  //  std::move
+                        //  std::is_same, std::false_type, std::true_type, std::conjunction, std::disjunction
+#include <utility>  //  std::move, std::index_sequence, std::make_index_sequence
 
 #include "../column_traits.hpp"
+#include "../expressions/cast.hpp"
 #include "../expressions/expression.hpp"
 #include "../expressions/functions.hpp"
 #include "../expressions/operators.hpp"
+#include "../statements/conditions.hpp"
 
 namespace psql_orm {
 
@@ -89,17 +92,67 @@ namespace psql_orm {
         template<class... Args>
         struct index_object_type<function_call_t<Args...>> : first_index_object_type<Args...> {};
 
-        /**
-         *  An element of an index names columns of `O` only: a column of `O` or an expression over them.
-         */
-        template<class O, class E>
-        struct is_index_element_of
-            : std::conditional_t<std::is_void<typename index_object_type<E>::type>::value ||
-                                     std::is_same<typename index_object_type<E>::type, O>::value,
-                                 std::true_type,
-                                 std::false_type> {};
+        template<class E, class... Vs>
+        struct index_object_type<in_t<E, Vs...>> : first_index_object_type<E, Vs...> {};
 
-        //  the condition of an index without .where(...)
+        template<class E, class T>
+        struct index_object_type<in_values_t<E, T>> : index_object_type<E> {};
+
+        template<class E, class Low, class High>
+        struct index_object_type<between_t<E, Low, High>> : first_index_object_type<E, Low, High> {};
+
+        template<class T, class E>
+        struct index_object_type<cast_t<T, E>> : index_object_type<E> {};
+
+        /**
+         *  An element of an index names columns of `O` only: a column of `O` or an expression whose every column
+         *  is of `O`. A constant names none.
+         */
+        template<class O, class E, class SFINAE = void>
+        struct is_index_element_of : std::true_type {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, M, std::enable_if_t<std::is_member_object_pointer<M>::value>>
+            : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, column_pointer_t<M>> : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class L, class R>
+        struct is_index_element_of<O, binary_operator_t<L, R>>
+            : std::conjunction<is_index_element_of<O, L>, is_index_element_of<O, R>> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, prefix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, postfix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class... Args>
+        struct is_index_element_of<O, function_call_t<Args...>> : std::conjunction<is_index_element_of<O, Args>...> {};
+
+        template<class O, class E, class... Vs>
+        struct is_index_element_of<O, in_t<E, Vs...>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Vs>...> {};
+
+        template<class O, class E, class T>
+        struct is_index_element_of<O, in_values_t<E, T>> : is_index_element_of<O, E> {};
+
+        template<class O, class E, class Low, class High>
+        struct is_index_element_of<O, between_t<E, Low, High>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Low>, is_index_element_of<O, High>> {
+        };
+
+        template<class O, class T, class E>
+        struct is_index_element_of<O, cast_t<T, E>> : is_index_element_of<O, E> {};
+
+        template<class T>
+        struct is_where : std::false_type {};
+
+        template<class E>
+        struct is_where<where_t<E>> : std::true_type {};
+
+        //  the condition of an index without where(...)
         struct no_index_condition_t {};
 
         struct index_base {
@@ -112,7 +165,8 @@ namespace psql_orm {
 
         /**
          *  An index of the table of `O` (D5): the key `Columns` (member pointers and expressions), the columns of
-         *  `.include(...)` and the condition of `.where(...)`. Each method returns the index with what it adds.
+         *  `.include(...)` and the condition of the argument where(...). Each method returns the index with what it
+         *  adds.
          */
         template<class O, class Columns, class Included, class Condition>
         struct index_t : index_base {
@@ -128,18 +182,6 @@ namespace psql_orm {
             index_t(index_base base, Columns columns, Included included, Condition condition) :
             index_base(std::move(base)), columns(std::move(columns)), included(std::move(included)),
             condition(std::move(condition)) {}
-
-            /**
-             *  A partial index: `WHERE condition`, over columns of the table of the index. Its constants are
-             *  written into `CREATE INDEX` as literals (D7).
-             */
-            template<class E>
-            index_t<O, Columns, Included, E> where(E condition) const {
-                static_assert(std::is_same<Condition, no_index_condition_t>::value,
-                              "one where(...) of an index: join the conditions with && or ||");
-                static_assert(is_index_element_of<O, E>::value, "where(...) of an index names columns of its table");
-                return {*this, this->columns, this->included, std::move(condition)};
-            }
 
             /**
              *  `USING method`: index_method::gin, index_method::gist and the others; btree without it.
@@ -171,18 +213,48 @@ namespace psql_orm {
         template<class O, class Columns, class Included, class Condition>
         struct is_index<index_t<O, Columns, Included, Condition>> : std::true_type {};
 
-        template<class O, class... Cs>
-        index_t<O, std::tuple<Cs...>, std::tuple<>, no_index_condition_t>
-        make_index_of(std::string name, bool unique, Cs... columns) {
-            static_assert(sizeof...(Cs) > 0, "an index takes columns or expressions");
+        template<class O, class Arguments, std::size_t... Is, class Condition>
+        index_t<O, std::tuple<std::tuple_element_t<Is, Arguments>...>, std::tuple<>, Condition>
+        make_index_from(std::string name,
+                        bool unique,
+                        Arguments &arguments,
+                        std::index_sequence<Is...>,
+                        Condition condition) {
+            static_assert(sizeof...(Is) > 0, "an index takes columns or expressions");
+            static_assert(!std::disjunction<is_where<std::tuple_element_t<Is, Arguments>>...>::value,
+                          "one where(...) of an index, its last argument: join the conditions with && or ||");
             static_assert(!std::is_void<O>::value,
                           "the table of the index is not known: make_index<User>(name, ...) or name a column");
-            static_assert(std::conjunction<is_index_element_of<O, Cs>...>::value,
+            static_assert(std::conjunction<is_index_element_of<O, std::tuple_element_t<Is, Arguments>>...>::value,
                           "the columns and expressions of an index name columns of one table");
+            static_assert(is_index_element_of<O, Condition>::value, "where(...) of an index names columns of its table");
             return {index_base{std::move(name), unique, std::nullopt},
-                    std::make_tuple(std::move(columns)...),
+                    std::make_tuple(std::move(std::get<Is>(arguments))...),
                     std::tuple<>(),
-                    no_index_condition_t{}};
+                    std::move(condition)};
+        }
+
+        /**
+         *  The index of the arguments of make_index: columns and expressions, then where(...) for a partial index.
+         */
+        template<class O, class... Args>
+        auto make_index_of(std::string name, bool unique, Args... args) {
+            constexpr std::size_t count = sizeof...(Args);
+            std::tuple<Args...> arguments(std::move(args)...);
+            using last_type = std::tuple_element_t<count - 1, std::tuple<Args...>>;
+            if constexpr (is_where<last_type>::value) {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count - 1>{},
+                                          std::move(std::get<count - 1>(arguments).expression));
+            } else {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count>{},
+                                          no_index_condition_t{});
+            }
         }
     }
 
@@ -191,9 +263,10 @@ namespace psql_orm {
      *
      *      make_index("users_email", &User::email)
      *      make_index("users_email_lower", lower(&User::email)).using_(index_method::btree)
-     *      make_index("users_active_email", &User::email).where(c(&User::active) == true).include(&User::name)
+     *      make_index("users_active_email", &User::email, where(c(&User::active) == true)).include(&User::name)
      *
-     *  The table is that of the columns, or `make_index<User>(...)`.
+     *  The table is that of the columns, or `make_index<User>(...)`. A partial index takes where(...) as its last
+     *  argument, as in sqlite_orm; its constants are written into `CREATE INDEX` as literals (D7).
      */
     template<class O, class C, class... Cs>
     auto make_index(std::string name, C column, Cs... columns) {
