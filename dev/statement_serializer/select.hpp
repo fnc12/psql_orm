@@ -22,6 +22,7 @@
 #include "conditions.hpp"
 #include "query_expression.hpp"
 #include "quote_identifier.hpp"
+#include "table_name.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -33,8 +34,8 @@ namespace psql_orm {
         }
 
         /**
-         *  The tables whose columns an expression or a clause names, in the order they appear: the FROM of a
-         *  select without from<T>().
+         *  The tables whose columns an expression or a clause names, quoted as quote_table_name quotes them, in the
+         *  order they appear: the FROM of a select without from<T>().
          */
         template<class E>
         struct column_tables {
@@ -59,7 +60,7 @@ namespace psql_orm {
         struct column_tables<column_pointer_t<M>> {
             template<class Tables>
             static void collect(const Tables &tables, const column_pointer_t<M> &, std::vector<std::string> &names) {
-                add_name(names, find_table_by_object<member_object_type_t<M>>(tables).name);
+                add_name(names, quote_table_name(find_table_by_object<member_object_type_t<M>>(tables)));
             }
         };
 
@@ -268,7 +269,7 @@ namespace psql_orm {
         template<class Tables, join_kind Kind, class O, class C>
         std::string serialize_join(const Tables &tables, const join_t<Kind, O, C> &join, parameters &values) {
             auto &table = find_table_by_object<O>(tables);
-            std::string result = std::string(join_keyword(Kind)) + quote_identifier(table.name);
+            std::string result = std::string(join_keyword(Kind)) + quote_table_name(table);
             if constexpr (is_using<C>::value) {
                 result += " USING (";
                 bool first = true;
@@ -330,7 +331,7 @@ namespace psql_orm {
                     using C = std::decay_t<decltype(clause)>;
                     if constexpr (select_clause_traits<C>::froms > 0) {
                         iterate_tuple(typename C::objects_type{}, [&tables, &fromNames](auto object) {
-                            add_name(fromNames, find_table_by_object<decltype(object)>(tables).name);
+                            add_name(fromNames, quote_table_name(find_table_by_object<decltype(object)>(tables)));
                         });
                     }
                 });
@@ -339,7 +340,7 @@ namespace psql_orm {
                 iterate_tuple(clauses, [&tables, &joinedNames](auto &clause) {
                     using C = std::decay_t<decltype(clause)>;
                     if constexpr (is_join<C>::value) {
-                        joinedNames.push_back(find_table_by_object<typename C::object_type>(tables).name);
+                        joinedNames.push_back(quote_table_name(find_table_by_object<typename C::object_type>(tables)));
                     }
                 });
                 std::vector<std::string> columnNames;
@@ -354,7 +355,7 @@ namespace psql_orm {
                 }
                 if (fromNames.empty() && check::joins > 0) {
                     throw std::system_error(make_error_code(orm_error_code::join_without_from),
-                                            "JOIN \"" + joinedNames.front() + "\"");
+                                            "JOIN " + joinedNames.front());
                 }
             }
             if (!fromNames.empty()) {
@@ -365,7 +366,7 @@ namespace psql_orm {
                         statement.sql += " CROSS JOIN ";
                     }
                     first = false;
-                    statement.sql += quote_identifier(name);
+                    statement.sql += name;
                 }
             }
 

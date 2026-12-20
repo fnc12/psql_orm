@@ -5,7 +5,8 @@
 #include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
-#include <tuple>  //  std::forward_as_tuple, std::get
+#include <tuple>  //  std::tuple, std::forward_as_tuple, std::get
+#include <vector>  //  std::vector
 #include <type_traits>  //  std::is_same
 #include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
@@ -20,12 +21,28 @@
 #include "sync_schema/table_description.hpp"
 #include "transactions/transaction_guard.hpp"
 #include "transactions/transaction_options.hpp"
+#include "types/row_reader.hpp"
 
 namespace psql_orm {
     namespace internal {
         template<class O, class Table>
         class mapped_view;
 
+        /**
+         *  The fields of a row of select_sql: those of a std::tuple, or the one type of a result of one column.
+         */
+        template<class Row>
+        struct raw_row_fields {
+            using type = std::tuple<Row>;
+            static constexpr bool is_tuple = false;
+        };
+        
+        template<class ...Fs>
+        struct raw_row_fields<std::tuple<Fs...>> {
+            using type = std::tuple<Fs...>;
+            static constexpr bool is_tuple = true;
+        };
+        
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -85,6 +102,57 @@ namespace psql_orm {
              *  declared in it.
              */
             bool table_exists(const std::string &tableName);
+            
+            /**
+             *  Raw SQL for what the DSL does not cover (D9): views, triggers, functions, sequences. Without values
+             *  the text goes as it is (`PQexec`) and may hold several statements; with values, `$1`, `$2`, ... in it
+             *  are bound to them by type_traits as every query binds its values (D7, D8), and the text is one
+             *  statement. A statement that returns rows is an error: select_sql reads rows.
+             *
+             *      storage.execute_sql("CREATE VIEW adults AS SELECT * FROM users WHERE age >= 18");
+             *      storage.execute_sql("UPDATE users SET visits = visits + 1 WHERE id = $1", id);
+             */
+            template<class ...Vs>
+            void execute_sql(const std::string &sql, const Vs &...values) {
+                if constexpr (sizeof...(Vs) == 0) {
+                    this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                } else {
+                    parameters parameterValues;
+                    (parameterValues.add(values), ...);
+                    this->get_executor().execute(sql, parameterValues, PGRES_COMMAND_OK);
+                }
+            }
+            
+            /**
+             *  The rows of a raw `SELECT` (D9), one statement with `$1`, `$2`, ... bound to `values` by type_traits;
+             *  values never go into the text. `Row` is a std::tuple with a field for every column of the result, in
+             *  order, or one type for a result of one column:
+             *
+             *      auto rows = storage.select_sql<std::tuple<int64_t, std::string>>(
+             *          "SELECT id, email FROM users WHERE id > $1", 42);
+             *      auto emails = storage.select_sql<std::string>("SELECT email FROM users");
+             *
+             *  The columns are checked as every result is: std::system_error(orm_error_code::column_count_mismatch)
+             *  for another number of columns, orm_error_code::type_mismatch for a column whose type is not the one
+             *  of its field, `column "2": type OID 25 received, 20 (bigint) expected`.
+             */
+            template<class Row, class ...Vs>
+            std::vector<Row> select_sql(const std::string &sql, const Vs &...values) {
+                parameters parameterValues;
+                (parameterValues.add(values), ...);
+                const result queryResult = this->get_executor().execute(sql, parameterValues, PGRES_TUPLES_OK);
+                using Fields = typename raw_row_fields<Row>::type;
+                //  a raw query has no names of its own: a column is named by its number, from 1
+                std::vector<std::string> names;
+                for (std::size_t column = 1; column <= std::tuple_size<Fields>::value; ++column) {
+                    names.push_back(std::to_string(column));
+                }
+                if constexpr (raw_row_fields<Row>::is_tuple) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, names);
+                } else {
+                    return row_reader<Fields>::read_all(queryResult, names);
+                }
+            }
             
             /**
              *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it

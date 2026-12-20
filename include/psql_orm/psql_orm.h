@@ -3166,7 +3166,8 @@ namespace psql_orm {
 #include <optional>  //  std::optional, std::nullopt
 #include <tuple>    //  std::tuple, std::make_tuple, std::forward_as_tuple, std::tuple_element_t
 #include <type_traits>  //  std::decay_t, std::is_same, std::enable_if_t, std::conditional_t, std::false_type,
-                        //  std::is_member_object_pointer, std::is_integral
+                        //  std::is_member_object_pointer, std::is_integral, std::negation, std::conjunction,
+                        //  std::disjunction
 #include <vector>   //  std::vector
 #include <string>   //  std::string, std::to_string
 #include <string_view>  //  std::string_view
@@ -3181,7 +3182,8 @@ namespace psql_orm {
 #include <memory>  //  std::shared_ptr, std::make_shared
 #include <string>
 #include <system_error>  //  std::system_error
-#include <tuple>  //  std::forward_as_tuple, std::get
+#include <tuple>  //  std::tuple, std::forward_as_tuple, std::get
+#include <vector>  //  std::vector
 #include <type_traits>  //  std::is_same
 #include <utility>  //  std::move, std::forward, std::index_sequence, std::make_index_sequence
 
@@ -3555,6 +3557,19 @@ namespace psql_orm {
         }
 
         /**
+         *  Whether the database has the schema `name`.
+         */
+        inline bool schema_exists(const executor &queries, const std::string &name) {
+            parameters values;
+            values.add(name);
+            const result found = queries.execute("SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)",
+                                                 values,
+                                                 PGRES_TUPLES_OK);
+            check_column_type<bool>(found, 0, "exists");
+            return read_field<bool>(found, 0, 0, "exists");
+        }
+        
+        /**
          *  The columns and constraints of the table `quotedName` (D6). Not null constraints, which PostgreSQL 18
          *  keeps in pg_constraint too, are columns' not_null.
          */
@@ -3612,11 +3627,205 @@ namespace psql_orm {
     }
 }
 
+// #include "types/row_reader.hpp"
+
+#include <cstddef>  //  std::size_t
+#include <string>  //  std::string, std::to_string
+#include <system_error>  //  std::system_error
+#include <tuple>  //  std::tuple, std::get
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::move
+#include <vector>  //  std::vector
+
+
+// #include "statements/returning.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction, std::is_member_object_pointer
+
+
+// #include "column_traits.hpp"
+
+namespace psql_orm {
+    namespace internal {
+    
+        template<class T>
+        struct member_field_type {};
+
+        template<class F, class O>
+        struct member_field_type<F O::*> {
+            using type = F;
+        };
+
+        template<class T>
+        using member_field_type_t = typename member_field_type<T>::type;
+
+        /**
+         *  `O` of a member pointer `F O::*`: the class whose table the column belongs to.
+         */
+        template<class T>
+        struct member_object_type {};
+
+        template<class F, class O>
+        struct member_object_type<F O::*> {
+            using type = O;
+        };
+
+        template<class T>
+        using member_object_type_t = typename member_object_type<T>::type;
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `RETURNING "a", "b"`: columns of the written table, by their member pointers.
+         */
+        template<class ...Ms>
+        struct returning_t {
+            using members_type = std::tuple<Ms...>;
+
+            /**
+             *  The C++ types of the returned columns.
+             */
+            using fields_type = std::tuple<member_field_type_t<Ms>...>;
+
+            members_type members;
+        };
+
+        template<class T>
+        struct is_returning : std::false_type {};
+
+        template<class ...Ms>
+        struct is_returning<returning_t<Ms...>> : std::true_type {};
+
+        /**
+         *  A returned row as the caller gets it: the value itself for one column, a std::tuple for several.
+         */
+        template<class Fields>
+        struct row_type {
+            using type = Fields;
+        };
+
+        template<class F>
+        struct row_type<std::tuple<F>> {
+            using type = F;
+        };
+
+        template<class Fields>
+        using row_type_t = typename row_type<Fields>::type;
+    }
+
+    /**
+     *  The columns a write returns: `storage.insert(user, returning(&User::id, &User::createdAt))` gives a
+     *  `std::tuple<int64_t, std::string>`, `returning(&User::id)` the `int64_t` alone.
+     */
+    template<class M, class ...Ms>
+    internal::returning_t<M, Ms...> returning(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
+                      "returning(...) takes member pointers of the columns: returning(&User::id)");
+        return {{member, members...}};
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class Fields>
+        struct row_reader;
+
+        /**
+         *  Rows of a result with one column per field of `Fs`, in this order, named `names` in error messages.
+         */
+        template<class ...Fs>
+        struct row_reader<std::tuple<Fs...>> {
+            using row_type = row_type_t<std::tuple<Fs...>>;
+
+            static std::vector<row_type> read_all(const result &queryResult, const std::vector<std::string> &names) {
+                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
+                const int rowsCount = queryResult.rows_count();
+                std::vector<row_type> rows;
+                rows.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    rows.push_back(read(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
+                }
+                return rows;
+            }
+
+            /**
+             *  As read_all, a std::tuple for every row, even of one field.
+             */
+            static std::vector<std::tuple<Fs...>> read_all_tuples(const result &queryResult,
+                                                                  const std::vector<std::string> &names) {
+                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
+                const int rowsCount = queryResult.rows_count();
+                std::vector<std::tuple<Fs...>> rows;
+                rows.reserve(std::size_t(rowsCount));
+                for (int row = 0; row < rowsCount; ++row) {
+                    rows.push_back(read_tuple(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
+                }
+                return rows;
+            }
+
+        private:
+            template<std::size_t ...Is>
+            static void check(const result &queryResult, const std::vector<std::string> &names,
+                              std::index_sequence<Is...>) {
+                const int columnsCount = queryResult.columns_count();
+                if (columnsCount != int(sizeof...(Fs))) {
+                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
+                                            std::to_string(columnsCount) + " received, " +
+                                                std::to_string(sizeof...(Fs)) + " expected");
+                }
+                (check_column_type<Fs>(queryResult, int(Is), names[Is]), ...);
+            }
+
+            template<std::size_t ...Is>
+            static std::tuple<Fs...> read_tuple(const result &queryResult, int row,
+                                                const std::vector<std::string> &names, std::index_sequence<Is...>) {
+                //  braces: the fields are read in order
+                return std::tuple<Fs...>{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
+            }
+
+            template<std::size_t ...Is>
+            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
+                                 std::index_sequence<Is...> indexes) {
+                std::tuple<Fs...> fields = read_tuple(queryResult, row, names, indexes);
+                if constexpr (sizeof...(Fs) == 1) {
+                    return std::get<0>(std::move(fields));
+                } else {
+                    return fields;
+                }
+            }
+        };
+
+        template<class Fields>
+        std::vector<row_type_t<Fields>> read_rows(const result &queryResult, const std::vector<std::string> &names) {
+            return row_reader<Fields>::read_all(queryResult, names);
+        }
+    }
+}
+
 namespace psql_orm {
     namespace internal {
         template<class O, class Table>
         class mapped_view;
 
+        /**
+         *  The fields of a row of select_sql: those of a std::tuple, or the one type of a result of one column.
+         */
+        template<class Row>
+        struct raw_row_fields {
+            using type = std::tuple<Row>;
+            static constexpr bool is_tuple = false;
+        };
+        
+        template<class ...Fs>
+        struct raw_row_fields<std::tuple<Fs...>> {
+            using type = std::tuple<Fs...>;
+            static constexpr bool is_tuple = true;
+        };
+        
         struct storage_base {
             storage_base(std::string connectionString, libpq_api libpqApi);
             storage_base(connection_params connectionParams, libpq_api libpqApi);
@@ -3676,6 +3885,57 @@ namespace psql_orm {
              *  declared in it.
              */
             bool table_exists(const std::string &tableName);
+            
+            /**
+             *  Raw SQL for what the DSL does not cover (D9): views, triggers, functions, sequences. Without values
+             *  the text goes as it is (`PQexec`) and may hold several statements; with values, `$1`, `$2`, ... in it
+             *  are bound to them by type_traits as every query binds its values (D7, D8), and the text is one
+             *  statement. A statement that returns rows is an error: select_sql reads rows.
+             *
+             *      storage.execute_sql("CREATE VIEW adults AS SELECT * FROM users WHERE age >= 18");
+             *      storage.execute_sql("UPDATE users SET visits = visits + 1 WHERE id = $1", id);
+             */
+            template<class ...Vs>
+            void execute_sql(const std::string &sql, const Vs &...values) {
+                if constexpr (sizeof...(Vs) == 0) {
+                    this->get_executor().execute(sql, PGRES_COMMAND_OK);
+                } else {
+                    parameters parameterValues;
+                    (parameterValues.add(values), ...);
+                    this->get_executor().execute(sql, parameterValues, PGRES_COMMAND_OK);
+                }
+            }
+            
+            /**
+             *  The rows of a raw `SELECT` (D9), one statement with `$1`, `$2`, ... bound to `values` by type_traits;
+             *  values never go into the text. `Row` is a std::tuple with a field for every column of the result, in
+             *  order, or one type for a result of one column:
+             *
+             *      auto rows = storage.select_sql<std::tuple<int64_t, std::string>>(
+             *          "SELECT id, email FROM users WHERE id > $1", 42);
+             *      auto emails = storage.select_sql<std::string>("SELECT email FROM users");
+             *
+             *  The columns are checked as every result is: std::system_error(orm_error_code::column_count_mismatch)
+             *  for another number of columns, orm_error_code::type_mismatch for a column whose type is not the one
+             *  of its field, `column "2": type OID 25 received, 20 (bigint) expected`.
+             */
+            template<class Row, class ...Vs>
+            std::vector<Row> select_sql(const std::string &sql, const Vs &...values) {
+                parameters parameterValues;
+                (parameterValues.add(values), ...);
+                const result queryResult = this->get_executor().execute(sql, parameterValues, PGRES_TUPLES_OK);
+                using Fields = typename raw_row_fields<Row>::type;
+                //  a raw query has no names of its own: a column is named by its number, from 1
+                std::vector<std::string> names;
+                for (std::size_t column = 1; column <= std::tuple_size<Fields>::value; ++column) {
+                    names.push_back(std::to_string(column));
+                }
+                if constexpr (raw_row_fields<Row>::is_tuple) {
+                    return row_reader<Fields>::read_all_tuples(queryResult, names);
+                } else {
+                    return row_reader<Fields>::read_all(queryResult, names);
+                }
+            }
             
             /**
              *  Runs `function` in a transaction: it commits if the function returns true and rolls back if it
@@ -3918,38 +4178,6 @@ namespace psql_orm {
 #include <tuple>    //  std::tuple, std::tuple_element
 #include <type_traits>  //  std::is_same, std::enable_if, std::decay_t
 
-
-// #include "column_traits.hpp"
-
-namespace psql_orm {
-    namespace internal {
-    
-        template<class T>
-        struct member_field_type {};
-
-        template<class F, class O>
-        struct member_field_type<F O::*> {
-            using type = F;
-        };
-
-        template<class T>
-        using member_field_type_t = typename member_field_type<T>::type;
-
-        /**
-         *  `O` of a member pointer `F O::*`: the class whose table the column belongs to.
-         */
-        template<class T>
-        struct member_object_type {};
-
-        template<class F, class O>
-        struct member_object_type<F O::*> {
-            using type = O;
-        };
-
-        template<class T>
-        using member_object_type_t = typename member_object_type<T>::type;
-    }
-}
 
 // #include "tuple_helper.hpp"
 
@@ -4474,267 +4702,422 @@ namespace psql_orm {
     }
 }
 
-// #include "statements/on_conflict.hpp"
+// #include "schema/index.hpp"
 
+#include <cstddef>  //  std::size_t
+#include <optional>  //  std::optional
 #include <string>  //  std::string
-#include <tuple>  //  std::tuple, std::make_tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::conjunction,
-                        //  std::is_member_object_pointer, std::enable_if_t
-#include <utility>  //  std::move
+#include <tuple>  //  std::tuple, std::make_tuple, std::tuple_element_t, std::get
+#include <type_traits>  //  std::conditional_t, std::enable_if_t, std::is_void, std::is_member_object_pointer,
+                        //  std::is_same, std::false_type, std::true_type, std::conjunction, std::disjunction
+#include <utility>  //  std::move, std::index_sequence, std::make_index_sequence
 
 
-// #include "expressions/assign.hpp"
+// #include "expressions/cast.hpp"
 
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
 #include <utility>  //  std::move
 
 
 namespace psql_orm {
     namespace internal {
 
-        template<class T>
-        struct is_assign : std::false_type {};
+        /**
+         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
+         */
+        template<class T, class E>
+        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
+            using type = T;
+            using expression_type = E;
+
+            explicit cast_t(E expression) : expression(std::move(expression)) {}
+
+            E expression;
+        };
+    }
+
+    /**
+     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
+     *  it can be NULL. The SQL type is that of `T` without std::optional.
+     */
+    template<class T, class E>
+    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
+        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
+    }
+}
+
+// #include "expressions/functions.hpp"
+
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `name(arguments...)`, a call of a function of the server.
+         */
+        template<class ...Args>
+        struct function_call_t : expression_tag, condition_methods<function_call_t<Args...>> {
+            using arguments_type = std::tuple<Args...>;
+
+            explicit function_call_t(std::string_view name, Args ...arguments) :
+            name(name), arguments(std::move(arguments)...) {}
+
+            std::string_view name;
+            arguments_type arguments;
+        };
+
+        template<class ...Args>
+        function_call_t<operand_t<Args>...> make_function_call(std::string_view name, Args ...arguments) {
+            return function_call_t<operand_t<Args>...>(name, make_operand(std::move(arguments))...);
+        }
+    }
+
+    /**
+     *  `length(text)`: the number of characters.
+     */
+    template<class T>
+    auto length(T text) {
+        return internal::make_function_call("length", std::move(text));
+    }
+
+    template<class T>
+    auto lower(T text) {
+        return internal::make_function_call("lower", std::move(text));
+    }
+
+    template<class T>
+    auto upper(T text) {
+        return internal::make_function_call("upper", std::move(text));
+    }
+
+    /**
+     *  `now()`: the start time of the current transaction, a timestamptz.
+     */
+    inline auto now() {
+        return internal::make_function_call("now");
+    }
+}
+
+// #include "expressions/operators.hpp"
+
+#include <initializer_list>  //  std::initializer_list
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::enable_if_t, std::decay_t
+#include <utility>  //  std::move
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `lhs sign rhs`: comparison, logical and arithmetic operators, LIKE, ILIKE, `~`, IS DISTINCT FROM.
+         */
+        template<class L, class R>
+        struct binary_operator_t : expression_tag, condition_methods<binary_operator_t<L, R>> {
+            binary_operator_t(L lhs, std::string_view sign, R rhs) :
+            lhs(std::move(lhs)), sign(sign), rhs(std::move(rhs)) {}
+
+            L lhs;
+            std::string_view sign;
+            R rhs;
+        };
+
+        /**
+         *  `sign operand`: NOT and the unary minus.
+         */
+        template<class E>
+        struct prefix_operator_t : expression_tag, condition_methods<prefix_operator_t<E>> {
+            prefix_operator_t(std::string_view sign, E operand) : sign(sign), operand(std::move(operand)) {}
+
+            std::string_view sign;
+            E operand;
+        };
+
+        /**
+         *  `operand sign`: IS NULL and IS NOT NULL.
+         */
+        template<class E>
+        struct postfix_operator_t : expression_tag {
+            postfix_operator_t(E operand, std::string_view sign) : operand(std::move(operand)), sign(sign) {}
+
+            E operand;
+            std::string_view sign;
+        };
+
+        /**
+         *  `operand [NOT] IN (v1, v2, ...)` over operands written in the code: constants, columns, expressions.
+         */
+        template<class E, class ...Vs>
+        struct in_t : expression_tag {
+            using values_type = std::tuple<Vs...>;
+
+            in_t(E operand, bool negated, Vs ...values) :
+            operand(std::move(operand)), negated(negated), values(std::move(values)...) {}
+
+            E operand;
+            bool negated;
+            values_type values;
+        };
+
+        /**
+         *  `operand [NOT] IN ($1, $2, ...)` over a list known at run time, one parameter per element. An empty list
+         *  is `FALSE` (`TRUE` for NOT IN), as PostgreSQL has no `IN ()`.
+         */
+        template<class E, class T>
+        struct in_values_t : expression_tag {
+            in_values_t(E operand, std::vector<T> values, bool negated) :
+            operand(std::move(operand)), values(std::move(values)), negated(negated) {}
+
+            E operand;
+            std::vector<T> values;
+            bool negated;
+        };
+
+        /**
+         *  `operand [NOT] BETWEEN low AND high`.
+         */
+        template<class E, class Low, class High>
+        struct between_t : expression_tag {
+            between_t(E operand, bool negated, Low low, High high) :
+            operand(std::move(operand)), negated(negated), low(std::move(low)), high(std::move(high)) {}
+
+            E operand;
+            bool negated;
+            Low low;
+            High high;
+        };
+
+        /**
+         *  At least one of the operands is a node of an expression; `c(&User::id) > 3` is, `&User::id > 3` is not.
+         */
+        template<class L, class R>
+        using enable_if_operands_t = std::enable_if_t<is_expression<std::decay_t<L>>::value ||
+                                                          is_expression<std::decay_t<R>>::value,
+                                                      bool>;
 
         template<class L, class R>
-        struct is_assign<assign_t<L, R>> : std::true_type {};
+        binary_operator_t<operand_t<L>, operand_t<R>> make_binary_operator(L lhs, std::string_view sign, R rhs) {
+            return {make_operand(std::move(lhs)), sign, make_operand(std::move(rhs))};
+        }
 
-        /**
-         *  `SET column = value, ...`: the assignments in the order they are written.
-         */
-        template<class ...As>
-        struct set_t {
-            using assigns_type = std::tuple<As...>;
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator==(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "=", std::move(rhs));
+        }
 
-            explicit set_t(As ...assigns) : assigns(std::move(assigns)...) {}
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator!=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<>", std::move(rhs));
+        }
 
-            assigns_type assigns;
-        };
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator<(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<", std::move(rhs));
+        }
 
-        template<class T>
-        struct is_set : std::false_type {};
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator<=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "<=", std::move(rhs));
+        }
 
-        template<class ...As>
-        struct is_set<set_t<As...>> : std::true_type {};
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator>(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), ">", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator>=(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), ">=", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator&&(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "AND", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator||(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "OR", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator+(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "+", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator-(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "-", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator*(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "*", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator/(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "/", std::move(rhs));
+        }
+
+        template<class L, class R, enable_if_operands_t<L, R> = true>
+        auto operator%(L lhs, R rhs) {
+            return make_binary_operator(std::move(lhs), "%", std::move(rhs));
+        }
+
+        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
+        prefix_operator_t<E> operator!(E operand) {
+            return {"NOT", std::move(operand)};
+        }
+
+        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
+        prefix_operator_t<E> operator-(E operand) {
+            return {"-", std::move(operand)};
+        }
+    }
+
+    template<class T>
+    internal::postfix_operator_t<internal::operand_t<T>> is_null(T operand) {
+        return {internal::make_operand(std::move(operand)), "IS NULL"};
+    }
+
+    template<class T>
+    internal::postfix_operator_t<internal::operand_t<T>> is_not_null(T operand) {
+        return {internal::make_operand(std::move(operand)), "IS NOT NULL"};
+    }
+
+    template<class L, class R>
+    auto like(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "LIKE", std::move(pattern));
+    }
+
+    template<class L, class R>
+    auto not_like(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "NOT LIKE", std::move(pattern));
     }
 
     /**
-     *  The assignments of `SET`: `set(c(&User::name) = excluded(&User::name), c(&User::visits) = c(&User::visits) + 1)`.
+     *  `operand ILIKE pattern`: LIKE ignoring case.
      */
-    template<class A, class ...As>
-    internal::set_t<A, As...> set(A assign, As ...assigns) {
-        static_assert(std::conjunction<internal::is_assign<A>, internal::is_assign<As>...>::value,
-                      "set(...) takes assignments: c(&User::name) = value");
-        return internal::set_t<A, As...>(std::move(assign), std::move(assigns)...);
+    template<class L, class R>
+    auto ilike(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "ILIKE", std::move(pattern));
     }
-}
 
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `excluded."column"`: in `ON CONFLICT DO UPDATE`, the value the conflicting row would have been inserted
-         *  with.
-         */
-        template<class M>
-        struct excluded_t : expression_tag {
-            using member_pointer_t = M;
-
-            explicit excluded_t(M memberPointer) : member_pointer(memberPointer) {}
-
-            M member_pointer;
-        };
-
-        /**
-         *  Targets of `ON CONFLICT`: `("a", "b")`, the columns of a unique index or constraint; `ON CONSTRAINT
-         *  "name"`; or none, which only `DO NOTHING` accepts.
-         */
-        template<class ...Ms>
-        struct conflict_columns_t {
-            using members_type = std::tuple<Ms...>;
-
-            members_type members;
-        };
-
-        struct conflict_constraint_t {
-            std::string name;
-        };
-
-        struct no_conflict_target_t {};
-
-        /**
-         *  Actions of `ON CONFLICT`: `DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`. `no_condition_t` stands for
-         *  the absent `WHERE`.
-         */
-        struct do_nothing_t {};
-
-        struct no_condition_t {};
-
-        template<class S, class W>
-        struct do_update_t {
-            S assigns;
-            W condition;
-        };
-
-        struct no_conflict_action_t {};
-
-        template<class A>
-        struct is_do_update_without_condition : std::false_type {};
-
-        template<class S>
-        struct is_do_update_without_condition<do_update_t<S, no_condition_t>> : std::true_type {};
-
-        /**
-         *  `ON CONFLICT target action`, the argument of upsert.
-         */
-        template<class T, class A>
-        struct on_conflict_t {
-            using target_type = T;
-            using action_type = A;
-
-            T target;
-            A action;
-
-            /**
-             *  `DO NOTHING`: the conflicting row stays as it is and nothing is inserted.
-             */
-            on_conflict_t<T, do_nothing_t> do_nothing() const {
-                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
-                return {this->target, {}};
-            }
-
-            /**
-             *  `DO UPDATE SET ...`: the conflicting row is updated with these assignments instead.
-             */
-            template<class S>
-            on_conflict_t<T, do_update_t<S, no_condition_t>> do_update(S assigns) const {
-                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
-                static_assert(is_set<S>::value, "do_update(...) takes set(...)");
-                static_assert(!std::is_same<T, no_conflict_target_t>::value,
-                              "ON CONFLICT DO UPDATE needs a target: on_conflict(&User::email) or "
-                              "on_conflict(on_constraint(\"name\"))");
-                return {this->target, {std::move(assigns), {}}};
-            }
-
-            /**
-             *  `DO UPDATE SET ... WHERE condition`: only a conflicting row that satisfies it is updated; for the
-             *  others nothing is done.
-             */
-            template<class W>
-            auto where(W condition) const {
-                static_assert(is_do_update_without_condition<A>::value, "where(...) follows do_update(...)");
-                return on_conflict_t<T, do_update_t<decltype(this->action.assigns), operand_t<W>>>{
-                    this->target,
-                    {this->action.assigns, make_operand(std::move(condition))}};
-            }
-        };
-
-        template<class T>
-        struct is_on_conflict : std::false_type {};
-
-        template<class T, class A>
-        struct is_on_conflict<on_conflict_t<T, A>> : std::true_type {};
+    template<class L, class R>
+    auto not_ilike(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "NOT ILIKE", std::move(pattern));
     }
 
     /**
-     *  `ON CONFLICT ON CONSTRAINT "name"`, a target of on_conflict.
+     *  `operand ~ pattern`: the POSIX regular expression matches somewhere in the text.
      */
-    inline internal::conflict_constraint_t on_constraint(std::string name) {
-        return {std::move(name)};
+    template<class L, class R>
+    auto regex_match(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "~", std::move(pattern));
     }
 
     /**
-     *  `ON CONFLICT`, the argument of upsert, followed by `.do_nothing()` or `.do_update(set(...))`: with the
-     *  columns of a unique index or constraint, `on_conflict(&User::email)`; with a constraint by name,
-     *  `on_conflict(on_constraint("users_email_key"))`; with no target, `on_conflict().do_nothing()` for a conflict
-     *  with any of them.
+     *  `operand ~* pattern`: regex_match ignoring case.
      */
-    inline internal::on_conflict_t<internal::no_conflict_target_t, internal::no_conflict_action_t> on_conflict() {
-        return {};
-    }
-
-    inline internal::on_conflict_t<internal::conflict_constraint_t, internal::no_conflict_action_t>
-    on_conflict(internal::conflict_constraint_t constraint) {
-        return {std::move(constraint), {}};
-    }
-
-    template<class M,
-             class ...Ms,
-             std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
-    internal::on_conflict_t<internal::conflict_columns_t<M, Ms...>, internal::no_conflict_action_t>
-    on_conflict(M member, Ms ...members) {
-        static_assert(std::conjunction<std::is_member_object_pointer<Ms>...>::value,
-                      "on_conflict(...) takes member pointers of the columns of a unique index or constraint");
-        static_assert(internal::are_members_of<internal::member_object_type_t<M>, Ms...>::value,
-                      "the columns of on_conflict(...) belong to one table");
-        return {{std::make_tuple(member, members...)}, {}};
+    template<class L, class R>
+    auto iregex_match(L operand, R pattern) {
+        return internal::make_binary_operator(std::move(operand), "~*", std::move(pattern));
     }
 
     /**
-     *  `excluded."column"` in `do_update(set(...))`: the value the conflicting row would have been inserted with.
+     *  `lhs IS DISTINCT FROM rhs`: `<>` where NULL is a value like any other, never unknown.
      */
-    template<class M, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
-    internal::excluded_t<M> excluded(M memberPointer) {
-        return internal::excluded_t<M>(memberPointer);
+    template<class L, class R>
+    auto is_distinct_from(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "IS DISTINCT FROM", std::move(rhs));
     }
-}
 
-// #include "statements/returning.hpp"
-
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type, std::conjunction, std::is_member_object_pointer
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `RETURNING "a", "b"`: columns of the written table, by their member pointers.
-         */
-        template<class ...Ms>
-        struct returning_t {
-            using members_type = std::tuple<Ms...>;
-
-            /**
-             *  The C++ types of the returned columns.
-             */
-            using fields_type = std::tuple<member_field_type_t<Ms>...>;
-
-            members_type members;
-        };
-
-        template<class T>
-        struct is_returning : std::false_type {};
-
-        template<class ...Ms>
-        struct is_returning<returning_t<Ms...>> : std::true_type {};
-
-        /**
-         *  A returned row as the caller gets it: the value itself for one column, a std::tuple for several.
-         */
-        template<class Fields>
-        struct row_type {
-            using type = Fields;
-        };
-
-        template<class F>
-        struct row_type<std::tuple<F>> {
-            using type = F;
-        };
-
-        template<class Fields>
-        using row_type_t = typename row_type<Fields>::type;
+    template<class L, class R>
+    auto is_not_distinct_from(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "IS NOT DISTINCT FROM", std::move(rhs));
     }
 
     /**
-     *  The columns a write returns: `storage.insert(user, returning(&User::id, &User::createdAt))` gives a
-     *  `std::tuple<int64_t, std::string>`, `returning(&User::id)` the `int64_t` alone.
+     *  `lhs || rhs`: concatenation of text; the operator || of C++ is OR.
      */
-    template<class M, class ...Ms>
-    internal::returning_t<M, Ms...> returning(M member, Ms ...members) {
-        static_assert(std::conjunction<std::is_member_object_pointer<M>, std::is_member_object_pointer<Ms>...>::value,
-                      "returning(...) takes member pointers of the columns: returning(&User::id)");
-        return {{member, members...}};
+    template<class L, class R>
+    auto conc(L lhs, R rhs) {
+        return internal::make_binary_operator(std::move(lhs), "||", std::move(rhs));
+    }
+
+    /**
+     *  `operand IN (...)`: `in(&User::id, std::vector<int64_t>{1, 2})` and `in(&User::id, {1, 2})` take a list
+     *  of constants, one parameter each; `in(&User::id, 1, c(&User::ownerId))` takes operands as they are written.
+     */
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
+                                                                               const std::vector<T> &values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), false};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
+                                                                               std::initializer_list<T> values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), false};
+    }
+
+    template<class L, class V, class ...Vs>
+    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> in(L operand,
+                                                                                                 V value,
+                                                                                                 Vs ...values) {
+        return {internal::make_operand(std::move(operand)),
+                false,
+                internal::make_operand(std::move(value)),
+                internal::make_operand(std::move(values))...};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
+                                                                                   const std::vector<T> &values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), true};
+    }
+
+    template<class L, class T>
+    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
+                                                                                   std::initializer_list<T> values) {
+        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), true};
+    }
+
+    template<class L, class V, class ...Vs>
+    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> not_in(L operand,
+                                                                                                     V value,
+                                                                                                     Vs ...values) {
+        return {internal::make_operand(std::move(operand)),
+                true,
+                internal::make_operand(std::move(value)),
+                internal::make_operand(std::move(values))...};
+    }
+
+    /**
+     *  `operand BETWEEN low AND high`, both ends included.
+     */
+    template<class E, class Low, class High>
+    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
+    between(E operand, Low low, High high) {
+        return {internal::make_operand(std::move(operand)),
+                false,
+                internal::make_operand(std::move(low)),
+                internal::make_operand(std::move(high))};
+    }
+
+    template<class E, class Low, class High>
+    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
+    not_between(E operand, Low low, High high) {
+        return {internal::make_operand(std::move(operand)),
+                true,
+                internal::make_operand(std::move(low)),
+                internal::make_operand(std::move(high))};
     }
 }
 
@@ -4957,6 +5340,490 @@ namespace psql_orm {
 
     inline internal::limit_offset_t limit(std::int64_t count, internal::offset_t skipped) {
         return {count, skipped.count};
+    }
+}
+
+namespace psql_orm {
+
+    /**
+     *  The access method of an index, `USING ...` of `CREATE INDEX`.
+     */
+    enum class index_method {
+        btree,
+        hash,
+        gist,
+        spgist,
+        gin,
+        brin,
+    };
+
+    namespace internal {
+
+        inline const char *index_method_sql(index_method method) {
+            switch (method) {
+                case index_method::btree:
+                    return "btree";
+                case index_method::hash:
+                    return "hash";
+                case index_method::gist:
+                    return "gist";
+                case index_method::spgist:
+                    return "spgist";
+                case index_method::gin:
+                    return "gin";
+                case index_method::brin:
+                    break;
+            }
+            return "brin";
+        }
+
+        /**
+         *  The class whose columns an element of an index names: `O` of `&O::m`, of `c(&O::m)` and of the first
+         *  column inside an expression; void for an expression without columns.
+         */
+        template<class E, class SFINAE = void>
+        struct index_object_type {
+            using type = void;
+        };
+
+        template<class... Es>
+        struct first_index_object_type {
+            using type = void;
+        };
+
+        template<class E, class... Es>
+        struct first_index_object_type<E, Es...> {
+            using type = std::conditional_t<std::is_void<typename index_object_type<E>::type>::value,
+                                            typename first_index_object_type<Es...>::type,
+                                            typename index_object_type<E>::type>;
+        };
+
+        template<class M>
+        struct index_object_type<M, std::enable_if_t<std::is_member_object_pointer<M>::value>> {
+            using type = member_object_type_t<M>;
+        };
+
+        template<class M>
+        struct index_object_type<column_pointer_t<M>> {
+            using type = member_object_type_t<M>;
+        };
+
+        template<class L, class R>
+        struct index_object_type<binary_operator_t<L, R>> : first_index_object_type<L, R> {};
+
+        template<class E>
+        struct index_object_type<prefix_operator_t<E>> : index_object_type<E> {};
+
+        template<class E>
+        struct index_object_type<postfix_operator_t<E>> : index_object_type<E> {};
+
+        template<class... Args>
+        struct index_object_type<function_call_t<Args...>> : first_index_object_type<Args...> {};
+
+        template<class E, class... Vs>
+        struct index_object_type<in_t<E, Vs...>> : first_index_object_type<E, Vs...> {};
+
+        template<class E, class T>
+        struct index_object_type<in_values_t<E, T>> : index_object_type<E> {};
+
+        template<class E, class Low, class High>
+        struct index_object_type<between_t<E, Low, High>> : first_index_object_type<E, Low, High> {};
+
+        template<class T, class E>
+        struct index_object_type<cast_t<T, E>> : index_object_type<E> {};
+
+        /**
+         *  An element of an index names columns of `O` only: a column of `O` or an expression whose every column
+         *  is of `O`. A constant names none.
+         */
+        template<class O, class E, class SFINAE = void>
+        struct is_index_element_of : std::true_type {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, M, std::enable_if_t<std::is_member_object_pointer<M>::value>>
+            : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class M>
+        struct is_index_element_of<O, column_pointer_t<M>> : std::is_same<member_object_type_t<M>, O> {};
+
+        template<class O, class L, class R>
+        struct is_index_element_of<O, binary_operator_t<L, R>>
+            : std::conjunction<is_index_element_of<O, L>, is_index_element_of<O, R>> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, prefix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class E>
+        struct is_index_element_of<O, postfix_operator_t<E>> : is_index_element_of<O, E> {};
+
+        template<class O, class... Args>
+        struct is_index_element_of<O, function_call_t<Args...>> : std::conjunction<is_index_element_of<O, Args>...> {};
+
+        template<class O, class E, class... Vs>
+        struct is_index_element_of<O, in_t<E, Vs...>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Vs>...> {};
+
+        template<class O, class E, class T>
+        struct is_index_element_of<O, in_values_t<E, T>> : is_index_element_of<O, E> {};
+
+        template<class O, class E, class Low, class High>
+        struct is_index_element_of<O, between_t<E, Low, High>>
+            : std::conjunction<is_index_element_of<O, E>, is_index_element_of<O, Low>, is_index_element_of<O, High>> {
+        };
+
+        template<class O, class T, class E>
+        struct is_index_element_of<O, cast_t<T, E>> : is_index_element_of<O, E> {};
+
+        template<class T>
+        struct is_where : std::false_type {};
+
+        template<class E>
+        struct is_where<where_t<E>> : std::true_type {};
+
+        //  the condition of an index without where(...)
+        struct no_index_condition_t {};
+
+        struct index_base {
+            std::string name;
+            bool unique = false;
+
+            //  std::nullopt without .using_(...): the default of the server, btree
+            std::optional<index_method> method;
+        };
+
+        /**
+         *  An index of the table of `O` (D5): the key `Columns` (member pointers and expressions), the columns of
+         *  `.include(...)` and the condition of the argument where(...). Each method returns the index with what it
+         *  adds.
+         */
+        template<class O, class Columns, class Included, class Condition>
+        struct index_t : index_base {
+            using object_type = O;
+            using columns_type = Columns;
+            using included_type = Included;
+            using condition_type = Condition;
+
+            Columns columns;
+            Included included;
+            Condition condition;
+
+            index_t(index_base base, Columns columns, Included included, Condition condition) :
+            index_base(std::move(base)), columns(std::move(columns)), included(std::move(included)),
+            condition(std::move(condition)) {}
+
+            /**
+             *  `USING method`: index_method::gin, index_method::gist and the others; btree without it.
+             */
+            index_t using_(index_method method) const {
+                index_t result = *this;
+                result.method = method;
+                return result;
+            }
+
+            /**
+             *  `INCLUDE (...)`: columns of the table stored in the index without being part of its key.
+             */
+            template<class... Ms>
+            index_t<O, Columns, std::tuple<Ms...>, Condition> include(Ms... members) const {
+                static_assert(std::is_same<Included, std::tuple<>>::value, "one include(...) of an index");
+                static_assert(sizeof...(Ms) > 0, "include(...) takes columns: include(&User::name)");
+                static_assert(std::conjunction<std::is_member_object_pointer<Ms>...>::value,
+                              "include(...) takes member pointers of the columns: include(&User::name)");
+                static_assert(std::conjunction<std::is_same<member_object_type_t<Ms>, O>...>::value,
+                              "include(...) of an index names columns of its table");
+                return {*this, this->columns, std::make_tuple(members...), this->condition};
+            }
+        };
+
+        template<class T>
+        struct is_index : std::false_type {};
+
+        template<class O, class Columns, class Included, class Condition>
+        struct is_index<index_t<O, Columns, Included, Condition>> : std::true_type {};
+
+        template<class O, class Arguments, std::size_t... Is, class Condition>
+        index_t<O, std::tuple<std::tuple_element_t<Is, Arguments>...>, std::tuple<>, Condition>
+        make_index_from(std::string name,
+                        bool unique,
+                        Arguments &arguments,
+                        std::index_sequence<Is...>,
+                        Condition condition) {
+            static_assert(sizeof...(Is) > 0, "an index takes columns or expressions");
+            static_assert(!std::disjunction<is_where<std::tuple_element_t<Is, Arguments>>...>::value,
+                          "one where(...) of an index, its last argument: join the conditions with && or ||");
+            static_assert(!std::is_void<O>::value,
+                          "the table of the index is not known: make_index<User>(name, ...) or name a column");
+            static_assert(std::conjunction<is_index_element_of<O, std::tuple_element_t<Is, Arguments>>...>::value,
+                          "the columns and expressions of an index name columns of one table");
+            static_assert(is_index_element_of<O, Condition>::value, "where(...) of an index names columns of its table");
+            return {index_base{std::move(name), unique, std::nullopt},
+                    std::make_tuple(std::move(std::get<Is>(arguments))...),
+                    std::tuple<>(),
+                    std::move(condition)};
+        }
+
+        /**
+         *  The index of the arguments of make_index: columns and expressions, then where(...) for a partial index.
+         */
+        template<class O, class... Args>
+        auto make_index_of(std::string name, bool unique, Args... args) {
+            constexpr std::size_t count = sizeof...(Args);
+            std::tuple<Args...> arguments(std::move(args)...);
+            using last_type = std::tuple_element_t<count - 1, std::tuple<Args...>>;
+            if constexpr (is_where<last_type>::value) {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count - 1>{},
+                                          std::move(std::get<count - 1>(arguments).expression));
+            } else {
+                return make_index_from<O>(std::move(name),
+                                          unique,
+                                          arguments,
+                                          std::make_index_sequence<count>{},
+                                          no_index_condition_t{});
+            }
+        }
+    }
+
+    /**
+     *  `CREATE INDEX` over columns and expressions of a table, created by sync_schema (D5):
+     *
+     *      make_index("users_email", &User::email)
+     *      make_index("users_email_lower", lower(&User::email)).using_(index_method::btree)
+     *      make_index("users_active_email", &User::email, where(c(&User::active) == true)).include(&User::name)
+     *
+     *  The table is that of the columns, or `make_index<User>(...)`. A partial index takes where(...) as its last
+     *  argument, as in sqlite_orm; its constants are written into `CREATE INDEX` as literals (D7).
+     */
+    template<class O, class C, class... Cs>
+    auto make_index(std::string name, C column, Cs... columns) {
+        return internal::make_index_of<O>(std::move(name), false, std::move(column), std::move(columns)...);
+    }
+
+    template<class C, class... Cs>
+    auto make_index(std::string name, C column, Cs... columns) {
+        using O = typename internal::first_index_object_type<C, Cs...>::type;
+        return internal::make_index_of<O>(std::move(name), false, std::move(column), std::move(columns)...);
+    }
+
+    /**
+     *  `CREATE UNIQUE INDEX`, as make_index.
+     */
+    template<class O, class C, class... Cs>
+    auto make_unique_index(std::string name, C column, Cs... columns) {
+        return internal::make_index_of<O>(std::move(name), true, std::move(column), std::move(columns)...);
+    }
+
+    template<class C, class... Cs>
+    auto make_unique_index(std::string name, C column, Cs... columns) {
+        using O = typename internal::first_index_object_type<C, Cs...>::type;
+        return internal::make_index_of<O>(std::move(name), true, std::move(column), std::move(columns)...);
+    }
+}
+
+// #include "statements/on_conflict.hpp"
+
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple, std::make_tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::conjunction,
+                        //  std::is_member_object_pointer, std::enable_if_t
+#include <utility>  //  std::move
+
+
+// #include "expressions/assign.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::conjunction
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class T>
+        struct is_assign : std::false_type {};
+
+        template<class L, class R>
+        struct is_assign<assign_t<L, R>> : std::true_type {};
+
+        /**
+         *  `SET column = value, ...`: the assignments in the order they are written.
+         */
+        template<class ...As>
+        struct set_t {
+            using assigns_type = std::tuple<As...>;
+
+            explicit set_t(As ...assigns) : assigns(std::move(assigns)...) {}
+
+            assigns_type assigns;
+        };
+
+        template<class T>
+        struct is_set : std::false_type {};
+
+        template<class ...As>
+        struct is_set<set_t<As...>> : std::true_type {};
+    }
+
+    /**
+     *  The assignments of `SET`: `set(c(&User::name) = excluded(&User::name), c(&User::visits) = c(&User::visits) + 1)`.
+     */
+    template<class A, class ...As>
+    internal::set_t<A, As...> set(A assign, As ...assigns) {
+        static_assert(std::conjunction<internal::is_assign<A>, internal::is_assign<As>...>::value,
+                      "set(...) takes assignments: c(&User::name) = value");
+        return internal::set_t<A, As...>(std::move(assign), std::move(assigns)...);
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `excluded."column"`: in `ON CONFLICT DO UPDATE`, the value the conflicting row would have been inserted
+         *  with.
+         */
+        template<class M>
+        struct excluded_t : expression_tag {
+            using member_pointer_t = M;
+
+            explicit excluded_t(M memberPointer) : member_pointer(memberPointer) {}
+
+            M member_pointer;
+        };
+
+        /**
+         *  Targets of `ON CONFLICT`: `("a", "b")`, the columns of a unique index or constraint; `ON CONSTRAINT
+         *  "name"`; or none, which only `DO NOTHING` accepts.
+         */
+        template<class ...Ms>
+        struct conflict_columns_t {
+            using members_type = std::tuple<Ms...>;
+
+            members_type members;
+        };
+
+        struct conflict_constraint_t {
+            std::string name;
+        };
+
+        struct no_conflict_target_t {};
+
+        /**
+         *  Actions of `ON CONFLICT`: `DO NOTHING` and `DO UPDATE SET ... [WHERE ...]`. `no_condition_t` stands for
+         *  the absent `WHERE`.
+         */
+        struct do_nothing_t {};
+
+        struct no_condition_t {};
+
+        template<class S, class W>
+        struct do_update_t {
+            S assigns;
+            W condition;
+        };
+
+        struct no_conflict_action_t {};
+
+        template<class A>
+        struct is_do_update_without_condition : std::false_type {};
+
+        template<class S>
+        struct is_do_update_without_condition<do_update_t<S, no_condition_t>> : std::true_type {};
+
+        /**
+         *  `ON CONFLICT target action`, the argument of upsert.
+         */
+        template<class T, class A>
+        struct on_conflict_t {
+            using target_type = T;
+            using action_type = A;
+
+            T target;
+            A action;
+
+            /**
+             *  `DO NOTHING`: the conflicting row stays as it is and nothing is inserted.
+             */
+            on_conflict_t<T, do_nothing_t> do_nothing() const {
+                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
+                return {this->target, {}};
+            }
+
+            /**
+             *  `DO UPDATE SET ...`: the conflicting row is updated with these assignments instead.
+             */
+            template<class S>
+            on_conflict_t<T, do_update_t<S, no_condition_t>> do_update(S assigns) const {
+                static_assert(std::is_same<A, no_conflict_action_t>::value, "on_conflict(...) takes one action");
+                static_assert(is_set<S>::value, "do_update(...) takes set(...)");
+                static_assert(!std::is_same<T, no_conflict_target_t>::value,
+                              "ON CONFLICT DO UPDATE needs a target: on_conflict(&User::email) or "
+                              "on_conflict(on_constraint(\"name\"))");
+                return {this->target, {std::move(assigns), {}}};
+            }
+
+            /**
+             *  `DO UPDATE SET ... WHERE condition`: only a conflicting row that satisfies it is updated; for the
+             *  others nothing is done.
+             */
+            template<class W>
+            auto where(W condition) const {
+                static_assert(is_do_update_without_condition<A>::value, "where(...) follows do_update(...)");
+                return on_conflict_t<T, do_update_t<decltype(this->action.assigns), operand_t<W>>>{
+                    this->target,
+                    {this->action.assigns, make_operand(std::move(condition))}};
+            }
+        };
+
+        template<class T>
+        struct is_on_conflict : std::false_type {};
+
+        template<class T, class A>
+        struct is_on_conflict<on_conflict_t<T, A>> : std::true_type {};
+    }
+
+    /**
+     *  `ON CONFLICT ON CONSTRAINT "name"`, a target of on_conflict.
+     */
+    inline internal::conflict_constraint_t on_constraint(std::string name) {
+        return {std::move(name)};
+    }
+
+    /**
+     *  `ON CONFLICT`, the argument of upsert, followed by `.do_nothing()` or `.do_update(set(...))`: with the
+     *  columns of a unique index or constraint, `on_conflict(&User::email)`; with a constraint by name,
+     *  `on_conflict(on_constraint("users_email_key"))`; with no target, `on_conflict().do_nothing()` for a conflict
+     *  with any of them.
+     */
+    inline internal::on_conflict_t<internal::no_conflict_target_t, internal::no_conflict_action_t> on_conflict() {
+        return {};
+    }
+
+    inline internal::on_conflict_t<internal::conflict_constraint_t, internal::no_conflict_action_t>
+    on_conflict(internal::conflict_constraint_t constraint) {
+        return {std::move(constraint), {}};
+    }
+
+    template<class M,
+             class ...Ms,
+             std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+    internal::on_conflict_t<internal::conflict_columns_t<M, Ms...>, internal::no_conflict_action_t>
+    on_conflict(M member, Ms ...members) {
+        static_assert(std::conjunction<std::is_member_object_pointer<Ms>...>::value,
+                      "on_conflict(...) takes member pointers of the columns of a unique index or constraint");
+        static_assert(internal::are_members_of<internal::member_object_type_t<M>, Ms...>::value,
+                      "the columns of on_conflict(...) belong to one table");
+        return {{std::make_tuple(member, members...)}, {}};
+    }
+
+    /**
+     *  `excluded."column"` in `do_update(set(...))`: the value the conflicting row would have been inserted with.
+     */
+    template<class M, std::enable_if_t<std::is_member_object_pointer<M>::value, bool> = true>
+    internal::excluded_t<M> excluded(M memberPointer) {
+        return internal::excluded_t<M>(memberPointer);
     }
 }
 
@@ -5384,38 +6251,6 @@ namespace psql_orm {
     }
 }
 
-// #include "expressions/cast.hpp"
-
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `CAST(expression AS type)`, the type that of `T` (D8); a select reads it as `T`.
-         */
-        template<class T, class E>
-        struct cast_t : expression_tag, condition_methods<cast_t<T, E>> {
-            using type = T;
-            using expression_type = E;
-
-            explicit cast_t(E expression) : expression(std::move(expression)) {}
-
-            E expression;
-        };
-    }
-
-    /**
-     *  `cast<int64_t>(c(&User::visits) * 2)`: the expression as `T`; `cast<std::optional<double>>(avg(...))` when
-     *  it can be NULL. The SQL type is that of `T` without std::optional.
-     */
-    template<class T, class E>
-    internal::cast_t<T, internal::operand_t<E>> cast(E expression) {
-        return internal::cast_t<T, internal::operand_t<E>>(internal::make_operand(std::move(expression)));
-    }
-}
-
 namespace psql_orm {
     namespace internal {
 
@@ -5613,382 +6448,6 @@ namespace psql_orm {
 #include <type_traits>  //  std::is_same
 #include <vector>  //  std::vector
 
-
-// #include "expressions/functions.hpp"
-
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `name(arguments...)`, a call of a function of the server.
-         */
-        template<class ...Args>
-        struct function_call_t : expression_tag, condition_methods<function_call_t<Args...>> {
-            using arguments_type = std::tuple<Args...>;
-
-            explicit function_call_t(std::string_view name, Args ...arguments) :
-            name(name), arguments(std::move(arguments)...) {}
-
-            std::string_view name;
-            arguments_type arguments;
-        };
-
-        template<class ...Args>
-        function_call_t<operand_t<Args>...> make_function_call(std::string_view name, Args ...arguments) {
-            return function_call_t<operand_t<Args>...>(name, make_operand(std::move(arguments))...);
-        }
-    }
-
-    /**
-     *  `length(text)`: the number of characters.
-     */
-    template<class T>
-    auto length(T text) {
-        return internal::make_function_call("length", std::move(text));
-    }
-
-    template<class T>
-    auto lower(T text) {
-        return internal::make_function_call("lower", std::move(text));
-    }
-
-    template<class T>
-    auto upper(T text) {
-        return internal::make_function_call("upper", std::move(text));
-    }
-
-    /**
-     *  `now()`: the start time of the current transaction, a timestamptz.
-     */
-    inline auto now() {
-        return internal::make_function_call("now");
-    }
-}
-
-// #include "expressions/operators.hpp"
-
-#include <initializer_list>  //  std::initializer_list
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::enable_if_t, std::decay_t
-#include <utility>  //  std::move
-#include <vector>  //  std::vector
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `lhs sign rhs`: comparison, logical and arithmetic operators, LIKE, ILIKE, `~`, IS DISTINCT FROM.
-         */
-        template<class L, class R>
-        struct binary_operator_t : expression_tag, condition_methods<binary_operator_t<L, R>> {
-            binary_operator_t(L lhs, std::string_view sign, R rhs) :
-            lhs(std::move(lhs)), sign(sign), rhs(std::move(rhs)) {}
-
-            L lhs;
-            std::string_view sign;
-            R rhs;
-        };
-
-        /**
-         *  `sign operand`: NOT and the unary minus.
-         */
-        template<class E>
-        struct prefix_operator_t : expression_tag, condition_methods<prefix_operator_t<E>> {
-            prefix_operator_t(std::string_view sign, E operand) : sign(sign), operand(std::move(operand)) {}
-
-            std::string_view sign;
-            E operand;
-        };
-
-        /**
-         *  `operand sign`: IS NULL and IS NOT NULL.
-         */
-        template<class E>
-        struct postfix_operator_t : expression_tag {
-            postfix_operator_t(E operand, std::string_view sign) : operand(std::move(operand)), sign(sign) {}
-
-            E operand;
-            std::string_view sign;
-        };
-
-        /**
-         *  `operand [NOT] IN (v1, v2, ...)` over operands written in the code: constants, columns, expressions.
-         */
-        template<class E, class ...Vs>
-        struct in_t : expression_tag {
-            using values_type = std::tuple<Vs...>;
-
-            in_t(E operand, bool negated, Vs ...values) :
-            operand(std::move(operand)), negated(negated), values(std::move(values)...) {}
-
-            E operand;
-            bool negated;
-            values_type values;
-        };
-
-        /**
-         *  `operand [NOT] IN ($1, $2, ...)` over a list known at run time, one parameter per element. An empty list
-         *  is `FALSE` (`TRUE` for NOT IN), as PostgreSQL has no `IN ()`.
-         */
-        template<class E, class T>
-        struct in_values_t : expression_tag {
-            in_values_t(E operand, std::vector<T> values, bool negated) :
-            operand(std::move(operand)), values(std::move(values)), negated(negated) {}
-
-            E operand;
-            std::vector<T> values;
-            bool negated;
-        };
-
-        /**
-         *  `operand [NOT] BETWEEN low AND high`.
-         */
-        template<class E, class Low, class High>
-        struct between_t : expression_tag {
-            between_t(E operand, bool negated, Low low, High high) :
-            operand(std::move(operand)), negated(negated), low(std::move(low)), high(std::move(high)) {}
-
-            E operand;
-            bool negated;
-            Low low;
-            High high;
-        };
-
-        /**
-         *  At least one of the operands is a node of an expression; `c(&User::id) > 3` is, `&User::id > 3` is not.
-         */
-        template<class L, class R>
-        using enable_if_operands_t = std::enable_if_t<is_expression<std::decay_t<L>>::value ||
-                                                          is_expression<std::decay_t<R>>::value,
-                                                      bool>;
-
-        template<class L, class R>
-        binary_operator_t<operand_t<L>, operand_t<R>> make_binary_operator(L lhs, std::string_view sign, R rhs) {
-            return {make_operand(std::move(lhs)), sign, make_operand(std::move(rhs))};
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator==(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator!=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<>", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator<(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator<=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "<=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator>(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), ">", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator>=(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), ">=", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator&&(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "AND", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator||(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "OR", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator+(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "+", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator-(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "-", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator*(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "*", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator/(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "/", std::move(rhs));
-        }
-
-        template<class L, class R, enable_if_operands_t<L, R> = true>
-        auto operator%(L lhs, R rhs) {
-            return make_binary_operator(std::move(lhs), "%", std::move(rhs));
-        }
-
-        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
-        prefix_operator_t<E> operator!(E operand) {
-            return {"NOT", std::move(operand)};
-        }
-
-        template<class E, std::enable_if_t<is_expression<E>::value, bool> = true>
-        prefix_operator_t<E> operator-(E operand) {
-            return {"-", std::move(operand)};
-        }
-    }
-
-    template<class T>
-    internal::postfix_operator_t<internal::operand_t<T>> is_null(T operand) {
-        return {internal::make_operand(std::move(operand)), "IS NULL"};
-    }
-
-    template<class T>
-    internal::postfix_operator_t<internal::operand_t<T>> is_not_null(T operand) {
-        return {internal::make_operand(std::move(operand)), "IS NOT NULL"};
-    }
-
-    template<class L, class R>
-    auto like(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "LIKE", std::move(pattern));
-    }
-
-    template<class L, class R>
-    auto not_like(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "NOT LIKE", std::move(pattern));
-    }
-
-    /**
-     *  `operand ILIKE pattern`: LIKE ignoring case.
-     */
-    template<class L, class R>
-    auto ilike(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "ILIKE", std::move(pattern));
-    }
-
-    template<class L, class R>
-    auto not_ilike(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "NOT ILIKE", std::move(pattern));
-    }
-
-    /**
-     *  `operand ~ pattern`: the POSIX regular expression matches somewhere in the text.
-     */
-    template<class L, class R>
-    auto regex_match(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "~", std::move(pattern));
-    }
-
-    /**
-     *  `operand ~* pattern`: regex_match ignoring case.
-     */
-    template<class L, class R>
-    auto iregex_match(L operand, R pattern) {
-        return internal::make_binary_operator(std::move(operand), "~*", std::move(pattern));
-    }
-
-    /**
-     *  `lhs IS DISTINCT FROM rhs`: `<>` where NULL is a value like any other, never unknown.
-     */
-    template<class L, class R>
-    auto is_distinct_from(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "IS DISTINCT FROM", std::move(rhs));
-    }
-
-    template<class L, class R>
-    auto is_not_distinct_from(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "IS NOT DISTINCT FROM", std::move(rhs));
-    }
-
-    /**
-     *  `lhs || rhs`: concatenation of text; the operator || of C++ is OR.
-     */
-    template<class L, class R>
-    auto conc(L lhs, R rhs) {
-        return internal::make_binary_operator(std::move(lhs), "||", std::move(rhs));
-    }
-
-    /**
-     *  `operand IN (...)`: `in(&User::id, std::vector<int64_t>{1, 2})` and `in(&User::id, {1, 2})` take a list
-     *  of constants, one parameter each; `in(&User::id, 1, c(&User::ownerId))` takes operands as they are written.
-     */
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
-                                                                               const std::vector<T> &values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), false};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> in(L operand,
-                                                                               std::initializer_list<T> values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), false};
-    }
-
-    template<class L, class V, class ...Vs>
-    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> in(L operand,
-                                                                                                 V value,
-                                                                                                 Vs ...values) {
-        return {internal::make_operand(std::move(operand)),
-                false,
-                internal::make_operand(std::move(value)),
-                internal::make_operand(std::move(values))...};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
-                                                                                   const std::vector<T> &values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(values), true};
-    }
-
-    template<class L, class T>
-    internal::in_values_t<internal::operand_t<L>, internal::list_value_t<T>> not_in(L operand,
-                                                                                   std::initializer_list<T> values) {
-        return {internal::make_operand(std::move(operand)), internal::make_list_values(std::vector<T>(values)), true};
-    }
-
-    template<class L, class V, class ...Vs>
-    internal::in_t<internal::operand_t<L>, internal::operand_t<V>, internal::operand_t<Vs>...> not_in(L operand,
-                                                                                                     V value,
-                                                                                                     Vs ...values) {
-        return {internal::make_operand(std::move(operand)),
-                true,
-                internal::make_operand(std::move(value)),
-                internal::make_operand(std::move(values))...};
-    }
-
-    /**
-     *  `operand BETWEEN low AND high`, both ends included.
-     */
-    template<class E, class Low, class High>
-    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
-    between(E operand, Low low, High high) {
-        return {internal::make_operand(std::move(operand)),
-                false,
-                internal::make_operand(std::move(low)),
-                internal::make_operand(std::move(high))};
-    }
-
-    template<class E, class Low, class High>
-    internal::between_t<internal::operand_t<E>, internal::operand_t<Low>, internal::operand_t<High>>
-    not_between(E operand, Low low, High high) {
-        return {internal::make_operand(std::move(operand)),
-                true,
-                internal::make_operand(std::move(low)),
-                internal::make_operand(std::move(high))};
-    }
-}
 
 // #include "prepared/statements.hpp"
 
@@ -6832,6 +7291,586 @@ namespace psql_orm {
 #include <type_traits>  //  std::is_same, std::decay_t
 
 
+// #include "statement_serializer/table_name.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+
+
+// #include "schema/table.hpp"
+
+#include <string>   //  std::string
+#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get, std::tuple_cat
+#include <initializer_list>  //  std::initializer_list
+#include <cstddef>  //  std::size_t
+#include <system_error>  //  std::system_error
+#include <type_traits>  //  std::integral_constant, std::true_type, std::is_same, std::disjunction,
+                        //  std::decay_t, std::conditional_t
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval, std::move
+
+
+// #include "schema/column.hpp"
+
+#include <string>   //  std::string
+#include <tuple>    //  std::tuple, std::make_tuple
+#include <utility>  //  std::forward
+#include <type_traits>  //  std::false_type, std::integral_constant, std::is_same, std::is_integral,
+                        //  std::is_signed, std::disjunction, std::conjunction
+
+
+// #include "schema/foreign_key.hpp"
+
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple, std::make_tuple, std::tuple_element_t
+#include <utility>  //  std::move
+#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::is_member_object_pointer,
+                        //  std::conjunction
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `ON DELETE` / `ON UPDATE` actions; without one PostgreSQL takes NO ACTION and nothing is written.
+         */
+        enum class referential_action {
+            none,
+            no_action,
+            restrict_,
+            cascade,
+            set_null,
+            set_default,
+        };
+
+        inline std::string_view referential_action_sql(referential_action action) {
+            switch (action) {
+                case referential_action::none:
+                    break;
+                case referential_action::no_action:
+                    return "NO ACTION";
+                case referential_action::restrict_:
+                    return "RESTRICT";
+                case referential_action::cascade:
+                    return "CASCADE";
+                case referential_action::set_null:
+                    return "SET NULL";
+                case referential_action::set_default:
+                    return "SET DEFAULT";
+            }
+            return {};
+        }
+
+        /**
+         *  The `on_delete` and `on_update` members of a reference, as in sqlite_orm:
+         *  `references(&Department::id).on_delete.cascade()` gives a copy of the reference with the action set.
+         */
+        template<class F>
+        class referential_actions {
+        public:
+            referential_actions(const F &key, bool onDelete) : key(key), onDelete(onDelete) {}
+
+            F no_action() const {
+                return this->with(referential_action::no_action);
+            }
+
+            F restrict_() const {
+                return this->with(referential_action::restrict_);
+            }
+
+            F cascade() const {
+                return this->with(referential_action::cascade);
+            }
+
+            F set_null() const {
+                return this->with(referential_action::set_null);
+            }
+
+            F set_default() const {
+                return this->with(referential_action::set_default);
+            }
+
+        private:
+            F with(referential_action action) const {
+                F result = this->key;
+                (this->onDelete ? result.delete_action : result.update_action) = action;
+                return result;
+            }
+
+            const F &key;
+            bool onDelete;
+        };
+
+        /**
+         *  `REFERENCES "table" ("column", ...)` with its actions: the column option `references(...)` (one
+         *  column) and the target of the table constraint `foreign_key(...).references(...)`. `Ss` are the
+         *  referencing columns, empty for the column option; `Rs` the referenced ones.
+         */
+        template<class S, class R>
+        struct foreign_key_t;
+
+        template<class ...Ss, class ...Rs>
+        struct foreign_key_t<std::tuple<Ss...>, std::tuple<Rs...>> {
+            using source_type = std::tuple<Ss...>;
+            using target_type = std::tuple<Rs...>;
+            using target_object_type = member_object_type_t<std::tuple_element_t<0, target_type>>;
+
+            static_assert(std::conjunction<std::is_same<member_object_type_t<Rs>, target_object_type>...>::value,
+                          "the referenced columns are in one table");
+
+            foreign_key_t(source_type source, target_type target) :
+            source(std::move(source)), target(std::move(target)) {}
+
+            foreign_key_t(const foreign_key_t &other) :
+            source(other.source), target(other.target), delete_action(other.delete_action),
+            update_action(other.update_action) {}
+
+            source_type source;
+            target_type target;
+            referential_action delete_action = referential_action::none;
+            referential_action update_action = referential_action::none;
+
+            referential_actions<foreign_key_t> on_update{*this, false};
+            referential_actions<foreign_key_t> on_delete{*this, true};
+        };
+
+        /**
+         *  What `foreign_key(...)` gives before `.references(...)`.
+         */
+        template<class ...Ss>
+        struct foreign_key_columns_t {
+            std::tuple<Ss...> source;
+
+            template<class ...Rs>
+            foreign_key_t<std::tuple<Ss...>, std::tuple<Rs...>> references(Rs ...targets) const {
+                static_assert(sizeof...(Rs) == sizeof...(Ss), "one referenced column for every column of the key");
+                static_assert(std::conjunction<std::is_member_object_pointer<Rs>...>::value,
+                              "references(...) takes member pointers of the referenced columns");
+                return {this->source, std::make_tuple(targets...)};
+            }
+        };
+
+        template<class T>
+        struct is_foreign_key : std::false_type {};
+
+        template<class S, class R>
+        struct is_foreign_key<foreign_key_t<S, R>> : std::true_type {};
+
+        template<class T>
+        struct is_references : std::false_type {};
+
+        template<class R>
+        struct is_references<foreign_key_t<std::tuple<>, std::tuple<R>>> : std::true_type {};
+    }
+
+    /**
+     *  As a column option, `REFERENCES "table" ("column")`: `references(&Department::id).on_delete.cascade()`.
+     */
+    template<class R>
+    internal::foreign_key_t<std::tuple<>, std::tuple<R>> references(R target) {
+        static_assert(std::is_member_object_pointer<R>::value,
+                      "references(...) takes a member pointer of the referenced column");
+        return {std::tuple<>(), std::make_tuple(target)};
+    }
+
+    /**
+     *  As a table element, `FOREIGN KEY (...) REFERENCES ...`:
+     *  `foreign_key(&Order::shopId, &Order::itemId).references(&Item::shopId, &Item::id).on_delete.cascade()`.
+     */
+    template<class S, class ...Ss>
+    internal::foreign_key_columns_t<S, Ss...> foreign_key(S source, Ss ...sources) {
+        static_assert(std::is_member_object_pointer<S>::value &&
+                          std::conjunction<std::is_member_object_pointer<Ss>...>::value,
+                      "foreign_key(...) takes member pointers of the columns");
+        return {std::make_tuple(source, sources...)};
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  What make_column accepts after the member pointer.
+         */
+        template<class T>
+        struct is_column_option
+            : std::disjunction<std::is_same<T, primary_key_t>,
+                               std::is_same<T, unique_t>,
+                               std::is_same<T, identity_t>,
+                               std::is_same<T, identity_always_t>,
+                               std::is_same<T, collate_t>,
+                               is_default<T>,
+                               is_check<T>,
+                               is_generated_stored<T>,
+                               is_references<T>> {};
+
+        template<template<class> class Trait, class Tuple>
+        struct tuple_any_of;
+
+        template<template<class> class Trait, class ...Ts>
+        struct tuple_any_of<Trait, std::tuple<Ts...>> : std::disjunction<Trait<Ts>...> {};
+
+        struct column_base {
+            std::string name;
+        };
+        
+        template<class M, class ...Opts>
+        struct column_t: column_base {
+            using member_pointer_t = M;
+            using options_type = std::tuple<Opts...>;
+            using field_type = member_field_type_t<member_pointer_t>;
+            
+            member_pointer_t member_pointer;
+            options_type options;
+            
+            static constexpr bool has_primary_key = tuple_contains<primary_key_t, options_type>::value;
+            static constexpr bool is_identity = tuple_contains<identity_t, options_type>::value ||
+                                                tuple_contains<identity_always_t, options_type>::value;
+            static constexpr bool is_generated = tuple_any_of<is_generated_stored, options_type>::value;
+            
+            /**
+             *  insert leaves identity and generated columns to the server.
+             */
+            static constexpr bool is_insertable = !is_identity && !is_generated;
+            
+            /**
+             *  update cannot set a generated column nor a `GENERATED ALWAYS` identity.
+             */
+            static constexpr bool is_updatable = !is_generated &&
+                                                 !tuple_contains<identity_always_t, options_type>::value;
+            
+            static_assert(std::conjunction<is_column_option<Opts>...>::value,
+                          "make_column takes primary_key(), unique(), identity(), default_value(...), check(...), "
+                          "collate(...), generated_always_as(...).stored() and references(...) after the member "
+                          "pointer");
+            static_assert(!is_identity || (std::is_integral<field_type>::value && std::is_signed<field_type>::value),
+                          "identity() needs a non-nullable integer column: smallint, integer or bigint");
+            static_assert(!(is_identity && is_generated), "a column is either identity() or generated");
+            
+            column_t(std::string name, member_pointer_t member_pointer, options_type options):
+            column_base{std::move(name)},
+            member_pointer(member_pointer),
+            options(std::move(options))
+            {}
+        };
+    
+        template<class T>
+        struct is_column: std::false_type {};
+    
+        template<class M, class ...Opts>
+        struct is_column<column_t<M, Opts...>>: std::true_type {};
+        
+        /**
+         *  `Column::has_primary_key`, false for the other elements of a table.
+         */
+        template<class T>
+        struct column_has_primary_key : std::false_type {};
+        
+        template<class M, class ...Opts>
+        struct column_has_primary_key<column_t<M, Opts...>>
+            : std::integral_constant<bool, column_t<M, Opts...>::has_primary_key> {};
+    }
+
+    template<class M, class ...Opts>
+    internal::column_t<M, Opts...> make_column(std::string name, M memberPointer, Opts... options) {
+        return {std::move(name), memberPointer, std::make_tuple(std::forward<Opts>(options)...)};
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+        //  Not a fold expression: Visual Studio 2017 does not accept one in a static member initializer.
+        constexpr int count_true(std::initializer_list<bool> values) {
+            int result = 0;
+            for (bool value : values) {
+                result += value ? 1 : 0;
+            }
+            return result;
+        }
+        
+        constexpr int sum(std::initializer_list<int> values) {
+            int result = 0;
+            for (int value : values) {
+                result += value;
+            }
+            return result;
+        }
+        
+        /**
+         *  What make_table accepts besides columns: the table constraints.
+         */
+        template<class T>
+        struct is_table_constraint
+            : std::disjunction<is_primary_key_columns<T>, is_unique_columns<T>, is_check<T>, is_foreign_key<T>> {};
+        
+        /**
+         *  A table constraint of `O` names columns of `O`; true for the other elements.
+         */
+        template<class O, class E>
+        struct names_columns_of : std::true_type {};
+        
+        template<class O, class ...Ms>
+        struct names_columns_of<O, primary_key_columns_t<Ms...>> : are_members_of<O, Ms...> {};
+        
+        template<class O, class ...Ms>
+        struct names_columns_of<O, unique_columns_t<Ms...>> : are_members_of<O, Ms...> {};
+        
+        template<class O, class ...Ss, class R>
+        struct names_columns_of<O, foreign_key_t<std::tuple<Ss...>, R>> : are_members_of<O, Ss...> {};
+    
+        /**
+         *  The C++ types of the primary key columns an element of a table declares, as a std::tuple.
+         */
+        template<class E>
+        struct primary_key_fields_of {
+            using type = std::tuple<>;
+        };
+        
+        template<class M, class ...Opts>
+        struct primary_key_fields_of<column_t<M, Opts...>> {
+            using type = std::conditional_t<column_t<M, Opts...>::has_primary_key,
+                                            std::tuple<member_field_type_t<M>>,
+                                            std::tuple<>>;
+        };
+        
+        template<class ...Ms>
+        struct primary_key_fields_of<primary_key_columns_t<Ms...>> {
+            using type = std::tuple<member_field_type_t<Ms>...>;
+        };
+    
+        struct table_base {
+            std::string name;
+            
+            //  empty without .schema(...): the server finds the table by its search_path
+            std::string schema_name;
+        };
+        
+        /**
+         *  The methods of a table declaration: `make_table<User>("users", ...).schema("app")`.
+         */
+        template<class Self>
+        struct table_methods {
+            /**
+             *  The table in the schema `schemaName`: every statement names it `"app"."users"` (D5). sync_schema
+             *  creates the schema if the database does not have it.
+             */
+            Self schema(std::string schemaName) const & {
+                Self result = static_cast<const Self &>(*this);
+                result.schema_name = std::move(schemaName);
+                return result;
+            }
+            
+            Self schema(std::string schemaName) && {
+                Self result = std::move(static_cast<Self &>(*this));
+                result.schema_name = std::move(schemaName);
+                return result;
+            }
+        };
+        
+        /**
+         *  Columns and table constraints of `O`, in the order of declaration.
+         */
+        template<class O, class... Es>
+        struct table_t : table_base, table_methods<table_t<O, Es...>> {
+            using elements_type = std::tuple<Es...>;
+            using object_type = O;
+            
+            elements_type elements;
+            
+            static constexpr int columns_count = count_true({is_column<Es>::value...});
+            
+            /**
+             *  Columns with the option primary_key(); several of them form a composite key.
+             */
+            static constexpr int column_primary_keys_count = count_true({column_has_primary_key<Es>::value...});
+            
+            /**
+             *  Columns of the table constraint primary_key(...), if there is one.
+             */
+            static constexpr int table_primary_key_columns_count = sum({primary_key_columns_size<Es>::value...});
+            
+            static constexpr int primary_key_columns_count = column_primary_keys_count +
+                                                             table_primary_key_columns_count;
+            
+            static constexpr bool has_table_primary_key = count_true({is_primary_key_columns<Es>::value...}) > 0;
+            
+            /**
+             *  The C++ types of the primary key columns in the order of the key, as a std::tuple; empty without a
+             *  primary key. A table has its key either on columns or as a table constraint, so the elements in the
+             *  order of declaration give the order of the key.
+             */
+            using primary_key_fields_type =
+                decltype(std::tuple_cat(std::declval<typename primary_key_fields_of<Es>::type>()...));
+            
+            static_assert(count_true({(is_column<Es>::value || is_table_constraint<Es>::value)...}) ==
+                              int(sizeof...(Es)),
+                          "make_table takes columns and the table constraints primary_key(...), unique(...), "
+                          "check(...) and foreign_key(...).references(...)");
+            static_assert(count_true({names_columns_of<O, Es>::value...}) == int(sizeof...(Es)),
+                          "primary_key(...), unique(...) and foreign_key(...) of a table name columns of that table");
+            static_assert(count_true({is_primary_key_columns<Es>::value...}) <= 1,
+                          "a table has one primary key");
+            static_assert(!(has_table_primary_key && column_primary_keys_count > 0),
+                          "a table has one primary key: declare it with primary_key() on columns or with "
+                          "primary_key(...) on the table, not both");
+            
+            table_t(std::string name, elements_type elements):
+            table_base{std::move(name)},
+            elements(std::move(elements))
+            {}
+            
+            /**
+             *  Calls `callable(column)` for every column, in the order of declaration.
+             */
+            template<class C>
+            void for_each_column(const C &callable) const {
+                iterate_tuple(this->elements, [&callable](auto &element) {
+                    if constexpr (is_column<std::decay_t<decltype(element)>>::value) {
+                        callable(element);
+                    }
+                });
+            }
+            
+            /**
+             *  Calls `callable(element)` for every table constraint, in the order of declaration.
+             */
+            template<class C>
+            void for_each_table_constraint(const C &callable) const {
+                iterate_tuple(this->elements, [&callable](auto &element) {
+                    if constexpr (is_table_constraint<std::decay_t<decltype(element)>>::value) {
+                        callable(element);
+                    }
+                });
+            }
+            
+            /**
+             *  Calls `callable(column)` for the column of `memberPointer`; throws orm_error_code::column_not_found if
+             *  no column of the table has it.
+             */
+            template<class M, class C>
+            void with_column(M memberPointer, const C &callable) const {
+                bool found = false;
+                this->for_each_column([memberPointer, &callable, &found](auto &column) {
+                    using Column = std::decay_t<decltype(column)>;
+                    if constexpr (std::is_same<typename Column::member_pointer_t, M>::value) {
+                        if (!found && column.member_pointer == memberPointer) {
+                            found = true;
+                            callable(column);
+                        }
+                    }
+                });
+                if (!found) {
+                    throw std::system_error(make_error_code(orm_error_code::column_not_found),
+                                            "table \"" + this->name + "\"");
+                }
+            }
+            
+            /**
+             *  Calls `callable(column)` for every column of the primary key, in the order of the key: the order of
+             *  primary_key(...), or of declaration for columns with primary_key().
+             */
+            template<class C>
+            void for_each_primary_key_column(const C &callable) const {
+                this->for_each_primary_key_column_at([&callable](auto &column, auto) {
+                    callable(column);
+                });
+            }
+            
+            /**
+             *  Calls `callable(column, id)` for every column of the primary key with the id of the same position in
+             *  `ids`, a tuple of as many ids as the key has columns.
+             */
+            template<class Ids, class C>
+            void for_each_primary_key_value(const Ids &ids, const C &callable) const {
+                this->for_each_primary_key_column_at([&ids, &callable](auto &column, auto position) {
+                    callable(column, std::get<decltype(position)::value>(ids));
+                });
+            }
+            
+            /**
+             *  Whether the column is in the primary key.
+             */
+            template<class Column>
+            bool is_primary_key_column(const Column &column) const {
+                bool result = Column::has_primary_key;
+                if constexpr (has_table_primary_key) {
+                    this->for_each_primary_key_column([&column, &result](auto &keyColumn) {
+                        result = result || &keyColumn == static_cast<const column_base *>(&column);
+                    });
+                }
+                return result;
+            }
+            
+        private:
+            /**
+             *  Calls `callable(column, std::integral_constant<std::size_t, K>)` for the K-th column of the key.
+             */
+            template<class C>
+            void for_each_primary_key_column_at(const C &callable) const {
+                if constexpr (has_table_primary_key) {
+                    iterate_tuple(this->elements, [this, &callable](auto &element) {
+                        using Element = std::decay_t<decltype(element)>;
+                        if constexpr (is_primary_key_columns<Element>::value) {
+                            this->for_each_key_member(
+                                element.members,
+                                callable,
+                                std::make_index_sequence<std::tuple_size<typename Element::members_type>::value>{});
+                        }
+                    });
+                } else {
+                    this->for_each_column_primary_key_at<0, 0>(callable);
+                }
+            }
+            
+            template<class Members, class C, std::size_t ...Ks>
+            void for_each_key_member(const Members &members, const C &callable, std::index_sequence<Ks...>) const {
+                (this->with_column(std::get<Ks>(members),
+                                   [&callable](auto &column) {
+                                       callable(column, std::integral_constant<std::size_t, Ks>{});
+                                   }),
+                 ...);
+            }
+            
+            template<std::size_t I, std::size_t K, class C>
+            void for_each_column_primary_key_at(const C &callable) const {
+                if constexpr (I < std::tuple_size<elements_type>::value) {
+                    using Element = std::tuple_element_t<I, elements_type>;
+                    if constexpr (column_has_primary_key<Element>::value) {
+                        callable(std::get<I>(this->elements), std::integral_constant<std::size_t, K>{});
+                        this->for_each_column_primary_key_at<I + 1, K + 1>(callable);
+                    } else {
+                        this->for_each_column_primary_key_at<I + 1, K>(callable);
+                    }
+                }
+            }
+        };
+    }
+    
+    template<class O, class... Es>
+    internal::table_t<O, Es...> make_table(std::string name, Es ...elements) {
+        return {std::move(name), std::make_tuple(std::forward<Es>(elements)...)};
+    }
+}
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `"app"."users"` for a table of `.schema("app")`, `"users"` for one without a schema, which the server
+         *  finds by its search_path (D5).
+         */
+        inline std::string quote_table_name(std::string_view schemaName, std::string_view name) {
+            if (schemaName.empty()) {
+                return quote_identifier(name);
+            }
+            return quote_identifier(schemaName) + "." + quote_identifier(name);
+        }
+        
+        inline std::string quote_table_name(const table_base &table) {
+            return quote_table_name(table.schema_name, table.name);
+        }
+    }
+}
+
 namespace psql_orm {
     namespace internal {
 
@@ -6853,7 +7892,7 @@ namespace psql_orm {
                                          bool) {
                 std::string result;
                 with_table_column(tables, column.member_pointer, [&result](auto &table, auto &found) {
-                    result = quote_identifier(table.name) + "." + quote_identifier(found.name);
+                    result = quote_table_name(table) + "." + quote_identifier(found.name);
                 });
                 return result;
             }
@@ -7176,8 +8215,8 @@ namespace psql_orm {
         }
 
         /**
-         *  The tables whose columns an expression or a clause names, in the order they appear: the FROM of a
-         *  select without from<T>().
+         *  The tables whose columns an expression or a clause names, quoted as quote_table_name quotes them, in the
+         *  order they appear: the FROM of a select without from<T>().
          */
         template<class E>
         struct column_tables {
@@ -7202,7 +8241,7 @@ namespace psql_orm {
         struct column_tables<column_pointer_t<M>> {
             template<class Tables>
             static void collect(const Tables &tables, const column_pointer_t<M> &, std::vector<std::string> &names) {
-                add_name(names, find_table_by_object<member_object_type_t<M>>(tables).name);
+                add_name(names, quote_table_name(find_table_by_object<member_object_type_t<M>>(tables)));
             }
         };
 
@@ -7411,7 +8450,7 @@ namespace psql_orm {
         template<class Tables, join_kind Kind, class O, class C>
         std::string serialize_join(const Tables &tables, const join_t<Kind, O, C> &join, parameters &values) {
             auto &table = find_table_by_object<O>(tables);
-            std::string result = std::string(join_keyword(Kind)) + quote_identifier(table.name);
+            std::string result = std::string(join_keyword(Kind)) + quote_table_name(table);
             if constexpr (is_using<C>::value) {
                 result += " USING (";
                 bool first = true;
@@ -7473,7 +8512,7 @@ namespace psql_orm {
                     using C = std::decay_t<decltype(clause)>;
                     if constexpr (select_clause_traits<C>::froms > 0) {
                         iterate_tuple(typename C::objects_type{}, [&tables, &fromNames](auto object) {
-                            add_name(fromNames, find_table_by_object<decltype(object)>(tables).name);
+                            add_name(fromNames, quote_table_name(find_table_by_object<decltype(object)>(tables)));
                         });
                     }
                 });
@@ -7482,7 +8521,7 @@ namespace psql_orm {
                 iterate_tuple(clauses, [&tables, &joinedNames](auto &clause) {
                     using C = std::decay_t<decltype(clause)>;
                     if constexpr (is_join<C>::value) {
-                        joinedNames.push_back(find_table_by_object<typename C::object_type>(tables).name);
+                        joinedNames.push_back(quote_table_name(find_table_by_object<typename C::object_type>(tables)));
                     }
                 });
                 std::vector<std::string> columnNames;
@@ -7497,7 +8536,7 @@ namespace psql_orm {
                 }
                 if (fromNames.empty() && check::joins > 0) {
                     throw std::system_error(make_error_code(orm_error_code::join_without_from),
-                                            "JOIN \"" + joinedNames.front() + "\"");
+                                            "JOIN " + joinedNames.front());
                 }
             }
             if (!fromNames.empty()) {
@@ -7508,7 +8547,7 @@ namespace psql_orm {
                         statement.sql += " CROSS JOIN ";
                     }
                     first = false;
-                    statement.sql += quote_identifier(name);
+                    statement.sql += name;
                 }
             }
 
@@ -7543,542 +8582,12 @@ namespace psql_orm {
     }
 }
 
-// #include "statement_serializer/create_table.hpp"
+// #include "statement_serializer/create_index.hpp"
 
 #include <string>  //  std::string
-#include <tuple>  //  std::tuple, std::get, std::tuple_size
-#include <type_traits>  //  std::decay_t, std::is_same
-#include <utility>  //  std::index_sequence, std::make_index_sequence
+#include <tuple>  //  std::tuple_size
+#include <type_traits>  //  std::is_member_object_pointer, std::is_same
 
-
-// #include "schema/column.hpp"
-
-#include <string>   //  std::string
-#include <tuple>    //  std::tuple, std::make_tuple
-#include <utility>  //  std::forward
-#include <type_traits>  //  std::false_type, std::integral_constant, std::is_same, std::is_integral,
-                        //  std::is_signed, std::disjunction, std::conjunction
-
-
-// #include "schema/foreign_key.hpp"
-
-#include <string_view>  //  std::string_view
-#include <tuple>  //  std::tuple, std::make_tuple, std::tuple_element_t
-#include <utility>  //  std::move
-#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::is_member_object_pointer,
-                        //  std::conjunction
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  `ON DELETE` / `ON UPDATE` actions; without one PostgreSQL takes NO ACTION and nothing is written.
-         */
-        enum class referential_action {
-            none,
-            no_action,
-            restrict_,
-            cascade,
-            set_null,
-            set_default,
-        };
-
-        inline std::string_view referential_action_sql(referential_action action) {
-            switch (action) {
-                case referential_action::none:
-                    break;
-                case referential_action::no_action:
-                    return "NO ACTION";
-                case referential_action::restrict_:
-                    return "RESTRICT";
-                case referential_action::cascade:
-                    return "CASCADE";
-                case referential_action::set_null:
-                    return "SET NULL";
-                case referential_action::set_default:
-                    return "SET DEFAULT";
-            }
-            return {};
-        }
-
-        /**
-         *  The `on_delete` and `on_update` members of a reference, as in sqlite_orm:
-         *  `references(&Department::id).on_delete.cascade()` gives a copy of the reference with the action set.
-         */
-        template<class F>
-        class referential_actions {
-        public:
-            referential_actions(const F &key, bool onDelete) : key(key), onDelete(onDelete) {}
-
-            F no_action() const {
-                return this->with(referential_action::no_action);
-            }
-
-            F restrict_() const {
-                return this->with(referential_action::restrict_);
-            }
-
-            F cascade() const {
-                return this->with(referential_action::cascade);
-            }
-
-            F set_null() const {
-                return this->with(referential_action::set_null);
-            }
-
-            F set_default() const {
-                return this->with(referential_action::set_default);
-            }
-
-        private:
-            F with(referential_action action) const {
-                F result = this->key;
-                (this->onDelete ? result.delete_action : result.update_action) = action;
-                return result;
-            }
-
-            const F &key;
-            bool onDelete;
-        };
-
-        /**
-         *  `REFERENCES "table" ("column", ...)` with its actions: the column option `references(...)` (one
-         *  column) and the target of the table constraint `foreign_key(...).references(...)`. `Ss` are the
-         *  referencing columns, empty for the column option; `Rs` the referenced ones.
-         */
-        template<class S, class R>
-        struct foreign_key_t;
-
-        template<class ...Ss, class ...Rs>
-        struct foreign_key_t<std::tuple<Ss...>, std::tuple<Rs...>> {
-            using source_type = std::tuple<Ss...>;
-            using target_type = std::tuple<Rs...>;
-            using target_object_type = member_object_type_t<std::tuple_element_t<0, target_type>>;
-
-            static_assert(std::conjunction<std::is_same<member_object_type_t<Rs>, target_object_type>...>::value,
-                          "the referenced columns are in one table");
-
-            foreign_key_t(source_type source, target_type target) :
-            source(std::move(source)), target(std::move(target)) {}
-
-            foreign_key_t(const foreign_key_t &other) :
-            source(other.source), target(other.target), delete_action(other.delete_action),
-            update_action(other.update_action) {}
-
-            source_type source;
-            target_type target;
-            referential_action delete_action = referential_action::none;
-            referential_action update_action = referential_action::none;
-
-            referential_actions<foreign_key_t> on_update{*this, false};
-            referential_actions<foreign_key_t> on_delete{*this, true};
-        };
-
-        /**
-         *  What `foreign_key(...)` gives before `.references(...)`.
-         */
-        template<class ...Ss>
-        struct foreign_key_columns_t {
-            std::tuple<Ss...> source;
-
-            template<class ...Rs>
-            foreign_key_t<std::tuple<Ss...>, std::tuple<Rs...>> references(Rs ...targets) const {
-                static_assert(sizeof...(Rs) == sizeof...(Ss), "one referenced column for every column of the key");
-                static_assert(std::conjunction<std::is_member_object_pointer<Rs>...>::value,
-                              "references(...) takes member pointers of the referenced columns");
-                return {this->source, std::make_tuple(targets...)};
-            }
-        };
-
-        template<class T>
-        struct is_foreign_key : std::false_type {};
-
-        template<class S, class R>
-        struct is_foreign_key<foreign_key_t<S, R>> : std::true_type {};
-
-        template<class T>
-        struct is_references : std::false_type {};
-
-        template<class R>
-        struct is_references<foreign_key_t<std::tuple<>, std::tuple<R>>> : std::true_type {};
-    }
-
-    /**
-     *  As a column option, `REFERENCES "table" ("column")`: `references(&Department::id).on_delete.cascade()`.
-     */
-    template<class R>
-    internal::foreign_key_t<std::tuple<>, std::tuple<R>> references(R target) {
-        static_assert(std::is_member_object_pointer<R>::value,
-                      "references(...) takes a member pointer of the referenced column");
-        return {std::tuple<>(), std::make_tuple(target)};
-    }
-
-    /**
-     *  As a table element, `FOREIGN KEY (...) REFERENCES ...`:
-     *  `foreign_key(&Order::shopId, &Order::itemId).references(&Item::shopId, &Item::id).on_delete.cascade()`.
-     */
-    template<class S, class ...Ss>
-    internal::foreign_key_columns_t<S, Ss...> foreign_key(S source, Ss ...sources) {
-        static_assert(std::is_member_object_pointer<S>::value &&
-                          std::conjunction<std::is_member_object_pointer<Ss>...>::value,
-                      "foreign_key(...) takes member pointers of the columns");
-        return {std::make_tuple(source, sources...)};
-    }
-}
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  What make_column accepts after the member pointer.
-         */
-        template<class T>
-        struct is_column_option
-            : std::disjunction<std::is_same<T, primary_key_t>,
-                               std::is_same<T, unique_t>,
-                               std::is_same<T, identity_t>,
-                               std::is_same<T, identity_always_t>,
-                               std::is_same<T, collate_t>,
-                               is_default<T>,
-                               is_check<T>,
-                               is_generated_stored<T>,
-                               is_references<T>> {};
-
-        template<template<class> class Trait, class Tuple>
-        struct tuple_any_of;
-
-        template<template<class> class Trait, class ...Ts>
-        struct tuple_any_of<Trait, std::tuple<Ts...>> : std::disjunction<Trait<Ts>...> {};
-
-        struct column_base {
-            std::string name;
-        };
-        
-        template<class M, class ...Opts>
-        struct column_t: column_base {
-            using member_pointer_t = M;
-            using options_type = std::tuple<Opts...>;
-            using field_type = member_field_type_t<member_pointer_t>;
-            
-            member_pointer_t member_pointer;
-            options_type options;
-            
-            static constexpr bool has_primary_key = tuple_contains<primary_key_t, options_type>::value;
-            static constexpr bool is_identity = tuple_contains<identity_t, options_type>::value ||
-                                                tuple_contains<identity_always_t, options_type>::value;
-            static constexpr bool is_generated = tuple_any_of<is_generated_stored, options_type>::value;
-            
-            /**
-             *  insert leaves identity and generated columns to the server.
-             */
-            static constexpr bool is_insertable = !is_identity && !is_generated;
-            
-            /**
-             *  update cannot set a generated column nor a `GENERATED ALWAYS` identity.
-             */
-            static constexpr bool is_updatable = !is_generated &&
-                                                 !tuple_contains<identity_always_t, options_type>::value;
-            
-            static_assert(std::conjunction<is_column_option<Opts>...>::value,
-                          "make_column takes primary_key(), unique(), identity(), default_value(...), check(...), "
-                          "collate(...), generated_always_as(...).stored() and references(...) after the member "
-                          "pointer");
-            static_assert(!is_identity || (std::is_integral<field_type>::value && std::is_signed<field_type>::value),
-                          "identity() needs a non-nullable integer column: smallint, integer or bigint");
-            static_assert(!(is_identity && is_generated), "a column is either identity() or generated");
-            
-            column_t(std::string name, member_pointer_t member_pointer, options_type options):
-            column_base{std::move(name)},
-            member_pointer(member_pointer),
-            options(std::move(options))
-            {}
-        };
-    
-        template<class T>
-        struct is_column: std::false_type {};
-    
-        template<class M, class ...Opts>
-        struct is_column<column_t<M, Opts...>>: std::true_type {};
-        
-        /**
-         *  `Column::has_primary_key`, false for the other elements of a table.
-         */
-        template<class T>
-        struct column_has_primary_key : std::false_type {};
-        
-        template<class M, class ...Opts>
-        struct column_has_primary_key<column_t<M, Opts...>>
-            : std::integral_constant<bool, column_t<M, Opts...>::has_primary_key> {};
-    }
-
-    template<class M, class ...Opts>
-    internal::column_t<M, Opts...> make_column(std::string name, M memberPointer, Opts... options) {
-        return {std::move(name), memberPointer, std::make_tuple(std::forward<Opts>(options)...)};
-    }
-}
-
-// #include "schema/table.hpp"
-
-#include <string>   //  std::string
-#include <tuple>    //  std::tuple, std::make_tuple, std::tuple_size, std::tuple_element_t, std::get, std::tuple_cat
-#include <initializer_list>  //  std::initializer_list
-#include <cstddef>  //  std::size_t
-#include <system_error>  //  std::system_error
-#include <type_traits>  //  std::integral_constant, std::true_type, std::is_same, std::disjunction,
-                        //  std::decay_t, std::conditional_t
-#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval
-
-
-namespace psql_orm {
-    namespace internal {
-        //  Not a fold expression: Visual Studio 2017 does not accept one in a static member initializer.
-        constexpr int count_true(std::initializer_list<bool> values) {
-            int result = 0;
-            for (bool value : values) {
-                result += value ? 1 : 0;
-            }
-            return result;
-        }
-        
-        constexpr int sum(std::initializer_list<int> values) {
-            int result = 0;
-            for (int value : values) {
-                result += value;
-            }
-            return result;
-        }
-        
-        /**
-         *  What make_table accepts besides columns: the table constraints.
-         */
-        template<class T>
-        struct is_table_constraint
-            : std::disjunction<is_primary_key_columns<T>, is_unique_columns<T>, is_check<T>, is_foreign_key<T>> {};
-        
-        /**
-         *  A table constraint of `O` names columns of `O`; true for the other elements.
-         */
-        template<class O, class E>
-        struct names_columns_of : std::true_type {};
-        
-        template<class O, class ...Ms>
-        struct names_columns_of<O, primary_key_columns_t<Ms...>> : are_members_of<O, Ms...> {};
-        
-        template<class O, class ...Ms>
-        struct names_columns_of<O, unique_columns_t<Ms...>> : are_members_of<O, Ms...> {};
-        
-        template<class O, class ...Ss, class R>
-        struct names_columns_of<O, foreign_key_t<std::tuple<Ss...>, R>> : are_members_of<O, Ss...> {};
-    
-        /**
-         *  The C++ types of the primary key columns an element of a table declares, as a std::tuple.
-         */
-        template<class E>
-        struct primary_key_fields_of {
-            using type = std::tuple<>;
-        };
-        
-        template<class M, class ...Opts>
-        struct primary_key_fields_of<column_t<M, Opts...>> {
-            using type = std::conditional_t<column_t<M, Opts...>::has_primary_key,
-                                            std::tuple<member_field_type_t<M>>,
-                                            std::tuple<>>;
-        };
-        
-        template<class ...Ms>
-        struct primary_key_fields_of<primary_key_columns_t<Ms...>> {
-            using type = std::tuple<member_field_type_t<Ms>...>;
-        };
-    
-        struct table_base {
-            std::string name;
-        };
-        
-        /**
-         *  Columns and table constraints of `O`, in the order of declaration.
-         */
-        template<class O, class... Es>
-        struct table_t : table_base {
-            using elements_type = std::tuple<Es...>;
-            using object_type = O;
-            
-            elements_type elements;
-            
-            static constexpr int columns_count = count_true({is_column<Es>::value...});
-            
-            /**
-             *  Columns with the option primary_key(); several of them form a composite key.
-             */
-            static constexpr int column_primary_keys_count = count_true({column_has_primary_key<Es>::value...});
-            
-            /**
-             *  Columns of the table constraint primary_key(...), if there is one.
-             */
-            static constexpr int table_primary_key_columns_count = sum({primary_key_columns_size<Es>::value...});
-            
-            static constexpr int primary_key_columns_count = column_primary_keys_count +
-                                                             table_primary_key_columns_count;
-            
-            static constexpr bool has_table_primary_key = count_true({is_primary_key_columns<Es>::value...}) > 0;
-            
-            /**
-             *  The C++ types of the primary key columns in the order of the key, as a std::tuple; empty without a
-             *  primary key. A table has its key either on columns or as a table constraint, so the elements in the
-             *  order of declaration give the order of the key.
-             */
-            using primary_key_fields_type =
-                decltype(std::tuple_cat(std::declval<typename primary_key_fields_of<Es>::type>()...));
-            
-            static_assert(count_true({(is_column<Es>::value || is_table_constraint<Es>::value)...}) ==
-                              int(sizeof...(Es)),
-                          "make_table takes columns and the table constraints primary_key(...), unique(...), "
-                          "check(...) and foreign_key(...).references(...)");
-            static_assert(count_true({names_columns_of<O, Es>::value...}) == int(sizeof...(Es)),
-                          "primary_key(...), unique(...) and foreign_key(...) of a table name columns of that table");
-            static_assert(count_true({is_primary_key_columns<Es>::value...}) <= 1,
-                          "a table has one primary key");
-            static_assert(!(has_table_primary_key && column_primary_keys_count > 0),
-                          "a table has one primary key: declare it with primary_key() on columns or with "
-                          "primary_key(...) on the table, not both");
-            
-            table_t(std::string name, elements_type elements):
-            table_base{std::move(name)},
-            elements(std::move(elements))
-            {}
-            
-            /**
-             *  Calls `callable(column)` for every column, in the order of declaration.
-             */
-            template<class C>
-            void for_each_column(const C &callable) const {
-                iterate_tuple(this->elements, [&callable](auto &element) {
-                    if constexpr (is_column<std::decay_t<decltype(element)>>::value) {
-                        callable(element);
-                    }
-                });
-            }
-            
-            /**
-             *  Calls `callable(element)` for every table constraint, in the order of declaration.
-             */
-            template<class C>
-            void for_each_table_constraint(const C &callable) const {
-                iterate_tuple(this->elements, [&callable](auto &element) {
-                    if constexpr (is_table_constraint<std::decay_t<decltype(element)>>::value) {
-                        callable(element);
-                    }
-                });
-            }
-            
-            /**
-             *  Calls `callable(column)` for the column of `memberPointer`; throws orm_error_code::column_not_found if
-             *  no column of the table has it.
-             */
-            template<class M, class C>
-            void with_column(M memberPointer, const C &callable) const {
-                bool found = false;
-                this->for_each_column([memberPointer, &callable, &found](auto &column) {
-                    using Column = std::decay_t<decltype(column)>;
-                    if constexpr (std::is_same<typename Column::member_pointer_t, M>::value) {
-                        if (!found && column.member_pointer == memberPointer) {
-                            found = true;
-                            callable(column);
-                        }
-                    }
-                });
-                if (!found) {
-                    throw std::system_error(make_error_code(orm_error_code::column_not_found),
-                                            "table \"" + this->name + "\"");
-                }
-            }
-            
-            /**
-             *  Calls `callable(column)` for every column of the primary key, in the order of the key: the order of
-             *  primary_key(...), or of declaration for columns with primary_key().
-             */
-            template<class C>
-            void for_each_primary_key_column(const C &callable) const {
-                this->for_each_primary_key_column_at([&callable](auto &column, auto) {
-                    callable(column);
-                });
-            }
-            
-            /**
-             *  Calls `callable(column, id)` for every column of the primary key with the id of the same position in
-             *  `ids`, a tuple of as many ids as the key has columns.
-             */
-            template<class Ids, class C>
-            void for_each_primary_key_value(const Ids &ids, const C &callable) const {
-                this->for_each_primary_key_column_at([&ids, &callable](auto &column, auto position) {
-                    callable(column, std::get<decltype(position)::value>(ids));
-                });
-            }
-            
-            /**
-             *  Whether the column is in the primary key.
-             */
-            template<class Column>
-            bool is_primary_key_column(const Column &column) const {
-                bool result = Column::has_primary_key;
-                if constexpr (has_table_primary_key) {
-                    this->for_each_primary_key_column([&column, &result](auto &keyColumn) {
-                        result = result || &keyColumn == static_cast<const column_base *>(&column);
-                    });
-                }
-                return result;
-            }
-            
-        private:
-            /**
-             *  Calls `callable(column, std::integral_constant<std::size_t, K>)` for the K-th column of the key.
-             */
-            template<class C>
-            void for_each_primary_key_column_at(const C &callable) const {
-                if constexpr (has_table_primary_key) {
-                    iterate_tuple(this->elements, [this, &callable](auto &element) {
-                        using Element = std::decay_t<decltype(element)>;
-                        if constexpr (is_primary_key_columns<Element>::value) {
-                            this->for_each_key_member(
-                                element.members,
-                                callable,
-                                std::make_index_sequence<std::tuple_size<typename Element::members_type>::value>{});
-                        }
-                    });
-                } else {
-                    this->for_each_column_primary_key_at<0, 0>(callable);
-                }
-            }
-            
-            template<class Members, class C, std::size_t ...Ks>
-            void for_each_key_member(const Members &members, const C &callable, std::index_sequence<Ks...>) const {
-                (this->with_column(std::get<Ks>(members),
-                                   [&callable](auto &column) {
-                                       callable(column, std::integral_constant<std::size_t, Ks>{});
-                                   }),
-                 ...);
-            }
-            
-            template<std::size_t I, std::size_t K, class C>
-            void for_each_column_primary_key_at(const C &callable) const {
-                if constexpr (I < std::tuple_size<elements_type>::value) {
-                    using Element = std::tuple_element_t<I, elements_type>;
-                    if constexpr (column_has_primary_key<Element>::value) {
-                        callable(std::get<I>(this->elements), std::integral_constant<std::size_t, K>{});
-                        this->for_each_column_primary_key_at<I + 1, K + 1>(callable);
-                    } else {
-                        this->for_each_column_primary_key_at<I + 1, K>(callable);
-                    }
-                }
-            }
-        };
-    }
-    
-    template<class O, class... Es>
-    internal::table_t<O, Es...> make_table(std::string name, Es ...elements) {
-        return {std::move(name), std::make_tuple(std::forward<Es>(elements)...)};
-    }
-}
 
 // #include "statement_serializer/constant_expression.hpp"
 
@@ -8371,6 +8880,81 @@ namespace psql_orm {
     namespace internal {
 
         /**
+         *  An element of the key of an index: `"email"` for a column, `(lower("email"))` for an expression, whose
+         *  constants are literals (D7).
+         */
+        template<class Table, class E>
+        std::string index_element_sql(const Table &table, const E &element) {
+            std::string result;
+            if constexpr (std::is_member_object_pointer<E>::value) {
+                table.with_column(element, [&result](auto &column) {
+                    result = quote_identifier(column.name);
+                });
+            } else if constexpr (is_column_pointer<E>::value) {
+                table.with_column(element.member_pointer, [&result](auto &column) {
+                    result = quote_identifier(column.name);
+                });
+            } else {
+                result = "(" + serialize_constant_expression(table, element, false) + ")";
+            }
+            return result;
+        }
+
+        /**
+         *  `CREATE [UNIQUE] INDEX indexName ON tableName [USING method] (key) [INCLUDE (...)] [WHERE condition]`
+         *  of `index` over `table`; both names come quoted. sync_schema names the index and the table of the
+         *  database, or the temporary ones of the comparison (D6).
+         */
+        template<class Table, class Index>
+        std::string create_index_sql(const Table &table, const Index &index, const std::string &indexName,
+                                     const std::string &tableName) {
+            std::string result = index.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
+            result += indexName + " ON " + tableName;
+            if (index.method) {
+                result += " USING " + std::string(index_method_sql(*index.method));
+            }
+            result += " (";
+            bool first = true;
+            iterate_tuple(index.columns, [&table, &result, &first](auto &element) {
+                if (!first) {
+                    result += ", ";
+                }
+                first = false;
+                result += index_element_sql(table, element);
+            });
+            result += ")";
+            if constexpr (std::tuple_size<typename Index::included_type>::value > 0) {
+                result += " INCLUDE (";
+                first = true;
+                iterate_tuple(index.included, [&table, &result, &first](auto member) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += index_element_sql(table, member);
+                });
+                result += ")";
+            }
+            if constexpr (!std::is_same<typename Index::condition_type, no_index_condition_t>::value) {
+                result += " WHERE " + serialize_constant_expression(table, index.condition, false);
+            }
+            return result;
+        }
+    }
+}
+
+// #include "statement_serializer/create_table.hpp"
+
+#include <string>  //  std::string
+#include <tuple>  //  std::tuple, std::get, std::tuple_size
+#include <type_traits>  //  std::decay_t, std::is_same
+#include <utility>  //  std::index_sequence, std::make_index_sequence
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
          *  What a definition of a table or a column includes. sync_schema creates tables without their foreign keys
          *  and adds those after all the tables exist; a column it adds gets its constraints separately.
          */
@@ -8407,14 +8991,14 @@ namespace psql_orm {
             std::string columns;
             iterate_tuple(key.target, [&tables, &tableName, &columns](auto memberPointer) {
                 with_table_column(tables, memberPointer, [&tableName, &columns](auto &table, auto &column) {
-                    tableName = table.name;
+                    tableName = quote_table_name(table);
                     if (!columns.empty()) {
                         columns += ", ";
                     }
                     columns += quote_identifier(column.name);
                 });
             });
-            std::string result = " REFERENCES " + quote_identifier(tableName) + " (" + columns + ")";
+            std::string result = " REFERENCES " + tableName + " (" + columns + ")";
             if (key.delete_action != referential_action::none) {
                 result += " ON DELETE " + std::string(referential_action_sql(key.delete_action));
             }
@@ -8536,7 +9120,7 @@ namespace psql_orm {
          */
         template<class Tables, class Table>
         std::string create_table_sql(const Tables &tables, const Table &table) {
-            return "CREATE TABLE " + quote_identifier(table.name) + " " +
+            return "CREATE TABLE " + quote_table_name(table) + " " +
                    table_elements_sql(tables, table, definition_parts::all);
         }
     }
@@ -8563,19 +9147,19 @@ namespace psql_orm {
 namespace psql_orm {
 
     /**
-     *  What sync_schema did to a table, or what sync_schema_simulate says it would do. The names are those of
-     *  sqlite_orm where the meaning is the same. sqlite_orm's dropped_and_recreated has no counterpart: PostgreSQL
-     *  alters a table in place and psql_orm never drops one; a change it cannot make fails and rolls back (D6).
+     *  What sync_schema did to a table or an index, or what sync_schema_simulate says it would do. The names are
+     *  those of sqlite_orm where the meaning is the same. A table is never dropped: PostgreSQL alters it in place,
+     *  and a change psql_orm cannot make fails and rolls back (D6); dropped_and_recreated is for indexes only.
      */
     enum class sync_schema_result {
 
         /**
-         *  The table did not exist and was created.
+         *  The table (or the index) did not exist and was created.
          */
         new_table_created,
 
         /**
-         *  The table is as declared; nothing was done.
+         *  The table (or the index) is as declared; nothing was done.
          */
         already_in_sync,
 
@@ -8593,6 +9177,12 @@ namespace psql_orm {
          *  Both old_columns_removed and new_columns_added.
          */
         new_columns_added_and_old_columns_removed,
+        
+        /**
+         *  An index that differs from its declaration (columns, expressions, INCLUDE, predicate, method,
+         *  uniqueness, or another table) was dropped and created again. Never a table.
+         */
+        dropped_and_recreated,
 
         /**
          *  Existing columns or constraints were changed in place: type, collation, NOT NULL, default, identity,
@@ -8614,6 +9204,8 @@ namespace psql_orm {
                 return os << "new columns added";
             case sync_schema_result::new_columns_added_and_old_columns_removed:
                 return os << "old excess columns removed and new columns added";
+            case sync_schema_result::dropped_and_recreated:
+                return os << "old table dropped and recreated";
             case sync_schema_result::altered:
                 return os << "table altered";
         }
@@ -8638,6 +9230,9 @@ namespace psql_orm {
          */
         struct declared_table {
             std::string name;
+            
+            //  empty for a table without .schema(...)
+            std::string schema_name;
 
             //  every column, in the order of declaration, and its definition for ADD COLUMN: type, collation,
             //  NOT NULL, identity, default and generation, without constraints
@@ -8661,6 +9256,9 @@ namespace psql_orm {
             std::vector<std::string> drop_foreign_keys;
             std::vector<std::string> statements;
             std::vector<std::string> add_foreign_keys;
+
+            //  the columns dropped and added again: the server drops the indexes on them with them
+            std::vector<std::string> recreated_columns;
         };
 
         inline bool contains(const std::vector<std::string> &names, const std::string &name) {
@@ -8708,7 +9306,7 @@ namespace psql_orm {
             plan.result = sync_schema_result::new_table_created;
             plan.statements.push_back(table.create_sql);
             for (const declared_foreign_key &key : table.foreign_keys) {
-                plan.add_foreign_keys.push_back("ALTER TABLE " + quote_identifier(table.name) + " ADD " + key.sql);
+                plan.add_foreign_keys.push_back("ALTER TABLE " + quote_table_name(table.schema_name, table.name) + " ADD " + key.sql);
             }
             return plan;
         }
@@ -8722,7 +9320,7 @@ namespace psql_orm {
         inline table_plan plan_table_changes(const declared_table &table,
                                              const table_description &existing,
                                              const table_description &declared) {
-            const std::string alterTable = "ALTER TABLE " + quote_identifier(table.name) + " ";
+            const std::string alterTable = "ALTER TABLE " + quote_table_name(table.schema_name, table.name) + " ";
             table_plan plan;
             std::vector<std::string> dropped;
             std::vector<std::string> added;
@@ -8884,6 +9482,7 @@ namespace psql_orm {
                 }
             }
             plan.statements.insert(plan.statements.end(), addConstraints.begin(), addConstraints.end());
+            plan.recreated_columns = recreated;
             
             if (altered) {
                 plan.result = sync_schema_result::altered;
@@ -8907,6 +9506,9 @@ namespace psql_orm {
          *  declaration back from the server (D6), and drops right after.
          */
         constexpr std::string_view sync_schema_temporary_table = "psql_orm_sync_schema";
+
+        //  the temporary index on it, of the declaration of an index (D6)
+        constexpr std::string_view sync_schema_temporary_index = "psql_orm_sync_schema_index";
 
         /**
          *  An action as confupdtype and confdeltype have it; none is NO ACTION, the default of PostgreSQL.
@@ -8960,7 +9562,8 @@ namespace psql_orm {
         declared_table declare_table(const Tables &tables, const Table &table) {
             declared_table result;
             result.name = table.name;
-            result.create_sql = "CREATE TABLE " + quote_identifier(table.name) + " " +
+            result.schema_name = table.schema_name;
+            result.create_sql = "CREATE TABLE " + quote_table_name(table) + " " +
                                 table_elements_sql(tables, table, definition_parts::without_foreign_keys);
             iterate_tuple(table.elements, [&tables, &table, &result](auto &element) {
                 using Element = std::decay_t<decltype(element)>;
@@ -8996,6 +9599,169 @@ namespace psql_orm {
         std::string create_temporary_table_sql(const Tables &tables, const Table &table) {
             return "CREATE TEMPORARY TABLE " + quote_identifier(sync_schema_temporary_table) + " " +
                    table_elements_sql(tables, table, definition_parts::without_foreign_keys);
+        }
+    }
+}
+
+// #include "sync_schema/index_description.hpp"
+
+#include <cstdint>  //  int32_t
+#include <optional>  //  std::optional, std::nullopt
+#include <string>  //  std::string
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  An index as pg_index has it. The columns and expressions are the server's own text (pg_get_indexdef of
+         *  each column, pg_get_expr of the predicate), which names neither the index nor its table, so an index
+         *  and the same index declared on the temporary table of sync_schema read alike (D6).
+         */
+        struct index_description {
+            bool unique = false;
+
+            //  amname: "btree", "gin", ...
+            std::string method;
+
+            //  the key, in its order, and the columns of INCLUDE
+            std::vector<std::string> key;
+            std::vector<std::string> included;
+
+            //  the condition of a partial index; empty if none
+            std::string predicate;
+
+            //  whether the index is on the table sync_schema asked about, and not on another one of the same name
+            bool on_table = false;
+        };
+
+        /**
+         *  The index `quotedName` (found by the search_path of the session when not qualified), with on_table
+         *  telling whether it is on `quotedTable`; std::nullopt if there is no such index.
+         */
+        inline std::optional<index_description> describe_index(const executor &queries,
+                                                                const std::string &quotedName,
+                                                                const std::string &quotedTable) {
+            parameters values;
+            values.add(quotedName);
+            values.add(quotedTable);
+            const result found = queries.execute(
+                "SELECT i.indisunique, a.amname::text, i.indnkeyatts::integer, "
+                "coalesce(pg_get_expr(i.indpred, i.indrelid), ''), coalesce(i.indrelid = to_regclass($2), false) "
+                "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam "
+                "WHERE i.indexrelid = to_regclass($1)",
+                values,
+                PGRES_TUPLES_OK);
+            if (0 == found.rows_count()) {
+                return std::nullopt;
+            }
+            index_description description;
+            description.unique = read_field<bool>(found, 0, 0, "indisunique");
+            description.method = read_field<std::string>(found, 0, 1, "amname");
+            const int keyCount = read_field<int32_t>(found, 0, 2, "indnkeyatts");
+            description.predicate = read_field<std::string>(found, 0, 3, "indpred");
+            description.on_table = read_field<bool>(found, 0, 4, "indrelid");
+
+            parameters name;
+            name.add(quotedName);
+            const result columns = queries.execute(
+                "SELECT pg_get_indexdef(i.indexrelid, k, true) FROM pg_index i "
+                "CROSS JOIN generate_series(1, i.indnatts::integer) AS k WHERE i.indexrelid = to_regclass($1) "
+                "ORDER BY k",
+                name,
+                PGRES_TUPLES_OK);
+            for (int row = 0; row < columns.rows_count(); ++row) {
+                std::string column = read_field<std::string>(columns, row, 0, "pg_get_indexdef");
+                (row < keyCount ? description.key : description.included).push_back(std::move(column));
+            }
+            return description;
+        }
+
+        /**
+         *  The columns of its table that the index `quotedName` reads, by name: those of its key, of INCLUDE, of
+         *  its expressions and of its predicate, as pg_depend has them. Dropping one of them drops the index.
+         */
+        inline std::vector<std::string> index_columns(const executor &queries, const std::string &quotedName) {
+            parameters name;
+            name.add(quotedName);
+            const result columns = queries.execute(
+                "SELECT a.attname::text FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND "
+                "a.attnum = d.refobjsubid WHERE d.classid = 'pg_class'::regclass AND d.objid = to_regclass($1) AND "
+                "d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 ORDER BY a.attnum",
+                name,
+                PGRES_TUPLES_OK);
+            std::vector<std::string> result;
+            for (int row = 0; row < columns.rows_count(); ++row) {
+                result.push_back(read_field<std::string>(columns, row, 0, "attname"));
+            }
+            return result;
+        }
+    }
+}
+
+// #include "sync_schema/index_plan.hpp"
+
+#include <optional>  //  std::optional
+#include <string>  //  std::string
+#include <vector>  //  std::vector
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The statements that bring one index to its declaration: an index to drop goes before the tables are
+         *  changed, the index is created after them, when its columns exist.
+         */
+        struct index_plan {
+            sync_schema_result result = sync_schema_result::already_in_sync;
+            std::vector<std::string> drop;
+            std::vector<std::string> create;
+        };
+
+        /**
+         *  Two indexes are the same if they index the same: the server's text of the key, the included columns
+         *  and the predicate, the method and uniqueness, on the same table.
+         */
+        inline bool same_index(const index_description &existing, const index_description &declared) {
+            return existing.on_table && existing.unique == declared.unique && existing.method == declared.method &&
+                   existing.key == declared.key && existing.included == declared.included &&
+                   existing.predicate == declared.predicate;
+        }
+
+        /**
+         *  An index of a table that does not exist yet, or that the database does not have.
+         */
+        inline index_plan plan_new_index(const std::string &createSql) {
+            index_plan plan;
+            plan.result = sync_schema_result::new_table_created;
+            plan.create.push_back(createSql);
+            return plan;
+        }
+
+        /**
+         *  The index `quotedName` as the database has it, `existing`, and as the server describes its declaration,
+         *  `declared` (the temporary index of D6): nothing to do if they are the same, dropped and created again
+         *  otherwise; created if the database has no such index. `readsRecreated`: the index reads a column that
+         *  the plan of its table drops and adds again, which drops the index too, so it is dropped before the
+         *  changes of the tables and created after them even if it is as declared.
+         */
+        inline index_plan plan_index(const std::string &quotedName,
+                                     const std::string &createSql,
+                                     const std::optional<index_description> &existing,
+                                     const index_description &declared,
+                                     bool readsRecreated = false) {
+            if (!existing) {
+                return plan_new_index(createSql);
+            }
+            index_plan plan;
+            if (readsRecreated || !same_index(*existing, declared)) {
+                plan.result = sync_schema_result::dropped_and_recreated;
+                plan.drop.push_back("DROP INDEX " + quotedName);
+                plan.create.push_back(createSql);
+            }
+            return plan;
         }
     }
 }
@@ -9078,94 +9844,6 @@ namespace psql_orm {
     }
 }
 
-// #include "types/row_reader.hpp"
-
-#include <cstddef>  //  std::size_t
-#include <string>  //  std::string, std::to_string
-#include <system_error>  //  std::system_error
-#include <tuple>  //  std::tuple, std::get
-#include <utility>  //  std::index_sequence, std::make_index_sequence, std::move
-#include <vector>  //  std::vector
-
-
-namespace psql_orm {
-    namespace internal {
-
-        template<class Fields>
-        struct row_reader;
-
-        /**
-         *  Rows of a result with one column per field of `Fs`, in this order, named `names` in error messages.
-         */
-        template<class ...Fs>
-        struct row_reader<std::tuple<Fs...>> {
-            using row_type = row_type_t<std::tuple<Fs...>>;
-
-            static std::vector<row_type> read_all(const result &queryResult, const std::vector<std::string> &names) {
-                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
-                const int rowsCount = queryResult.rows_count();
-                std::vector<row_type> rows;
-                rows.reserve(std::size_t(rowsCount));
-                for (int row = 0; row < rowsCount; ++row) {
-                    rows.push_back(read(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
-                }
-                return rows;
-            }
-
-            /**
-             *  As read_all, a std::tuple for every row, even of one field.
-             */
-            static std::vector<std::tuple<Fs...>> read_all_tuples(const result &queryResult,
-                                                                  const std::vector<std::string> &names) {
-                check(queryResult, names, std::make_index_sequence<sizeof...(Fs)>{});
-                const int rowsCount = queryResult.rows_count();
-                std::vector<std::tuple<Fs...>> rows;
-                rows.reserve(std::size_t(rowsCount));
-                for (int row = 0; row < rowsCount; ++row) {
-                    rows.push_back(read_tuple(queryResult, row, names, std::make_index_sequence<sizeof...(Fs)>{}));
-                }
-                return rows;
-            }
-
-        private:
-            template<std::size_t ...Is>
-            static void check(const result &queryResult, const std::vector<std::string> &names,
-                              std::index_sequence<Is...>) {
-                const int columnsCount = queryResult.columns_count();
-                if (columnsCount != int(sizeof...(Fs))) {
-                    throw std::system_error(make_error_code(orm_error_code::column_count_mismatch),
-                                            std::to_string(columnsCount) + " received, " +
-                                                std::to_string(sizeof...(Fs)) + " expected");
-                }
-                (check_column_type<Fs>(queryResult, int(Is), names[Is]), ...);
-            }
-
-            template<std::size_t ...Is>
-            static std::tuple<Fs...> read_tuple(const result &queryResult, int row,
-                                                const std::vector<std::string> &names, std::index_sequence<Is...>) {
-                //  braces: the fields are read in order
-                return std::tuple<Fs...>{read_field<Fs>(queryResult, row, int(Is), names[Is])...};
-            }
-
-            template<std::size_t ...Is>
-            static row_type read(const result &queryResult, int row, const std::vector<std::string> &names,
-                                 std::index_sequence<Is...> indexes) {
-                std::tuple<Fs...> fields = read_tuple(queryResult, row, names, indexes);
-                if constexpr (sizeof...(Fs) == 1) {
-                    return std::get<0>(std::move(fields));
-                } else {
-                    return fields;
-                }
-            }
-        };
-
-        template<class Fields>
-        std::vector<row_type_t<Fields>> read_rows(const result &queryResult, const std::vector<std::string> &names) {
-            return row_reader<Fields>::read_all(queryResult, names);
-        }
-    }
-}
-
 namespace psql_orm {
     namespace internal {
         
@@ -9191,17 +9869,69 @@ namespace psql_orm {
         struct last_is_returning<A, Args...>
             : std::conditional_t<sizeof...(Args) == 0, is_returning<A>, last_is_returning<Args...>> {};
         
+        template<class T>
+        struct is_storage_table : std::negation<is_index<T>> {};
+        
+        template<template<class> class Predicate, class T>
+        auto select_element(T &element) {
+            if constexpr (Predicate<T>::value) {
+                return std::make_tuple(std::move(element));
+            } else {
+                return std::tuple<>();
+            }
+        }
+        
+        /**
+         *  The elements of make_storage for which Predicate holds, in their order, moved out of `elements`.
+         */
+        template<template<class> class Predicate, class ...Ts, std::size_t ...Is>
+        auto select_elements(std::tuple<Ts...> &elements, std::index_sequence<Is...>) {
+            return std::tuple_cat(select_element<Predicate>(std::get<Is>(elements))...);
+        }
+        
+        template<template<class> class Predicate, class ...Ts>
+        auto select_elements(std::tuple<Ts...> &elements) {
+            return select_elements<Predicate>(elements, std::make_index_sequence<sizeof...(Ts)>{});
+        }
+        
+        template<class O, class Tables>
+        struct has_table_of;
+        
+        template<class O, class ...Tables>
+        struct has_table_of<O, std::tuple<Tables...>>
+            : std::disjunction<std::is_same<O, typename Tables::object_type>...> {};
+        
+        template<class Tables, class Indexes>
+        struct indexes_have_tables;
+        
+        template<class Tables, class ...Indexes>
+        struct indexes_have_tables<Tables, std::tuple<Indexes...>>
+            : std::conjunction<has_table_of<typename Indexes::object_type, Tables>...> {};
+        
+        /**
+         *  The tables and the indexes (make_index, make_unique_index) of a storage, in any order among the
+         *  arguments of make_storage.
+         */
         template<class ...Ts>
         struct storage_t : storage_base {
-            using tables_type = std::tuple<Ts...>;
+            using elements_type = std::tuple<Ts...>;
+            using tables_type = decltype(select_elements<is_storage_table>(std::declval<elements_type &>()));
+            using indexes_type = decltype(select_elements<is_index>(std::declval<elements_type &>()));
+            
+            static_assert(indexes_have_tables<tables_type, indexes_type>::value,
+                          "an index is of a table of the storage: its make_table<O>(...) among the arguments of "
+                          "make_storage");
             
             tables_type tables;
+            indexes_type indexes;
             
-            storage_t(std::string connectionString, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionString), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(std::string connectionString, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionString), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), indexes(select_elements<is_index>(elements)) {}
             
-            storage_t(connection_params connectionParams, libpq_api libpqApi, tables_type tables) :
-            storage_base(std::move(connectionParams), std::move(libpqApi)), tables(std::move(tables)) {}
+            storage_t(connection_params connectionParams, libpq_api libpqApi, elements_type elements) :
+            storage_base(std::move(connectionParams), std::move(libpqApi)),
+            tables(select_elements<is_storage_table>(elements)), indexes(select_elements<is_index>(elements)) {}
             
             using storage_base::drop_table;
             using storage_base::table_exists;
@@ -9469,8 +10199,8 @@ namespace psql_orm {
                 std::string sql = update_sql(table, object, values);
                 if (sql.empty()) {
                     std::vector<std::string> names;
-                    sql = "SELECT " + returning_columns(table, returned, names) + " FROM " + quote_identifier(table.name) + " WHERE " +
-                          primary_key_condition(table, 1);
+                    sql = "SELECT " + returning_columns(table, returned, names) + " FROM " + quote_table_name(table) +
+                          " WHERE " + primary_key_condition(table, 1);
                     table.for_each_primary_key_column([&values, &object](auto &column) {
                         values.add(object.*column.member_pointer);
                     });
@@ -9587,7 +10317,7 @@ namespace psql_orm {
             template<class O>
             void drop_table() {
                 auto &table = find_table_by_object<O>(this->tables);
-                this->get_executor().execute("DROP TABLE " + quote_identifier(table.name),
+                this->get_executor().execute("DROP TABLE " + quote_table_name(table),
                                              parameters(),
                                              PGRES_COMMAND_OK);
             }
@@ -9598,7 +10328,7 @@ namespace psql_orm {
             template<class O>
             bool table_exists() {
                 auto &table = find_table_by_object<O>(this->tables);
-                return internal::table_exists(this->get_executor(), quote_identifier(table.name));
+                return internal::table_exists(this->get_executor(), quote_table_name(table));
             }
             
             /**
@@ -9610,6 +10340,12 @@ namespace psql_orm {
              *  declaration is read back from a temporary table, so expressions are compared as the server normalizes
              *  them. Tables of the database that the storage does not declare are left alone.
              *
+             *  The schemas of `.schema(...)` that the database does not have are created first. An index of
+             *  make_index is created if the database has none of its name; one that differs from its declaration
+             *  (columns, expressions, INCLUDE, predicate, method, uniqueness, table) is dropped and created again,
+             *  compared as the server describes the same index on the temporary table. Indexes the storage does not
+             *  declare are left alone.
+             *
              *  A change the data does not allow (a NOT NULL column without a default added to a table with rows, a
              *  type the values cannot be cast to) fails on the server: the transaction is rolled back and pg_error is
              *  thrown. In a transaction already open, sync_schema runs in a savepoint of it.
@@ -9617,7 +10353,7 @@ namespace psql_orm {
              *  `preserve` is accepted for code moved from sqlite_orm and changes nothing: PostgreSQL drops a column
              *  in place, so the rows and their other columns are always kept.
              *
-             *  Returns what was done, by table name.
+             *  Returns what was done, by the name of the table or the index, `app.users` for one in a schema.
              */
             std::map<std::string, sync_schema_result> sync_schema(bool preserve = false) {
                 (void)preserve;
@@ -9625,8 +10361,8 @@ namespace psql_orm {
             }
             
             /**
-             *  What sync_schema would do, by table name, without changing anything: the same reading of the schema
-             *  in a transaction that is rolled back.
+             *  What sync_schema would do, by the name of the table or the index, without changing anything: the same
+             *  reading of the schema in a transaction that is rolled back.
              */
             std::map<std::string, sync_schema_result> sync_schema_simulate(bool preserve = false) {
                 (void)preserve;
@@ -9727,7 +10463,7 @@ namespace psql_orm {
                         placeholders += parameter_placeholder(values.size());
                     }
                 });
-                return "INSERT INTO " + quote_identifier(table.name) +
+                return "INSERT INTO " + quote_table_name(table) +
                        (columns.empty() ? std::string(" DEFAULT VALUES")
                                         : " (" + columns + ") VALUES (" + placeholders + ")");
             }
@@ -9741,7 +10477,7 @@ namespace psql_orm {
                 static_assert(Table::primary_key_columns_count > 0, "can't UPDATE object with no primary key");
                 static_assert(Table::columns_count > Table::primary_key_columns_count, "too few columns for UPDATE");
                 
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET ";
+                std::string sql = "UPDATE " + quote_table_name(table) + " SET ";
                 bool anySet = false;
                 table.for_each_column([&sql, &values, &object, &table, &anySet](auto &column) {
                     using Column = std::decay_t<decltype(column)>;
@@ -9912,7 +10648,7 @@ namespace psql_orm {
                                             PGRES_COMMAND_OK);
                             wrapped = true;
                         }
-                        const std::string sql = "INSERT INTO " + quote_identifier(table.name) + " (" + columns +
+                        const std::string sql = "INSERT INTO " + quote_table_name(table) + " (" + columns +
                                                 ") VALUES " + rows + returningClause;
                         if constexpr (is_returning<R>::value) {
                             auto queryResult = queries.execute(sql, values, PGRES_TUPLES_OK);
@@ -10024,18 +10760,92 @@ namespace psql_orm {
                 return result;
             }
             
+            /**
+             *  The key of a table or an index in what sync_schema returns: its name, `app.users` in a schema.
+             */
+            static std::string sync_schema_key(const std::string &schemaName, const std::string &name) {
+                return schemaName.empty() ? name : schemaName + "." + name;
+            }
+            
+            /**
+             *  `CREATE SCHEMA` of every schema of the tables that the database does not have. Not
+             *  `CREATE SCHEMA IF NOT EXISTS`, which needs the right to create schemas even when there is one.
+             */
+            std::vector<std::string> plan_schemas(const executor &queries) const {
+                std::vector<std::string> names;
+                iterate_tuple(this->tables, [&names](auto &table) {
+                    if (!table.schema_name.empty() && !contains(names, table.schema_name)) {
+                        names.push_back(table.schema_name);
+                    }
+                });
+                std::vector<std::string> statements;
+                for (const std::string &name : names) {
+                    if (!schema_exists(queries, name)) {
+                        statements.push_back("CREATE SCHEMA " + quote_identifier(name));
+                    }
+                }
+                return statements;
+            }
+            
+            /**
+             *  The plans of the indexes of `table`. `temporaryName` is the temporary table of its declaration
+             *  (D6), on which the declared index is created to be read back as the server normalizes it; empty for a
+             *  table that does not exist yet, whose indexes are all created. `recreatedColumns`: the columns of the
+             *  table that its plan drops and adds again; an index that reads one of them is created again.
+             */
+            template<class Table>
+            void plan_indexes(const executor &queries,
+                              const Table &table,
+                              const std::string &temporaryName,
+                              const std::vector<std::string> &recreatedColumns,
+                              std::vector<index_plan> &plans,
+                              std::map<std::string, sync_schema_result> &results) const {
+                iterate_tuple(this->indexes, [&](auto &index) {
+                    using Index = std::decay_t<decltype(index)>;
+                    if constexpr (std::is_same<typename Index::object_type, typename Table::object_type>::value) {
+                        const std::string quotedTable = quote_table_name(table);
+                        const std::string quotedName = quote_table_name(table.schema_name, index.name);
+                        const std::string createSql = create_index_sql(table, index, quote_identifier(index.name),
+                                                                       quotedTable);
+                        //  an index of this name on another table is dropped and created on this one
+                        const std::optional<index_description> existing =
+                            describe_index(queries, quotedName, quotedTable);
+                        bool readsRecreated = false;
+                        if (existing && existing->on_table && !recreatedColumns.empty()) {
+                            for (const std::string &column : index_columns(queries, quotedName)) {
+                                readsRecreated = readsRecreated || contains(recreatedColumns, column);
+                            }
+                        }
+                        index_description declared;
+                        if (existing && !temporaryName.empty()) {
+                            const std::string temporaryIndex = quote_identifier(sync_schema_temporary_index);
+                            queries.execute(create_index_sql(table, index, temporaryIndex, temporaryName),
+                                            parameters(),
+                                            PGRES_COMMAND_OK);
+                            declared = *describe_index(queries, temporaryIndex, temporaryName);
+                            queries.execute("DROP INDEX " + temporaryIndex, parameters(), PGRES_COMMAND_OK);
+                        }
+                        plans.push_back(plan_index(quotedName, createSql, existing, declared, readsRecreated));
+                        results.emplace(sync_schema_key(table.schema_name, index.name), plans.back().result);
+                    }
+                });
+            }
+            
             std::map<std::string, sync_schema_result> sync_tables(bool apply) {
                 const executor queries = this->get_executor();
                 const bool inTransaction = this->transaction_status() != PQTRANS_IDLE;
                 queries.execute(inTransaction ? "SAVEPOINT psql_orm_sync_schema" : "BEGIN", PGRES_COMMAND_OK);
                 try {
+                    const std::vector<std::string> schemas = this->plan_schemas(queries);
                     std::vector<table_plan> plans;
+                    std::vector<index_plan> indexPlans;
                     std::map<std::string, sync_schema_result> results;
-                    iterate_tuple(this->tables, [this, &queries, &plans, &results](auto &table) {
+                    iterate_tuple(this->tables, [this, &queries, &plans, &indexPlans, &results](auto &table) {
                         const declared_table declared = declare_table(this->tables, table);
-                        const std::string quotedName = quote_identifier(table.name);
+                        const std::string quotedName = quote_table_name(table);
                         if (!internal::table_exists(queries, quotedName)) {
                             plans.push_back(plan_new_table(declared));
+                            this->plan_indexes(queries, table, std::string(), {}, indexPlans, results);
                         } else {
                             const table_description existing = describe_table(queries, quotedName);
                             const std::string temporaryName = quote_identifier(sync_schema_temporary_table);
@@ -10043,20 +10853,33 @@ namespace psql_orm {
                                             parameters(),
                                             PGRES_COMMAND_OK);
                             const table_description target = describe_table(queries, temporaryName);
-                            queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                             plans.push_back(plan_table_changes(declared, existing, target));
+                            this->plan_indexes(queries,
+                                               table,
+                                               temporaryName,
+                                               plans.back().recreated_columns,
+                                               indexPlans,
+                                               results);
+                            queries.execute("DROP TABLE " + temporaryName, parameters(), PGRES_COMMAND_OK);
                         }
-                        results.emplace(table.name, plans.back().result);
+                        results.emplace(sync_schema_key(table.schema_name, table.name), plans.back().result);
                     });
                     if (apply) {
+                        execute_all(queries, schemas);
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.drop_foreign_keys);
+                        }
+                        for (const index_plan &plan : indexPlans) {
+                            execute_all(queries, plan.drop);
                         }
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.statements);
                         }
                         for (const table_plan &plan : plans) {
                             execute_all(queries, plan.add_foreign_keys);
+                        }
+                        for (const index_plan &plan : indexPlans) {
+                            execute_all(queries, plan.create);
                         }
                         queries.execute(inTransaction ? "RELEASE SAVEPOINT psql_orm_sync_schema" : "COMMIT",
                                         PGRES_COMMAND_OK);
@@ -10169,7 +10992,7 @@ namespace psql_orm {
             
             template<class Table, class Conditions>
             std::string get_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
-                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) +
+                return "SELECT " + column_names(table) + " FROM " + quote_table_name(table) +
                        serialize_conditions(this->tables, conditions, values);
             }
             
@@ -10179,26 +11002,26 @@ namespace psql_orm {
             template<class Table, class Ids>
             static std::string get_sql(const Table &table, const Ids &ids, parameters &values) {
                 bind_primary_key(table, ids, values);
-                return "SELECT " + column_names(table) + " FROM " + quote_identifier(table.name) + " WHERE " +
+                return "SELECT " + column_names(table) + " FROM " + quote_table_name(table) + " WHERE " +
                        primary_key_condition(table, 1);
             }
             
             template<class Table, class Ids>
             static std::string remove_sql(const Table &table, const Ids &ids, parameters &values) {
                 bind_primary_key(table, ids, values);
-                return "DELETE FROM " + quote_identifier(table.name) + " WHERE " + primary_key_condition(table, 1);
+                return "DELETE FROM " + quote_table_name(table) + " WHERE " + primary_key_condition(table, 1);
             }
             
             template<class Table, class Conditions>
             std::string remove_all_sql(const Table &table, const Conditions &conditions, parameters &values) const {
-                return "DELETE FROM " + quote_identifier(table.name) +
+                return "DELETE FROM " + quote_table_name(table) +
                        serialize_conditions(this->tables, conditions, values);
             }
             
             template<class Table, class ...As, class Conditions>
             std::string update_all_sql(const Table &table, const set_t<As...> &assigns, const Conditions &conditions,
                                        parameters &values) const {
-                std::string sql = "UPDATE " + quote_identifier(table.name) + " SET " +
+                std::string sql = "UPDATE " + quote_table_name(table) + " SET " +
                                   serialize_set(this->tables, table, assigns, values);
                 sql += serialize_conditions(this->tables, conditions, values);
                 return sql;

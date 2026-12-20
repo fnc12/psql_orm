@@ -142,6 +142,19 @@ namespace psql_orm {
         }
 
         /**
+         *  Whether the database has the schema `name`.
+         */
+        inline bool schema_exists(const executor &queries, const std::string &name) {
+            parameters values;
+            values.add(name);
+            const result found = queries.execute("SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)",
+                                                 values,
+                                                 PGRES_TUPLES_OK);
+            check_column_type<bool>(found, 0, "exists");
+            return read_field<bool>(found, 0, 0, "exists");
+        }
+        
+        /**
          *  The columns and constraints of the table `quotedName` (D6). Not null constraints, which PostgreSQL 18
          *  keeps in pg_constraint too, are columns' not_null.
          */

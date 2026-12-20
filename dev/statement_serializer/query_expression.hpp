@@ -17,6 +17,7 @@
 #include "../types/type_traits.hpp"
 #include "../statements/on_conflict.hpp"
 #include "quote_identifier.hpp"
+#include "table_name.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -39,7 +40,7 @@ namespace psql_orm {
                                          bool) {
                 std::string result;
                 with_table_column(tables, column.member_pointer, [&result](auto &table, auto &found) {
-                    result = quote_identifier(table.name) + "." + quote_identifier(found.name);
+                    result = quote_table_name(table) + "." + quote_identifier(found.name);
                 });
                 return result;
             }

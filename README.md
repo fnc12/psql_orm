@@ -243,6 +243,27 @@ storage.drop_table_if_exists("lines");  // DROP TABLE IF EXISTS "lines"
   `primary_key(&O::a, &O::b)` on the table, in its order; `get` and `remove` take the ids in the order of the key.
 - A member pointer that is not a column of its table is `orm_error_code::column_not_found`.
 
+### Schemas and indexes
+
+```cpp
+auto storage = make_storage("host=localhost dbname=app",
+    make_table<User>("users", ...).schema("app"),                  // "app"."users"
+    make_index("users_email_lower", lower(&User::email)).using_(index_method::btree),
+    make_unique_index("users_email", &User::email).include(&User::name),
+    make_index("users_active", &User::email, where(c(&User::active) == true)));
+storage.sync_schema();  // CREATE SCHEMA "app" if missing, CREATE TABLE "app"."users" (...), then
+                        // CREATE INDEX "users_email_lower" ON "app"."users" USING btree ((lower("email"))), ...
+```
+
+- `.schema("app")`: every statement names the table `"app"."users"`; without it the table is unqualified and the
+  server finds it by its `search_path`. Two tables of the same name in different schemas can be declared, but not
+  joined in one select: without aliases the server finds `"users"."id"` ambiguous.
+- `make_index` / `make_unique_index` over columns (`&O::m`, `c(&O::m)`) and expressions, which are written in
+  parentheses with their constants as literals, as checks are. The table is that of the columns, or
+  `make_index<User>(...)`. `where(...)` as the last argument makes a partial index, as in sqlite_orm,
+  `.using_(index_method::gin)` picks the access method (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`),
+  `.include(...)` adds columns stored without being in the key. The index is in the schema of its table.
+
 ## sync_schema
 
 `sync_schema()` brings every declared table to its declaration, in one transaction: either everything is applied
@@ -266,12 +287,19 @@ if (storage.table_exists("users")) { ... }  // by name, as in sqlite_orm: the ta
   normalizes them: the declaration is created as a temporary table in the same transaction and read back the same
   way, then dropped.
 - Per table: `new_table_created`, `already_in_sync`, `new_columns_added`, `old_columns_removed`,
-  `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. There is no
-  `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default added to
-  a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
-- Tables of the database that the storage does not declare are left alone. In a transaction already open,
-  `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the rows
-  are always kept.
+  `new_columns_added_and_old_columns_removed` (names of sqlite_orm), or `altered` for any other change. A table is
+  never `dropped_and_recreated`: a change the data does not allow, such as a `NOT NULL` column without a default
+  added to a table with rows, fails on the server, the transaction is rolled back and `pg_error` is thrown.
+- The schemas of `.schema(...)` that the database does not have are created first (`CREATE SCHEMA`).
+- Per index, by its name: `new_table_created` if the database has no index of that name, `already_in_sync`, or
+  `dropped_and_recreated` when its columns, expressions, `INCLUDE`, predicate, method, uniqueness or table differ.
+  The declared index is created on the temporary table and both are read back from `pg_index` as the server prints
+  them (`pg_get_indexdef` of each column, `pg_get_expr` of the predicate). An index to recreate is dropped before
+  the tables change and created after them.
+- The results are keyed by the name of the table or the index, `app.users` for one in a schema.
+- Tables and indexes of the database that the storage does not declare are left alone. In a transaction already
+  open, `sync_schema` runs in a savepoint of it. `preserve` is accepted, as in sqlite_orm, and changes nothing: the
+  rows are always kept.
 
 ## Writes
 
@@ -543,6 +571,24 @@ every `begin()` sends it again.
   chunks before it in chunked rows mode (rows 1 to 256), since libpq drops the rows of the chunk the error cut.
 - The view and its iterators refer to the storage and must not outlive it; dereferencing the end iterator throws
   `std::system_error` with `orm_error_code::trying_to_dereference_null_iterator`.
+
+## Raw SQL
+
+For what the DSL does not cover, views, triggers, functions and sequences among them (D9):
+
+```cpp
+storage.execute_sql("CREATE VIEW adults AS SELECT * FROM users WHERE age >= 18");
+storage.execute_sql("UPDATE users SET visits = visits + 1 WHERE id = $1", id);
+auto rows = storage.select_sql<std::tuple<int64_t, std::string>>("SELECT id, email FROM users WHERE id > $1", 42);
+auto emails = storage.select_sql<std::string>("SELECT email FROM adults");
+```
+
+- Values are bound to `$1`, `$2`, ... by `type_traits`, as every query binds them; they never go into the text.
+- `execute_sql` without values sends the text as it is (`PQexec`), several statements included; with values the
+  text is one statement. A statement that returns rows is an error there: `select_sql` reads rows.
+- `select_sql<Row>` returns a `std::vector<Row>`: `Row` is a `std::tuple` with a field per column of the result, or
+  one type for a result of one column. The columns are checked as every result is (`column_count_mismatch`,
+  `type_mismatch`, a column named by its number from 1).
 
 ## Requirements
 

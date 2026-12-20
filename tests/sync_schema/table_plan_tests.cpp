@@ -131,6 +131,7 @@ TEST_CASE("plan_table_changes: the declaration as the server reads it is in sync
     REQUIRE(plan.drop_foreign_keys.empty());
     REQUIRE(plan.statements.empty());
     REQUIRE(plan.add_foreign_keys.empty());
+    REQUIRE(plan.recreated_columns.empty());
 }
 
 TEST_CASE("plan_table_changes: columns altered in place, a generated column added again, a constraint dropped") {
@@ -167,6 +168,7 @@ TEST_CASE("plan_table_changes: columns altered in place, a generated column adde
                 "ALTER TABLE \"people\" ADD COLUMN \"nickname\" text NOT NULL DEFAULT ''",
             });
     REQUIRE(plan.add_foreign_keys.empty());
+    REQUIRE(plan.recreated_columns == std::vector<std::string>{"score"});
 }
 
 TEST_CASE("plan_table_changes: a generated column that reads a column of another type is added again") {
@@ -194,6 +196,7 @@ TEST_CASE("plan_table_changes: a generated column that reads a column of another
                 "ALTER TABLE \"q\" ADD COLUMN \"score\" bigint GENERATED ALWAYS AS (\"id\" * 3) STORED",
             });
     REQUIRE(plan.add_foreign_keys.empty());
+    REQUIRE(plan.recreated_columns == std::vector<std::string>{"score"});
 }
 
 TEST_CASE("plan_table_changes: a generated column is dropped before the column it reads") {

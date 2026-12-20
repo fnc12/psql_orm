@@ -68,6 +68,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::storage_base` | `internal::storage_base` | `dev/execution/storage_base.h` |  |  |
 | `internal::storage_base::drop_table` | `storage_base::drop_table` | `dev/execution/storage_base.h` |  | `drop_table(const std::string&)` |
 | `internal::storage_base::drop_table_if_exists` | `storage_base::drop_table_if_exists` | `dev/execution/storage_base.h` |  | `drop_table_if_exists(const std::string&)` |
+| `internal::storage_base::execute_sql` |  |  | new, 2026-12-17, docs/api-plan.md D9 (the plan of #838, fnc12/psql_orm#1) | raw SQL without results; values bound as parameters |
+| `internal::storage_base::select_sql` |  |  | new, 2026-12-17, docs/api-plan.md D9 (the plan of #838, fnc12/psql_orm#1) | `select_sql<std::tuple<int64_t, std::string>>("SELECT ... WHERE x = $1", 42)` |
 | `internal::storage_base::table_exists` | `storage_base::table_exists` | `dev/execution/storage_base.h` |  | `table_exists(const std::string&)` |
 | `internal::storage_base::transaction` | `storage_base::transaction` | `dev/execution/storage_base.h` |  | also takes the options of D12 before the function |
 | `internal::storage_base::transaction_guard` | `storage_base::transaction_guard` | `dev/execution/storage_base.h` |  | also takes the options of D12 |
@@ -200,7 +202,15 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::referential_actions::set_null` | `on_fk_update_delete::set_null` | `dev/schema/constraints/foreign_key.h` |  |  |
 | `internal::referential_actions::set_default` | `on_fk_update_delete::set_default` | `dev/schema/constraints/foreign_key.h` |  |  |
 | `internal::referential_actions::cascade` | `on_fk_update_delete::cascade` | `dev/schema/constraints/foreign_key.h` |  |  |
-| `sync_schema_result` | `sync_schema_result` | `dev/execution/sync_schema_result.h` |  |  |
+| `sync_schema_result` | `sync_schema_result` | `dev/execution/sync_schema_result.h` |  | `dropped_and_recreated` of an index only; a table is altered in place |
+| `internal::table_methods` | `internal::ordinary_table` | `dev/schema/ordinary_table.h` |  | the base of the table of `make_table` with `.schema(...)`; other name of the class |
+| `internal::table_methods::schema` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `make_table<User>("users").schema("app")`: `"app"."users"` |
+| `make_index` | `make_index` | `dev/schema/index.h` |  | over columns or expressions; `make_index<O>(...)` names the table; `where(...)` last for a partial index |
+| `make_unique_index` | `make_unique_index` | `dev/schema/index.h` |  |  |
+| `index_method` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `index_method::btree`, `hash`, `gist`, `spgist`, `gin`, `brin` |
+| `internal::index_t` | `internal::index_t` | `dev/schema/index.h` |  |  |
+| `internal::index_t::using_` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `USING method` |
+| `internal::index_t::include` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `INCLUDE (...)` |
 | `now` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `default_value(now())`; also D7 |
 
 ## Statements and clauses
@@ -298,6 +308,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 
 - `internal::storage_t`
 - `internal::storage_base`
+- `internal::table_methods`
+- `internal::index_t`
 - `internal::mapped_view`
 - `internal::mapped_iterator`
 - `internal::condition_methods`

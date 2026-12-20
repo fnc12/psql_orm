@@ -37,6 +37,7 @@ if(PSQL_ORM_BUILD_TESTS)
         mocks/LibpqFake.cpp
         mocks/LibpqProxy.cpp
         schema/create_table_tests.cpp
+        schema/index_tests.cpp
         schema/table_tests.cpp
         statement_serializer/conditions_tests.cpp
         statement_serializer/query_expression_tests.cpp
@@ -49,13 +50,17 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/conditions_mock.cpp
         storage_tests/crud.cpp
         storage_tests/iterate_integration.cpp
+        storage_tests/indexes_integration.cpp
         storage_tests/iterate_mock.cpp
         storage_tests/non_crud.cpp
         storage_tests/prepared_integration.cpp
         storage_tests/prepared_mock.cpp
+        storage_tests/raw_sql_integration.cpp
+        storage_tests/raw_sql_mock.cpp
         storage_tests/result_types_mock.cpp
         storage_tests/schema_integration.cpp
         storage_tests/schema_mock.cpp
+        storage_tests/schema_names_mock.cpp
         storage_tests/select_integration.cpp
         storage_tests/select_mock.cpp
         storage_tests/sync_schema_integration.cpp
@@ -66,6 +71,7 @@ if(PSQL_ORM_BUILD_TESTS)
         storage_tests/writes_integration.cpp
         storage_tests/writes_mock.cpp
         sync_schema/declare_table_tests.cpp
+        sync_schema/index_plan_tests.cpp
         sync_schema/table_plan_tests.cpp
         table_traits_tests.cpp
         tests_common.cpp
@@ -115,4 +121,8 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(two_isolations "one isolation::.*, one access::.*and one deferrable.* at most")
     psql_orm_compile_fail(get_beyond_values "get<N>.statement.: N must be less than the number of values of the statement")
     psql_orm_compile_fail(prepared_remove_all_with_limit "remove_all takes where.*: DELETE of PostgreSQL has no ORDER BY")
+    psql_orm_compile_fail(index_without_table "an index is of a table of the storage")
+    psql_orm_compile_fail(index_two_tables "the columns and expressions of an index name columns of one table")
+    psql_orm_compile_fail(index_two_wheres "one where.*of an index, its last argument: join the conditions")
+    psql_orm_compile_fail(index_where_other_table "where.*of an index names columns of its table")
 endif()

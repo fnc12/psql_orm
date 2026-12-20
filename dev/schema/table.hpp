@@ -7,7 +7,7 @@
 #include <system_error>  //  std::system_error
 #include <type_traits>  //  std::integral_constant, std::true_type, std::is_same, std::disjunction,
                         //  std::decay_t, std::conditional_t
-#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval
+#include <utility>  //  std::index_sequence, std::make_index_sequence, std::declval, std::move
 
 #include "../errors/orm_error_code.hpp"
 #include "column.hpp"
@@ -77,13 +77,38 @@ namespace psql_orm {
     
         struct table_base {
             std::string name;
+            
+            //  empty without .schema(...): the server finds the table by its search_path
+            std::string schema_name;
+        };
+        
+        /**
+         *  The methods of a table declaration: `make_table<User>("users", ...).schema("app")`.
+         */
+        template<class Self>
+        struct table_methods {
+            /**
+             *  The table in the schema `schemaName`: every statement names it `"app"."users"` (D5). sync_schema
+             *  creates the schema if the database does not have it.
+             */
+            Self schema(std::string schemaName) const & {
+                Self result = static_cast<const Self &>(*this);
+                result.schema_name = std::move(schemaName);
+                return result;
+            }
+            
+            Self schema(std::string schemaName) && {
+                Self result = std::move(static_cast<Self &>(*this));
+                result.schema_name = std::move(schemaName);
+                return result;
+            }
         };
         
         /**
          *  Columns and table constraints of `O`, in the order of declaration.
          */
         template<class O, class... Es>
-        struct table_t : table_base {
+        struct table_t : table_base, table_methods<table_t<O, Es...>> {
             using elements_type = std::tuple<Es...>;
             using object_type = O;
             
