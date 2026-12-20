@@ -28,6 +28,7 @@
 #include "expressions/aggregates.hpp"
 #include "expressions/cast.hpp"
 #include "expressions/exists.hpp"
+#include "expressions/window.hpp"
 #include "statements/on_conflict.hpp"
 #include "statements/returning.hpp"
 #include "statements/conditions.hpp"

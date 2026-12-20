@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cstdint>  //  std::int64_t
+#include <cstdint>  //  std::int64_t, std::int32_t
 #include <optional>  //  std::optional
 #include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::is_floating_point,
                         //  std::integral_constant, std::conditional_t
@@ -13,6 +13,7 @@
 #include "aggregates.hpp"
 #include "cast.hpp"
 #include "exists.hpp"
+#include "window.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -116,5 +117,71 @@ namespace psql_orm {
         struct expression_type<aggregate_t<max_function, E, F>> {
             using type = std::optional<aggregated_type_t<E>>;
         };
+
+        /**
+         *  What a window function returns: bigint for the numbers and ranks, double precision for the relative
+         *  ranks, integer for ntile, the type of the value as std::optional for those that read a value of
+         *  another row.
+         */
+        template<class Function, class ...Args>
+        struct window_function_type;
+
+        template<>
+        struct window_function_type<row_number_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<rank_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<dense_rank_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<percent_rank_function> {
+            using type = double;
+        };
+
+        template<>
+        struct window_function_type<cume_dist_function> {
+            using type = double;
+        };
+
+        template<class N>
+        struct window_function_type<ntile_function, N> {
+            using type = std::int32_t;
+        };
+
+        template<class E, class ...Rest>
+        struct window_function_type<lag_function, E, Rest...> {
+            using type = std::optional<typename nullable_traits<expression_type_t<E>>::value_type>;
+        };
+
+        template<class E, class ...Rest>
+        struct window_function_type<lead_function, E, Rest...> : window_function_type<lag_function, E> {};
+
+        template<class E>
+        struct window_function_type<first_value_function, E> : window_function_type<lag_function, E> {};
+
+        template<class E>
+        struct window_function_type<last_value_function, E> : window_function_type<lag_function, E> {};
+
+        template<class E, class N>
+        struct window_function_type<nth_value_function, E, N> : window_function_type<lag_function, E> {};
+
+        template<class Function, class ...Args, class ...OverArgs>
+        struct expression_type<over_t<window_function_t<Function, Args...>, OverArgs...>>
+            : window_function_type<Function, Args...> {};
+
+        /**
+         *  An aggregate over a window is of the type of the aggregate.
+         */
+        template<class Function, class E, class F, class ...OverArgs>
+        struct expression_type<over_t<aggregate_t<Function, E, F>, OverArgs...>>
+            : expression_type<aggregate_t<Function, E, F>> {};
     }
 }

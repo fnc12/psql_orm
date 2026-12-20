@@ -9,6 +9,7 @@
 #include "../expressions/assign.hpp"
 #include "../expressions/cast.hpp"
 #include "../expressions/exists.hpp"
+#include "../expressions/window.hpp"
 #include "../expressions/expression.hpp"
 #include "../expressions/functions.hpp"
 #include "../expressions/operators.hpp"
@@ -157,6 +158,53 @@ namespace psql_orm {
             }
         };
 
+        template<>
+        struct bound_values<unbounded_preceding_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<current_row_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<unbounded_following_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<window_ref_t> : no_bound_values {};
+
+        template<class E>
+        struct bound_values<preceding_t<E>> {
+            static auto of(preceding_t<E> &bound) {
+                return bound_values_of(bound.expression);
+            }
+        };
+
+        template<class E>
+        struct bound_values<following_t<E>> {
+            static auto of(following_t<E> &bound) {
+                return bound_values_of(bound.expression);
+            }
+        };
+
+        template<class Start, class End>
+        struct bound_values<frame_spec_t<Start, End>> {
+            static auto of(frame_spec_t<Start, End> &frame) {
+                return std::tuple_cat(bound_values_of(frame.start), bound_values_of(frame.end));
+            }
+        };
+
+        template<class ...Es>
+        struct bound_values<partition_by_t<Es...>> {
+            static auto of(partition_by_t<Es...> &partition) {
+                return bound_values_of_all(partition.expressions);
+            }
+        };
+
+        template<class Function, class ...Args>
+        struct bound_values<window_function_t<Function, Args...>> {
+            static auto of(window_function_t<Function, Args...> &call) {
+                return bound_values_of_all(call.arguments);
+            }
+        };
+
         template<class E>
         struct bound_values<where_t<E>> {
             static auto of(where_t<E> &condition) {
@@ -269,6 +317,39 @@ namespace psql_orm {
             }
         };
 
+        struct partition_by_elements {
+            template<class C>
+            static auto of(C &element) {
+                if constexpr (is_partition_by<C>::value) {
+                    return bound_values_of(element);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct frame_elements {
+            template<class C>
+            static auto of(C &element) {
+                if constexpr (is_frame_spec<C>::value) {
+                    return bound_values_of(element);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct window_clauses {
+            template<class C>
+            static auto of(C &clause) {
+                if constexpr (is_window_defn<C>::value) {
+                    return bound_values_of(clause);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
         struct join_clauses {
             template<class C>
             static auto of(C &clause) {
@@ -325,6 +406,31 @@ namespace psql_orm {
                 } else {
                     return std::tuple<>();
                 }
+            }
+        };
+
+        /**
+         *  The values of the elements of a window as serialize_window_spec writes them: PARTITION BY, ORDER BY,
+         *  the frame.
+         */
+        template<class Arguments>
+        auto bound_values_of_window(Arguments &arguments) {
+            return std::tuple_cat(bound_values_of_kind<partition_by_elements>(arguments),
+                                  bound_values_of_kind<order_by_clauses>(arguments),
+                                  bound_values_of_kind<frame_elements>(arguments));
+        }
+
+        template<class F, class ...Args>
+        struct bound_values<over_t<F, Args...>> {
+            static auto of(over_t<F, Args...> &node) {
+                return std::tuple_cat(bound_values_of(node.function), bound_values_of_window(node.arguments));
+            }
+        };
+
+        template<class ...Args>
+        struct bound_values<window_defn_t<Args...>> {
+            static auto of(window_defn_t<Args...> &window) {
+                return bound_values_of_window(window.arguments);
             }
         };
 
@@ -392,7 +498,7 @@ namespace psql_orm {
 
         /**
          *  The values of select as serialize_select writes them: DISTINCT ON, the selected expressions, the joins,
-         *  WHERE, GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
+         *  WHERE, GROUP BY and HAVING, WINDOW, ORDER BY, LIMIT, OFFSET.
          */
         template<class S, class ...Args>
         struct bound_values<select_t<S, Args...>> {
@@ -402,6 +508,7 @@ namespace psql_orm {
                                       bound_values_of_kind<join_clauses>(statement.clauses),
                                       bound_values_of_kind<where_clauses>(statement.clauses),
                                       bound_values_of_kind<group_by_clauses>(statement.clauses),
+                                      bound_values_of_kind<window_clauses>(statement.clauses),
                                       bound_values_of_kind<order_by_clauses>(statement.clauses),
                                       bound_values_of_kind<limit_clauses>(statement.clauses),
                                       bound_values_of_kind<offset_clauses>(statement.clauses));

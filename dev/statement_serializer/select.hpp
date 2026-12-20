@@ -24,6 +24,7 @@
 #include "conditions.hpp"
 #include "query_expression.hpp"
 #include "quote_identifier.hpp"
+#include "window.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -210,6 +211,45 @@ namespace psql_orm {
             }
         };
 
+        template<class Function, class ...Args>
+        struct column_tables<window_function_t<Function, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_function_t<Function, Args...> &call,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, call.arguments, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<partition_by_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const partition_by_t<Es...> &partition,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, partition.expressions, names);
+            }
+        };
+
+        /**
+         *  The tables of the function and of PARTITION BY and ORDER BY of its window.
+         */
+        template<class F, class ...Args>
+        struct column_tables<over_t<F, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const over_t<F, Args...> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.function, names);
+                collect_column_tables_of_all(tables, node.arguments, names);
+            }
+        };
+
+        template<class ...Args>
+        struct column_tables<window_defn_t<Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_defn_t<Args...> &window,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, window.arguments, names);
+            }
+        };
+
         template<class E>
         struct column_tables<on_t<E>> {
             template<class Tables>
@@ -319,13 +359,14 @@ namespace psql_orm {
         struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
 
         /**
-         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
-         *  OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the order of
-         *  the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
-         *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
-         *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
-         *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
-         *  tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
+         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... WINDOW ... ORDER BY ...
+         *  LIMIT $n OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the
+         *  order of the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables
+         *  of FROM are those of the columns in the select, its joins (ON), where, group_by and order_by that are not
+         *  joined; none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before
+         *  anything is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN
+         *  binds tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is
+         *  left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -435,6 +476,7 @@ namespace psql_orm {
                     }
                 }
             });
+            statement.sql += serialize_windows(tables, clauses, values);
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
             statement.sql += serialize_locks(tables, clauses);
             return statement;

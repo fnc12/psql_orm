@@ -4987,6 +4987,499 @@ namespace psql_orm {
 #include <utility>  //  std::move, std::declval
 
 
+// #include "expressions/window.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type, std::is_same, std::disjunction
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        struct unbounded_preceding_t {};
+
+        /**
+         *  `offset PRECEDING`, the offset a parameter as every value of a query.
+         */
+        template<class E>
+        struct preceding_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        struct current_row_t {};
+
+        template<class E>
+        struct following_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        struct unbounded_following_t {};
+
+        template<class T>
+        struct is_preceding : std::false_type {};
+
+        template<class E>
+        struct is_preceding<preceding_t<E>> : std::true_type {};
+
+        template<class T>
+        struct is_frame_start : std::false_type {};
+
+        template<>
+        struct is_frame_start<unbounded_preceding_t> : std::true_type {};
+
+        template<class E>
+        struct is_frame_start<preceding_t<E>> : std::true_type {};
+
+        template<>
+        struct is_frame_start<current_row_t> : std::true_type {};
+
+        template<class E>
+        struct is_frame_start<following_t<E>> : std::true_type {};
+
+        template<class T>
+        struct is_frame_end : std::false_type {};
+
+        template<class E>
+        struct is_frame_end<preceding_t<E>> : std::true_type {};
+
+        template<>
+        struct is_frame_end<current_row_t> : std::true_type {};
+
+        template<class E>
+        struct is_frame_end<following_t<E>> : std::true_type {};
+
+        template<>
+        struct is_frame_end<unbounded_following_t> : std::true_type {};
+
+        enum class frame_type {
+            rows,
+            range,
+            groups,
+        };
+
+        enum class frame_exclude {
+            no_others,
+            current_row,
+            group,
+            ties,
+        };
+
+        /**
+         *  `ROWS | RANGE | GROUPS BETWEEN start AND end [EXCLUDE ...]`: the rows of the partition a window function
+         *  sees for the current row.
+         */
+        template<class Start, class End>
+        struct frame_spec_t {
+            using start_type = Start;
+            using end_type = End;
+
+            frame_spec_t exclude_current_row() const {
+                frame_spec_t result = *this;
+                result.exclude = frame_exclude::current_row;
+                return result;
+            }
+
+            /**
+             *  `EXCLUDE GROUP`: without the current row and its peers, the rows equal to it in ORDER BY.
+             */
+            frame_spec_t exclude_group() const {
+                frame_spec_t result = *this;
+                result.exclude = frame_exclude::group;
+                return result;
+            }
+
+            /**
+             *  `EXCLUDE TIES`: without the peers of the current row, the row itself kept.
+             */
+            frame_spec_t exclude_ties() const {
+                frame_spec_t result = *this;
+                result.exclude = frame_exclude::ties;
+                return result;
+            }
+
+            /**
+             *  No `EXCLUDE`: the default of PostgreSQL, EXCLUDE NO OTHERS.
+             */
+            frame_spec_t exclude_no_others() const {
+                frame_spec_t result = *this;
+                result.exclude = frame_exclude::no_others;
+                return result;
+            }
+
+            frame_type type;
+            Start start;
+            End end;
+            frame_exclude exclude = frame_exclude::no_others;
+        };
+
+        template<class T>
+        struct is_frame_spec : std::false_type {};
+
+        template<class Start, class End>
+        struct is_frame_spec<frame_spec_t<Start, End>> : std::true_type {};
+
+        template<class Start, class End>
+        frame_spec_t<Start, End> make_frame_spec(frame_type type, Start start, End end) {
+            static_assert(is_frame_start<Start>::value,
+                          "a frame starts with unbounded_preceding(), preceding(...), current_row() or "
+                          "following(...)");
+            static_assert(is_frame_end<End>::value,
+                          "a frame ends with preceding(...), current_row(), following(...) or unbounded_following()");
+            return {type, std::move(start), std::move(end)};
+        }
+
+        /**
+         *  `PARTITION BY a, b`: the window of a row is the rows equal to it in these expressions.
+         */
+        template<class ...Es>
+        struct partition_by_t {
+            using expressions_type = std::tuple<Es...>;
+
+            expressions_type expressions;
+        };
+
+        template<class T>
+        struct is_partition_by : std::false_type {};
+
+        template<class ...Es>
+        struct is_partition_by<partition_by_t<Es...>> : std::true_type {};
+
+        /**
+         *  `OVER "w"`: the window of window("w", ...) of the select.
+         */
+        struct window_ref_t {
+            std::string name;
+        };
+
+        /**
+         *  What a definition of a window takes: partition_by(...), order_by(...) or multi_order_by(...) and a frame,
+         *  each once (recursion, not a fold, for Visual Studio 2017).
+         */
+        template<class ...Args>
+        struct window_check {
+            static constexpr bool all_elements = true;
+            static constexpr int partitions = 0;
+            static constexpr int orders = 0;
+            static constexpr int frames = 0;
+        };
+
+        template<class A, class ...Args>
+        struct window_check<A, Args...> {
+            using rest = window_check<Args...>;
+
+            static constexpr bool is_order = condition_traits<A>::orders > 0;
+            static constexpr bool all_elements =
+                (is_partition_by<A>::value || is_order || is_frame_spec<A>::value) && rest::all_elements;
+            static constexpr int partitions = (is_partition_by<A>::value ? 1 : 0) + rest::partitions;
+            static constexpr int orders = (is_order ? 1 : 0) + rest::orders;
+            static constexpr int frames = (is_frame_spec<A>::value ? 1 : 0) + rest::frames;
+        };
+
+        template<class ...Args>
+        void check_window_definition() {
+            using check = window_check<Args...>;
+            static_assert(check::all_elements,
+                          "a window takes partition_by(...), order_by(...) or multi_order_by(...) and a frame: "
+                          "rows(...), range(...) or groups(...)");
+            static_assert(check::partitions <= 1, "one partition_by(...): it takes several expressions");
+            static_assert(check::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
+            static_assert(check::frames <= 1, "one frame: rows(...), range(...) or groups(...)");
+        }
+
+        template<class ...Args>
+        struct is_window_ref_only : std::false_type {};
+
+        template<>
+        struct is_window_ref_only<window_ref_t> : std::true_type {};
+
+        /**
+         *  `function OVER (...)` or `function OVER "w"`: a window function, or an aggregate over a window.
+         */
+        template<class F, class ...Args>
+        struct over_t : expression_tag, condition_methods<over_t<F, Args...>> {
+            using function_type = F;
+            using arguments_type = std::tuple<Args...>;
+
+            over_t(F function, Args ...arguments) : function(std::move(function)), arguments(std::move(arguments)...) {}
+
+            F function;
+            arguments_type arguments;
+        };
+
+        template<class F, class ...Args>
+        over_t<F, Args...> make_over(F function, Args ...arguments) {
+            if constexpr (!is_window_ref_only<Args...>::value) {
+                check_window_definition<Args...>();
+            }
+            return over_t<F, Args...>(std::move(function), std::move(arguments)...);
+        }
+
+        /**
+         *  `WINDOW "w" AS (...)` of a select, the window that `over(window_ref("w"))` names.
+         */
+        template<class ...Args>
+        struct window_defn_t {
+            using arguments_type = std::tuple<Args...>;
+
+            std::string name;
+            arguments_type arguments;
+        };
+
+        template<class T>
+        struct is_window_defn : std::false_type {};
+
+        template<class ...Args>
+        struct is_window_defn<window_defn_t<Args...>> : std::true_type {};
+
+        /**
+         *  The window functions of PostgreSQL; what each returns is decided by expression_type.
+         */
+        struct row_number_function {
+            static constexpr std::string_view name = "row_number";
+        };
+
+        struct rank_function {
+            static constexpr std::string_view name = "rank";
+        };
+
+        struct dense_rank_function {
+            static constexpr std::string_view name = "dense_rank";
+        };
+
+        struct percent_rank_function {
+            static constexpr std::string_view name = "percent_rank";
+        };
+
+        struct cume_dist_function {
+            static constexpr std::string_view name = "cume_dist";
+        };
+
+        struct ntile_function {
+            static constexpr std::string_view name = "ntile";
+        };
+
+        struct lag_function {
+            static constexpr std::string_view name = "lag";
+        };
+
+        struct lead_function {
+            static constexpr std::string_view name = "lead";
+        };
+
+        struct first_value_function {
+            static constexpr std::string_view name = "first_value";
+        };
+
+        struct last_value_function {
+            static constexpr std::string_view name = "last_value";
+        };
+
+        struct nth_value_function {
+            static constexpr std::string_view name = "nth_value";
+        };
+
+        /**
+         *  `name(arguments...)` of a window function, an expression only with over(...) after it.
+         */
+        template<class Function, class ...Args>
+        struct window_function_t {
+            using function_type = Function;
+            using arguments_type = std::tuple<Args...>;
+
+            explicit window_function_t(Args ...arguments) : arguments(std::move(arguments)...) {}
+
+            /**
+             *  `row_number().over(partition_by(&User::departmentId), order_by(&User::visits).desc())`, or
+             *  `over(window_ref("w"))` for a window of the select.
+             */
+            template<class ...OverArgs>
+            over_t<window_function_t, OverArgs...> over(OverArgs ...overArguments) const {
+                return make_over(*this, std::move(overArguments)...);
+            }
+
+            arguments_type arguments;
+        };
+
+        template<class Function, class ...Args>
+        window_function_t<Function, operand_t<Args>...> make_window_function(Args ...arguments) {
+            return window_function_t<Function, operand_t<Args>...>(make_operand(std::move(arguments))...);
+        }
+    }
+
+    /**
+     *  `UNBOUNDED PRECEDING`: the frame starts at the first row of the partition.
+     */
+    inline internal::unbounded_preceding_t unbounded_preceding() {
+        return {};
+    }
+
+    /**
+     *  `offset PRECEDING`: `rows(preceding(2), current_row())`, the current row and the two before it.
+     */
+    template<class E>
+    internal::preceding_t<internal::operand_t<E>> preceding(E offset) {
+        return {internal::make_operand(std::move(offset))};
+    }
+
+    inline internal::current_row_t current_row() {
+        return {};
+    }
+
+    template<class E>
+    internal::following_t<internal::operand_t<E>> following(E offset) {
+        return {internal::make_operand(std::move(offset))};
+    }
+
+    /**
+     *  `UNBOUNDED FOLLOWING`: the frame ends at the last row of the partition.
+     */
+    inline internal::unbounded_following_t unbounded_following() {
+        return {};
+    }
+
+    /**
+     *  `ROWS BETWEEN start AND end`: the frame counted in rows.
+     */
+    template<class Start, class End>
+    internal::frame_spec_t<Start, End> rows(Start start, End end) {
+        return internal::make_frame_spec(internal::frame_type::rows, std::move(start), std::move(end));
+    }
+
+    /**
+     *  `RANGE BETWEEN start AND end`: the frame of the rows whose ORDER BY value is within the offsets of that of
+     *  the current row.
+     */
+    template<class Start, class End>
+    internal::frame_spec_t<Start, End> range(Start start, End end) {
+        return internal::make_frame_spec(internal::frame_type::range, std::move(start), std::move(end));
+    }
+
+    /**
+     *  `GROUPS BETWEEN start AND end`: the frame counted in groups of peers, rows equal in ORDER BY.
+     */
+    template<class Start, class End>
+    internal::frame_spec_t<Start, End> groups(Start start, End end) {
+        return internal::make_frame_spec(internal::frame_type::groups, std::move(start), std::move(end));
+    }
+
+    /**
+     *  `PARTITION BY a, b` of a window.
+     */
+    template<class E, class ...Es>
+    internal::partition_by_t<internal::operand_t<E>, internal::operand_t<Es>...> partition_by(E expression,
+                                                                                            Es ...expressions) {
+        return {{internal::make_operand(std::move(expression)), internal::make_operand(std::move(expressions))...}};
+    }
+
+    /**
+     *  `OVER "w"`: the window that window("w", ...) defines among the clauses of the select.
+     */
+    inline internal::window_ref_t window_ref(std::string name) {
+        return {std::move(name)};
+    }
+
+    /**
+     *  `WINDOW "w" AS (PARTITION BY ... ORDER BY ...)`, a clause of select: a window that several functions share
+     *  by over(window_ref("w")).
+     */
+    template<class ...Args>
+    internal::window_defn_t<Args...> window(std::string name, Args ...arguments) {
+        internal::check_window_definition<Args...>();
+        return {std::move(name), {std::move(arguments)...}};
+    }
+
+    /**
+     *  `row_number()`: the number of the row in its partition from 1, a bigint.
+     */
+    inline internal::window_function_t<internal::row_number_function> row_number() {
+        return internal::window_function_t<internal::row_number_function>();
+    }
+
+    /**
+     *  `rank()`: the rank of the row with gaps, peers of the same rank, a bigint.
+     */
+    inline internal::window_function_t<internal::rank_function> rank() {
+        return internal::window_function_t<internal::rank_function>();
+    }
+
+    /**
+     *  `dense_rank()`: the rank of the row without gaps, a bigint.
+     */
+    inline internal::window_function_t<internal::dense_rank_function> dense_rank() {
+        return internal::window_function_t<internal::dense_rank_function>();
+    }
+
+    /**
+     *  `percent_rank()`: (rank - 1) / (rows of the partition - 1), from 0 to 1, a double precision.
+     */
+    inline internal::window_function_t<internal::percent_rank_function> percent_rank() {
+        return internal::window_function_t<internal::percent_rank_function>();
+    }
+
+    /**
+     *  `cume_dist()`: the share of the rows of the partition up to the row and its peers, a double precision.
+     */
+    inline internal::window_function_t<internal::cume_dist_function> cume_dist() {
+        return internal::window_function_t<internal::cume_dist_function>();
+    }
+
+    /**
+     *  `ntile(buckets)`: the number of the bucket of the row, from 1 to `buckets` (an integer), as equal as
+     *  possible.
+     */
+    template<class N>
+    auto ntile(N buckets) {
+        return internal::make_window_function<internal::ntile_function>(std::move(buckets));
+    }
+
+    /**
+     *  `lag(value [, offset [, default]])`: the value `offset` rows (1 by default, an integer) before the row in
+     *  its partition, `default` or NULL where there is none; std::optional.
+     */
+    template<class E, class ...Rest>
+    auto lag(E value, Rest ...rest) {
+        static_assert(sizeof...(Rest) <= 2, "lag(value [, offset [, default]])");
+        return internal::make_window_function<internal::lag_function>(std::move(value), std::move(rest)...);
+    }
+
+    /**
+     *  `lead(value [, offset [, default]])`: as lag, the value `offset` rows after the row.
+     */
+    template<class E, class ...Rest>
+    auto lead(E value, Rest ...rest) {
+        static_assert(sizeof...(Rest) <= 2, "lead(value [, offset [, default]])");
+        return internal::make_window_function<internal::lead_function>(std::move(value), std::move(rest)...);
+    }
+
+    /**
+     *  `first_value(value)`: the value at the first row of the frame; std::optional, NULL for an empty frame.
+     */
+    template<class E>
+    auto first_value(E value) {
+        return internal::make_window_function<internal::first_value_function>(std::move(value));
+    }
+
+    template<class E>
+    auto last_value(E value) {
+        return internal::make_window_function<internal::last_value_function>(std::move(value));
+    }
+
+    /**
+     *  `nth_value(value, n)`: the value at the n-th row of the frame from 1 (an integer), NULL where there is none.
+     */
+    template<class E, class N>
+    auto nth_value(E value, N n) {
+        return internal::make_window_function<internal::nth_value_function>(std::move(value), std::move(n));
+    }
+}
+
 namespace psql_orm {
     namespace internal {
 
@@ -5206,6 +5699,13 @@ namespace psql_orm {
         template<class ...Es>
         struct is_distinct_on<distinct_on_t<Es...>> : std::true_type {};
 
+        template<class ...Args>
+        struct select_clause_traits<window_defn_t<Args...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
         template<class T>
         struct is_join : std::false_type {};
 
@@ -5357,7 +5857,7 @@ namespace psql_orm {
 
 // #include "expressions/expression_type.hpp"
 
-#include <cstdint>  //  std::int64_t
+#include <cstdint>  //  std::int64_t, std::int32_t
 #include <optional>  //  std::optional
 #include <type_traits>  //  std::is_integral, std::is_signed, std::is_same, std::is_floating_point,
                         //  std::integral_constant, std::conditional_t
@@ -5426,6 +5926,15 @@ namespace psql_orm {
             aggregate_t<Function, E, where_t<C>> filter(where_t<C> condition) const {
                 static_assert(std::is_same<F, no_filter_t>::value, "one filter(where(...)) for an aggregate");
                 return aggregate_t<Function, E, where_t<C>>(this->argument, std::move(condition));
+            }
+
+            /**
+             *  The aggregate over a window instead of a group:
+             *  `sum(&User::visits).over(partition_by(&User::departmentId))`, the sum of the department on each row.
+             */
+            template<class ...OverArgs>
+            over_t<aggregate_t, OverArgs...> over(OverArgs ...overArguments) const {
+                return make_over(*this, std::move(overArguments)...);
             }
 
             E argument;
@@ -5666,6 +6175,72 @@ namespace psql_orm {
         struct expression_type<aggregate_t<max_function, E, F>> {
             using type = std::optional<aggregated_type_t<E>>;
         };
+
+        /**
+         *  What a window function returns: bigint for the numbers and ranks, double precision for the relative
+         *  ranks, integer for ntile, the type of the value as std::optional for those that read a value of
+         *  another row.
+         */
+        template<class Function, class ...Args>
+        struct window_function_type;
+
+        template<>
+        struct window_function_type<row_number_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<rank_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<dense_rank_function> {
+            using type = std::int64_t;
+        };
+
+        template<>
+        struct window_function_type<percent_rank_function> {
+            using type = double;
+        };
+
+        template<>
+        struct window_function_type<cume_dist_function> {
+            using type = double;
+        };
+
+        template<class N>
+        struct window_function_type<ntile_function, N> {
+            using type = std::int32_t;
+        };
+
+        template<class E, class ...Rest>
+        struct window_function_type<lag_function, E, Rest...> {
+            using type = std::optional<typename nullable_traits<expression_type_t<E>>::value_type>;
+        };
+
+        template<class E, class ...Rest>
+        struct window_function_type<lead_function, E, Rest...> : window_function_type<lag_function, E> {};
+
+        template<class E>
+        struct window_function_type<first_value_function, E> : window_function_type<lag_function, E> {};
+
+        template<class E>
+        struct window_function_type<last_value_function, E> : window_function_type<lag_function, E> {};
+
+        template<class E, class N>
+        struct window_function_type<nth_value_function, E, N> : window_function_type<lag_function, E> {};
+
+        template<class Function, class ...Args, class ...OverArgs>
+        struct expression_type<over_t<window_function_t<Function, Args...>, OverArgs...>>
+            : window_function_type<Function, Args...> {};
+
+        /**
+         *  An aggregate over a window is of the type of the aggregate.
+         */
+        template<class Function, class E, class F, class ...OverArgs>
+        struct expression_type<over_t<aggregate_t<Function, E, F>, OverArgs...>>
+            : expression_type<aggregate_t<Function, E, F>> {};
     }
 }
 
@@ -6606,6 +7181,53 @@ namespace psql_orm {
             }
         };
 
+        template<>
+        struct bound_values<unbounded_preceding_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<current_row_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<unbounded_following_t> : no_bound_values {};
+
+        template<>
+        struct bound_values<window_ref_t> : no_bound_values {};
+
+        template<class E>
+        struct bound_values<preceding_t<E>> {
+            static auto of(preceding_t<E> &bound) {
+                return bound_values_of(bound.expression);
+            }
+        };
+
+        template<class E>
+        struct bound_values<following_t<E>> {
+            static auto of(following_t<E> &bound) {
+                return bound_values_of(bound.expression);
+            }
+        };
+
+        template<class Start, class End>
+        struct bound_values<frame_spec_t<Start, End>> {
+            static auto of(frame_spec_t<Start, End> &frame) {
+                return std::tuple_cat(bound_values_of(frame.start), bound_values_of(frame.end));
+            }
+        };
+
+        template<class ...Es>
+        struct bound_values<partition_by_t<Es...>> {
+            static auto of(partition_by_t<Es...> &partition) {
+                return bound_values_of_all(partition.expressions);
+            }
+        };
+
+        template<class Function, class ...Args>
+        struct bound_values<window_function_t<Function, Args...>> {
+            static auto of(window_function_t<Function, Args...> &call) {
+                return bound_values_of_all(call.arguments);
+            }
+        };
+
         template<class E>
         struct bound_values<where_t<E>> {
             static auto of(where_t<E> &condition) {
@@ -6718,6 +7340,39 @@ namespace psql_orm {
             }
         };
 
+        struct partition_by_elements {
+            template<class C>
+            static auto of(C &element) {
+                if constexpr (is_partition_by<C>::value) {
+                    return bound_values_of(element);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct frame_elements {
+            template<class C>
+            static auto of(C &element) {
+                if constexpr (is_frame_spec<C>::value) {
+                    return bound_values_of(element);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct window_clauses {
+            template<class C>
+            static auto of(C &clause) {
+                if constexpr (is_window_defn<C>::value) {
+                    return bound_values_of(clause);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
         struct join_clauses {
             template<class C>
             static auto of(C &clause) {
@@ -6774,6 +7429,31 @@ namespace psql_orm {
                 } else {
                     return std::tuple<>();
                 }
+            }
+        };
+
+        /**
+         *  The values of the elements of a window as serialize_window_spec writes them: PARTITION BY, ORDER BY,
+         *  the frame.
+         */
+        template<class Arguments>
+        auto bound_values_of_window(Arguments &arguments) {
+            return std::tuple_cat(bound_values_of_kind<partition_by_elements>(arguments),
+                                  bound_values_of_kind<order_by_clauses>(arguments),
+                                  bound_values_of_kind<frame_elements>(arguments));
+        }
+
+        template<class F, class ...Args>
+        struct bound_values<over_t<F, Args...>> {
+            static auto of(over_t<F, Args...> &node) {
+                return std::tuple_cat(bound_values_of(node.function), bound_values_of_window(node.arguments));
+            }
+        };
+
+        template<class ...Args>
+        struct bound_values<window_defn_t<Args...>> {
+            static auto of(window_defn_t<Args...> &window) {
+                return bound_values_of_window(window.arguments);
             }
         };
 
@@ -6841,7 +7521,7 @@ namespace psql_orm {
 
         /**
          *  The values of select as serialize_select writes them: DISTINCT ON, the selected expressions, the joins,
-         *  WHERE, GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
+         *  WHERE, GROUP BY and HAVING, WINDOW, ORDER BY, LIMIT, OFFSET.
          */
         template<class S, class ...Args>
         struct bound_values<select_t<S, Args...>> {
@@ -6851,6 +7531,7 @@ namespace psql_orm {
                                       bound_values_of_kind<join_clauses>(statement.clauses),
                                       bound_values_of_kind<where_clauses>(statement.clauses),
                                       bound_values_of_kind<group_by_clauses>(statement.clauses),
+                                      bound_values_of_kind<window_clauses>(statement.clauses),
                                       bound_values_of_kind<order_by_clauses>(statement.clauses),
                                       bound_values_of_kind<limit_clauses>(statement.clauses),
                                       bound_values_of_kind<offset_clauses>(statement.clauses));
@@ -7688,6 +8369,156 @@ namespace psql_orm {
 #include <vector>  //  std::vector
 
 
+// #include "statement_serializer/window.hpp"
+
+#include <string>  //  std::string
+#include <string_view>  //  std::string_view
+#include <tuple>  //  std::get
+#include <type_traits>  //  std::decay_t, std::is_same
+
+
+namespace psql_orm {
+    namespace internal {
+
+        template<class Tables, class B>
+        std::string serialize_frame_bound(const Tables &tables, const B &bound, parameters &values) {
+            if constexpr (std::is_same<B, unbounded_preceding_t>::value) {
+                return "UNBOUNDED PRECEDING";
+            } else if constexpr (std::is_same<B, current_row_t>::value) {
+                return "CURRENT ROW";
+            } else if constexpr (std::is_same<B, unbounded_following_t>::value) {
+                return "UNBOUNDED FOLLOWING";
+            } else if constexpr (is_preceding<B>::value) {
+                return serialize_query_expression(tables, bound.expression, values, true) + " PRECEDING";
+            } else {
+                return serialize_query_expression(tables, bound.expression, values, true) + " FOLLOWING";
+            }
+        }
+
+        inline std::string_view frame_keyword(frame_type type) {
+            switch (type) {
+                case frame_type::rows:
+                    return "ROWS";
+                case frame_type::range:
+                    return "RANGE";
+                case frame_type::groups:
+                    break;
+            }
+            return "GROUPS";
+        }
+
+        inline std::string_view frame_exclude_keyword(frame_exclude exclude) {
+            switch (exclude) {
+                case frame_exclude::current_row:
+                    return " EXCLUDE CURRENT ROW";
+                case frame_exclude::group:
+                    return " EXCLUDE GROUP";
+                case frame_exclude::ties:
+                    return " EXCLUDE TIES";
+                case frame_exclude::no_others:
+                    break;
+            }
+            return "";
+        }
+
+        /**
+         *  `PARTITION BY ... ORDER BY ... ROWS BETWEEN ... AND ...` of the elements of a window, in this order
+         *  whatever the order of the arguments, so that the numbers of the parameters follow the text.
+         */
+        template<class Tables, class Arguments>
+        std::string serialize_window_spec(const Tables &tables, const Arguments &arguments, parameters &values) {
+            std::string result;
+            iterate_tuple(arguments, [&tables, &values, &result](auto &argument) {
+                using A = std::decay_t<decltype(argument)>;
+                if constexpr (is_partition_by<A>::value) {
+                    result += "PARTITION BY ";
+                    bool first = true;
+                    iterate_tuple(argument.expressions, [&tables, &values, &result, &first](auto &expression) {
+                        if (!first) {
+                            result += ", ";
+                        }
+                        first = false;
+                        result += serialize_query_expression(tables, expression, values, false);
+                    });
+                }
+            });
+            iterate_tuple(arguments, [&tables, &values, &result](auto &argument) {
+                using A = std::decay_t<decltype(argument)>;
+                if constexpr (condition_traits<A>::orders > 0) {
+                    result += (result.empty() ? "" : " ");
+                    result += "ORDER BY " + serialize_order_by(tables, argument, values);
+                }
+            });
+            iterate_tuple(arguments, [&tables, &values, &result](auto &argument) {
+                using A = std::decay_t<decltype(argument)>;
+                if constexpr (is_frame_spec<A>::value) {
+                    result += (result.empty() ? "" : " ");
+                    result += std::string(frame_keyword(argument.type)) + " BETWEEN ";
+                    result += serialize_frame_bound(tables, argument.start, values);
+                    result += " AND ";
+                    result += serialize_frame_bound(tables, argument.end, values);
+                    result += frame_exclude_keyword(argument.exclude);
+                }
+            });
+            return result;
+        }
+
+        /**
+         *  `name(arguments...)` of a window function, before its OVER.
+         */
+        template<class Tables, class Function, class ...Args>
+        struct query_expression_serializer<Tables, window_function_t<Function, Args...>> {
+            static std::string serialize(const Tables &tables, const window_function_t<Function, Args...> &call,
+                                         parameters &values, bool) {
+                std::string result = std::string(Function::name) + "(";
+                bool first = true;
+                iterate_tuple(call.arguments, [&tables, &values, &result, &first](auto &argument) {
+                    if (!first) {
+                        result += ", ";
+                    }
+                    first = false;
+                    result += serialize_query_expression(tables, argument, values, false);
+                });
+                return result + ")";
+            }
+        };
+
+        /**
+         *  `function OVER (...)`, `function OVER "w"`.
+         */
+        template<class Tables, class F, class ...Args>
+        struct query_expression_serializer<Tables, over_t<F, Args...>> {
+            static std::string serialize(const Tables &tables, const over_t<F, Args...> &node, parameters &values,
+                                         bool nested) {
+                std::string result = serialize_query_expression(tables, node.function, values, false) + " OVER ";
+                if constexpr (is_window_ref_only<Args...>::value) {
+                    result += quote_identifier(std::get<0>(node.arguments).name);
+                } else {
+                    result += "(" + serialize_window_spec(tables, node.arguments, values) + ")";
+                }
+                return nested ? "(" + result + ")" : result;
+            }
+        };
+
+        /**
+         *  ` WINDOW "a" AS (...), "b" AS (...)` of the window(...) clauses among `clauses`, empty without one.
+         */
+        template<class Tables, class Clauses>
+        std::string serialize_windows(const Tables &tables, const Clauses &clauses, parameters &values) {
+            std::string result;
+            iterate_tuple(clauses, [&tables, &values, &result](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (is_window_defn<C>::value) {
+                    result += result.empty() ? " WINDOW " : ", ";
+                    result += quote_identifier(clause.name) + " AS (" +
+                              serialize_window_spec(tables, clause.arguments, values) + ")";
+                }
+            });
+            return result;
+        }
+    }
+}
+
 namespace psql_orm {
     namespace internal {
 
@@ -7873,6 +8704,45 @@ namespace psql_orm {
             }
         };
 
+        template<class Function, class ...Args>
+        struct column_tables<window_function_t<Function, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_function_t<Function, Args...> &call,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, call.arguments, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<partition_by_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const partition_by_t<Es...> &partition,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, partition.expressions, names);
+            }
+        };
+
+        /**
+         *  The tables of the function and of PARTITION BY and ORDER BY of its window.
+         */
+        template<class F, class ...Args>
+        struct column_tables<over_t<F, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const over_t<F, Args...> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.function, names);
+                collect_column_tables_of_all(tables, node.arguments, names);
+            }
+        };
+
+        template<class ...Args>
+        struct column_tables<window_defn_t<Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_defn_t<Args...> &window,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, window.arguments, names);
+            }
+        };
+
         template<class E>
         struct column_tables<on_t<E>> {
             template<class Tables>
@@ -7982,13 +8852,14 @@ namespace psql_orm {
         struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
 
         /**
-         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
-         *  OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the order of
-         *  the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
-         *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
-         *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
-         *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
-         *  tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
+         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... WINDOW ... ORDER BY ...
+         *  LIMIT $n OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the
+         *  order of the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables
+         *  of FROM are those of the columns in the select, its joins (ON), where, group_by and order_by that are not
+         *  joined; none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before
+         *  anything is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN
+         *  binds tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is
+         *  left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -8098,6 +8969,7 @@ namespace psql_orm {
                     }
                 }
             });
+            statement.sql += serialize_windows(tables, clauses, values);
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
             statement.sql += serialize_locks(tables, clauses);
             return statement;

@@ -7,6 +7,7 @@
 #include "expression.hpp"
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
+#include "window.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -64,6 +65,15 @@ namespace psql_orm {
             aggregate_t<Function, E, where_t<C>> filter(where_t<C> condition) const {
                 static_assert(std::is_same<F, no_filter_t>::value, "one filter(where(...)) for an aggregate");
                 return aggregate_t<Function, E, where_t<C>>(this->argument, std::move(condition));
+            }
+
+            /**
+             *  The aggregate over a window instead of a group:
+             *  `sum(&User::visits).over(partition_by(&User::departmentId))`, the sum of the department on each row.
+             */
+            template<class ...OverArgs>
+            over_t<aggregate_t, OverArgs...> over(OverArgs ...overArguments) const {
+                return make_over(*this, std::move(overArguments)...);
             }
 
             E argument;

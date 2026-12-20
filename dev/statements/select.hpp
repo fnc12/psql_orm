@@ -7,6 +7,7 @@
 #include <utility>  //  std::move, std::declval
 
 #include "../expressions/expression.hpp"
+#include "../expressions/window.hpp"
 #include "conditions.hpp"
 
 namespace psql_orm {
@@ -227,6 +228,13 @@ namespace psql_orm {
 
         template<class ...Es>
         struct is_distinct_on<distinct_on_t<Es...>> : std::true_type {};
+
+        template<class ...Args>
+        struct select_clause_traits<window_defn_t<Args...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
 
         template<class T>
         struct is_join : std::false_type {};

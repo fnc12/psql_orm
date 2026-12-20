@@ -47,6 +47,7 @@ if(PSQL_ORM_BUILD_TESTS)
         statement_serializer/select_tests.cpp
         statement_serializer/sql_literal_tests.cpp
         statement_serializer/subquery_tests.cpp
+        statement_serializer/window_tests.cpp
         storage_tests/begin_commit.cpp
         storage_tests/composite_key.cpp
         storage_tests/conditions_integration.cpp
@@ -122,4 +123,5 @@ if(PSQL_ORM_BUILD_TESTS)
     psql_orm_compile_fail(compound_of_other_types "the queries of a compound select select the same C.. types")
     psql_orm_compile_fail(distinct_and_distinct_on "distinct.*or distinct_on.*, not both")
     psql_orm_compile_fail(remove_all_with_lock "DELETE of PostgreSQL has no ORDER BY, LIMIT, OFFSET or row lock")
+    psql_orm_compile_fail(window_with_two_partitions "one partition_by.*: it takes several expressions")
 endif()

@@ -247,6 +247,22 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `for_update` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `FOR UPDATE`, a condition of get_all, iterate and select; SQLite has no row locks |
 | `internal::locking_t` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | what `for_update()` returns, `for_update().skip_locked()` in the plan |
 | `internal::locking_t::skip_locked` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `SKIP LOCKED` |
+| `window` | `window` | `dev/ast/window.h` |  | `WINDOW "w" AS (...)`, a clause of select |
+| `window_ref` | `window_ref` | `dev/ast/window.h` |  | `OVER "w"` |
+| `partition_by` | `partition_by` | `dev/ast/window.h` |  |  |
+| `rows` | `rows` | `dev/ast/window.h` |  |  |
+| `range` | `range` | `dev/ast/window.h` |  |  |
+| `groups` | `groups` | `dev/ast/window.h` |  |  |
+| `unbounded_preceding` | `unbounded_preceding` | `dev/ast/window.h` |  |  |
+| `preceding` | `preceding` | `dev/ast/window.h` |  |  |
+| `current_row` | `current_row` | `dev/ast/window.h` |  |  |
+| `following` | `following` | `dev/ast/window.h` |  |  |
+| `unbounded_following` | `unbounded_following` | `dev/ast/window.h` |  |  |
+| `internal::frame_spec_t` | `internal::frame_spec_t` | `dev/ast/window.h` |  |  |
+| `internal::frame_spec_t::exclude_current_row` | `frame_spec_t::exclude_current_row` | `dev/ast/window.h` |  |  |
+| `internal::frame_spec_t::exclude_group` | `frame_spec_t::exclude_group` | `dev/ast/window.h` |  |  |
+| `internal::frame_spec_t::exclude_ties` | `frame_spec_t::exclude_ties` | `dev/ast/window.h` |  |  |
+| `internal::frame_spec_t::exclude_no_others` | `frame_spec_t::exclude_no_others` | `dev/ast/window.h` |  |  |
 | `on_conflict` | `on_conflict` | `dev/ast/crud/upsert_clause.h` |  |  |
 | `internal::on_conflict_t` | `internal::conflict_target` | `dev/ast/crud/upsert_clause.h` |  | other name of the class, the user does not write it |
 | `internal::on_conflict_t::do_nothing` | `conflict_target::do_nothing` | `dev/ast/crud/upsert_clause.h` |  |  |
@@ -287,6 +303,20 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `max` | `max` | `dev/builtin/functions/aggregate.h` |  |  |
 | `internal::aggregate_t` | `internal::builtin_aggregate_function_t` | `dev/ast/builtin_function.h` |  | other name of the class, the user does not write it |
 | `internal::aggregate_t::filter` | `builtin_aggregate_function_t::filter` | `dev/ast/builtin_function.h` |  |  |
+| `internal::aggregate_t::over` | `builtin_aggregate_function_t::over` | `dev/ast/builtin_function.h` |  | an aggregate over a window |
+| `row_number` | `row_number` | `dev/builtin/functions/window.h` |  | a bigint, as rank and dense_rank |
+| `rank` | `rank` | `dev/builtin/functions/window.h` |  |  |
+| `dense_rank` | `dense_rank` | `dev/builtin/functions/window.h` |  |  |
+| `percent_rank` | `percent_rank` | `dev/builtin/functions/window.h` |  |  |
+| `cume_dist` | `cume_dist` | `dev/builtin/functions/window.h` |  |  |
+| `ntile` | `ntile` | `dev/builtin/functions/window.h` |  |  |
+| `lag` | `lag` | `dev/builtin/functions/window.h` |  | read as std::optional, as lead, first_value, last_value and nth_value |
+| `lead` | `lead` | `dev/builtin/functions/window.h` |  |  |
+| `first_value` | `first_value` | `dev/builtin/functions/window.h` |  |  |
+| `last_value` | `last_value` | `dev/builtin/functions/window.h` |  |  |
+| `nth_value` | `nth_value` | `dev/builtin/functions/window.h` |  |  |
+| `internal::window_function_t` | `internal::builtin_window_function_t` | `dev/ast/builtin_function.h` |  | other name of the class, the user does not write it |
+| `internal::window_function_t::over` | `builtin_window_function_t::over` | `dev/ast/builtin_function.h` |  |  |
 | `internal::condition_methods` | `internal::quoted_expression_t` | `dev/ast/quoted_expression.h` |  | the member notation of `c(...)` and of column pointers; other name of the class |
 | `internal::condition_methods::in` | `quoted_expression_t::in` | `dev/ast/quoted_expression.h` |  |  |
 | `internal::condition_methods::not_in` | `quoted_expression_t::not_in` | `dev/ast/quoted_expression.h` |  |  |
@@ -313,6 +343,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 - `internal::order_by_t`
 - `internal::group_by_t`
 - `internal::aggregate_t`
+- `internal::window_function_t`
+- `internal::frame_spec_t`
 - `internal::locking_t`
 - `internal::on_conflict_t`
 - `internal::referential_actions`
