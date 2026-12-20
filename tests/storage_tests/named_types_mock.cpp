@@ -159,6 +159,41 @@ TEST_CASE("named types: the storage looks up its enums when it connects, after o
                     "SELECT \"id\", \"mood\", \"history\", \"scores\" FROM \"notes\" WHERE \"notes\".\"mood\" = $1",
                     {16385}}});
     }
+    SECTION("iterate sends the OIDs found and checks the result columns against them") {
+        LibpqProxy::calls.clear();
+        LibpqFake::replies.push_back(
+            rows({23, 16385, 16384, 1007}, {{int32('\7'), std::string("angry"), angryHistory, noScores}}));
+        std::vector<Note> notes;
+        for (const Note &note: storage.iterate<Note>(where(c(&Note::mood) == Mood::angry))) {
+            notes.push_back(note);
+        }
+        REQUIRE(notes.size() == 1);
+        REQUIRE(notes[0].mood == Mood::angry);
+        REQUIRE(notes[0].history == std::vector<Mood>{Mood::angry});
+        std::vector<LibpqProxy::Call> sent;
+        for (const LibpqProxy::Call &call: LibpqProxy::calls) {
+            if (std::holds_alternative<LibpqProxy::PQsendQueryParamsCall>(call)) {
+                sent.push_back(call);
+            }
+        }
+        REQUIRE(sent == std::vector<LibpqProxy::Call>{LibpqProxy::PQsendQueryParamsCall{
+                            LibpqFake::connection(),
+                            "SELECT \"id\", \"mood\", \"history\", \"scores\" FROM \"notes\" WHERE "
+                            "\"notes\".\"mood\" = $1",
+                            {16385},
+                            {std::string("angry")},
+                            {1},
+                            1}});
+        REQUIRE(LibpqFake::liveResults == 0);
+
+        LibpqFake::replies.push_back(
+            rows({23, 25, 16384, 1007}, {{int32('\7'), std::string("angry"), angryHistory, noScores}}));
+        auto view = storage.iterate<Note>();
+        REQUIRE_THROWS_MATCHES(view.begin(),
+                               std::system_error,
+                               isTypeMismatch("column \"mood\": type OID 25 received, 16385 (\"mood\") expected: "
+                                              "Type of a result column does not match the C++ type"));
+    }
     SECTION("reset looks them up again") {
         LibpqProxy::calls.clear();
         LibpqFake::replies.push_back(rows({20}, {{bigint(17001)}, {bigint(17000)}}));
