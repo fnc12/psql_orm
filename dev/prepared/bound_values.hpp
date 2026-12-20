@@ -192,6 +192,20 @@ namespace psql_orm {
             }
         };
 
+        template<class E>
+        struct bound_values<distinct_t<E>> {
+            static auto of(distinct_t<E> &node) {
+                return bound_values_of(node.expression);
+            }
+        };
+
+        template<class ...Es>
+        struct bound_values<distinct_on_t<Es...>> {
+            static auto of(distinct_on_t<Es...> &clause) {
+                return bound_values_of_all(clause.expressions);
+            }
+        };
+
         template<class ...Es>
         struct bound_values<columns_t<Es...>> {
             static auto of(columns_t<Es...> &selected) {
@@ -237,6 +251,17 @@ namespace psql_orm {
             template<class C>
             static auto of(C &clause) {
                 if constexpr (condition_traits<C>::wheres > 0) {
+                    return bound_values_of(clause);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct distinct_on_clauses {
+            template<class C>
+            static auto of(C &clause) {
+                if constexpr (is_distinct_on<C>::value) {
                     return bound_values_of(clause);
                 } else {
                     return std::tuple<>();
@@ -366,13 +391,14 @@ namespace psql_orm {
         };
 
         /**
-         *  The values of select as serialize_select writes them: the selected expressions, the joins, WHERE,
-         *  GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
+         *  The values of select as serialize_select writes them: DISTINCT ON, the selected expressions, the joins,
+         *  WHERE, GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
          */
         template<class S, class ...Args>
         struct bound_values<select_t<S, Args...>> {
             static auto of(select_t<S, Args...> &statement) {
-                return std::tuple_cat(bound_values_of(statement.selected),
+                return std::tuple_cat(bound_values_of_kind<distinct_on_clauses>(statement.clauses),
+                                      bound_values_of(statement.selected),
                                       bound_values_of_kind<join_clauses>(statement.clauses),
                                       bound_values_of_kind<where_clauses>(statement.clauses),
                                       bound_values_of_kind<group_by_clauses>(statement.clauses),

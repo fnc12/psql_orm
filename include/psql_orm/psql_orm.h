@@ -5002,11 +5002,45 @@ namespace psql_orm {
         struct is_columns<columns_t<Es...>> : std::true_type {};
 
         /**
-         *  What select takes as its first argument: columns(...) as it is, anything else as an operand.
+         *  `DISTINCT expression`: the selected expressions of `SELECT DISTINCT`, or the argument of an aggregate,
+         *  `count(DISTINCT ...)`.
+         */
+        template<class E>
+        struct distinct_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        template<class T>
+        struct is_distinct : std::false_type {};
+
+        template<class E>
+        struct is_distinct<distinct_t<E>> : std::true_type {};
+
+        /**
+         *  The selected expressions without DISTINCT.
+         */
+        template<class S>
+        struct undistinct {
+            using type = S;
+        };
+
+        template<class S>
+        struct undistinct<distinct_t<S>> {
+            using type = S;
+        };
+
+        template<class S>
+        using undistinct_t = typename undistinct<S>::type;
+
+        /**
+         *  What select takes as its first argument: columns(...) and distinct(...) as they are, anything else as an
+         *  operand.
          */
         template<class S>
         auto make_selected(S selected) {
-            if constexpr (is_columns<S>::value) {
+            if constexpr (is_columns<S>::value || is_distinct<S>::value) {
                 return selected;
             } else {
                 return make_operand(std::move(selected));
@@ -5143,6 +5177,30 @@ namespace psql_orm {
             static constexpr int group_bys = 1;
         };
 
+        /**
+         *  `DISTINCT ON (a, b)` of a select: the first row of each group of rows equal in these expressions, the
+         *  first as order_by sorts them.
+         */
+        template<class ...Es>
+        struct distinct_on_t {
+            using expressions_type = std::tuple<Es...>;
+
+            expressions_type expressions;
+        };
+
+        template<class ...Es>
+        struct select_clause_traits<distinct_on_t<Es...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
+        template<class T>
+        struct is_distinct_on : std::false_type {};
+
+        template<class ...Es>
+        struct is_distinct_on<distinct_on_t<Es...>> : std::true_type {};
+
         template<class T>
         struct is_join : std::false_type {};
 
@@ -5159,6 +5217,7 @@ namespace psql_orm {
             static constexpr int froms = 0;
             static constexpr int group_bys = 0;
             static constexpr int joins = 0;
+            static constexpr int distinct_ons = 0;
         };
 
         template<class A, class ...Args>
@@ -5171,6 +5230,7 @@ namespace psql_orm {
             static constexpr int froms = traits::froms + rest::froms;
             static constexpr int group_bys = traits::group_bys + rest::group_bys;
             static constexpr int joins = (is_join<A>::value ? 1 : 0) + rest::joins;
+            static constexpr int distinct_ons = (is_distinct_on<A>::value ? 1 : 0) + rest::distinct_ons;
         };
     }
 
@@ -5180,6 +5240,27 @@ namespace psql_orm {
     template<class ...Es>
     internal::columns_t<internal::operand_t<Es>...> columns(Es ...expressions) {
         return {{internal::make_operand(std::move(expressions))...}};
+    }
+
+    /**
+     *  `SELECT DISTINCT`: `select(distinct(&User::name))`, `select(distinct(columns(&User::name,
+     *  &User::departmentId)))`, the rows without repeats; `count(distinct(&User::name))`, `count(DISTINCT ...)`.
+     */
+    template<class E>
+    internal::distinct_t<internal::selected_t<E>> distinct(E expression) {
+        return {internal::make_selected(std::move(expression))};
+    }
+
+    /**
+     *  `SELECT DISTINCT ON (a, b)`: a clause of select, the first row of each group of rows equal in the
+     *  expressions, which order_by begins with: `select(columns(&User::departmentId, &User::name),
+     *  distinct_on(&User::departmentId), multi_order_by(order_by(&User::departmentId),
+     *  order_by(&User::visits).desc()))`, the most active user of each department.
+     */
+    template<class E, class ...Es>
+    internal::distinct_on_t<internal::operand_t<E>, internal::operand_t<Es>...> distinct_on(E expression,
+                                                                                          Es ...expressions) {
+        return {{internal::make_operand(std::move(expression)), internal::make_operand(std::move(expressions))...}};
     }
 
     /**
@@ -5281,7 +5362,7 @@ namespace psql_orm {
 
 #include <string_view>  //  std::string_view
 #include <type_traits>  //  std::is_same
-#include <utility>  //  std::move
+#include <utility>  //  std::move, std::declval
 
 
 namespace psql_orm {
@@ -5345,6 +5426,22 @@ namespace psql_orm {
             E argument;
             F filter_condition;
         };
+
+        /**
+         *  The argument of an aggregate: distinct(...) as it is, `count(DISTINCT ...)`, anything else as an
+         *  operand.
+         */
+        template<class E>
+        auto make_aggregate_argument(E argument) {
+            if constexpr (is_distinct<E>::value) {
+                return argument;
+            } else {
+                return make_operand(std::move(argument));
+            }
+        }
+
+        template<class E>
+        using aggregate_argument_t = decltype(make_aggregate_argument(std::declval<E>()));
     }
 
     /**
@@ -5358,9 +5455,9 @@ namespace psql_orm {
      *  `count(expression)`: the number of rows where it is not NULL, a bigint.
      */
     template<class E>
-    internal::aggregate_t<internal::count_function, internal::operand_t<E>> count(E expression) {
-        return internal::aggregate_t<internal::count_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
+    internal::aggregate_t<internal::count_function, internal::aggregate_argument_t<E>> count(E expression) {
+        return internal::aggregate_t<internal::count_function, internal::aggregate_argument_t<E>>(
+            internal::make_aggregate_argument(std::move(expression)));
     }
 
     /**
@@ -5368,33 +5465,33 @@ namespace psql_orm {
      *  when no row is aggregated.
      */
     template<class E>
-    internal::aggregate_t<internal::sum_function, internal::operand_t<E>> sum(E expression) {
-        return internal::aggregate_t<internal::sum_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
+    internal::aggregate_t<internal::sum_function, internal::aggregate_argument_t<E>> sum(E expression) {
+        return internal::aggregate_t<internal::sum_function, internal::aggregate_argument_t<E>>(
+            internal::make_aggregate_argument(std::move(expression)));
     }
 
     /**
      *  `avg(expression)`: double precision for real and double precision; NULL when no row is aggregated.
      */
     template<class E>
-    internal::aggregate_t<internal::avg_function, internal::operand_t<E>> avg(E expression) {
-        return internal::aggregate_t<internal::avg_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
+    internal::aggregate_t<internal::avg_function, internal::aggregate_argument_t<E>> avg(E expression) {
+        return internal::aggregate_t<internal::avg_function, internal::aggregate_argument_t<E>>(
+            internal::make_aggregate_argument(std::move(expression)));
     }
 
     /**
      *  `min(expression)`: the smallest value, of the type of the expression; NULL when no row is aggregated.
      */
     template<class E>
-    internal::aggregate_t<internal::min_function, internal::operand_t<E>> min(E expression) {
-        return internal::aggregate_t<internal::min_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
+    internal::aggregate_t<internal::min_function, internal::aggregate_argument_t<E>> min(E expression) {
+        return internal::aggregate_t<internal::min_function, internal::aggregate_argument_t<E>>(
+            internal::make_aggregate_argument(std::move(expression)));
     }
 
     template<class E>
-    internal::aggregate_t<internal::max_function, internal::operand_t<E>> max(E expression) {
-        return internal::aggregate_t<internal::max_function, internal::operand_t<E>>(
-            internal::make_operand(std::move(expression)));
+    internal::aggregate_t<internal::max_function, internal::aggregate_argument_t<E>> max(E expression) {
+        return internal::aggregate_t<internal::max_function, internal::aggregate_argument_t<E>>(
+            internal::make_aggregate_argument(std::move(expression)));
     }
 }
 
@@ -5494,6 +5591,12 @@ namespace psql_orm {
         struct expression_type<exists_t<Q>> {
             using type = bool;
         };
+
+        /**
+         *  The argument of `count(DISTINCT ...)`, of the type of its expression.
+         */
+        template<class E>
+        struct expression_type<distinct_t<E>> : expression_type<E> {};
 
         template<class E>
         using expression_type_t = typename expression_type<E>::type;
@@ -5897,6 +6000,15 @@ namespace psql_orm {
         struct select_row<columns_t<Es...>, Joins> {
             using type = typename select_fields<columns_t<Es...>, Joins>::type;
         };
+
+        /**
+         *  DISTINCT keeps the rows as they are.
+         */
+        template<class S, class Joins>
+        struct select_fields<distinct_t<S>, Joins> : select_fields<S, Joins> {};
+
+        template<class S, class Joins>
+        struct select_row<distinct_t<S>, Joins> : select_row<S, Joins> {};
 
         /**
          *  The fields of a row of a query: those of the selected expressions of a select, of the first query of a
@@ -6524,6 +6636,20 @@ namespace psql_orm {
             }
         };
 
+        template<class E>
+        struct bound_values<distinct_t<E>> {
+            static auto of(distinct_t<E> &node) {
+                return bound_values_of(node.expression);
+            }
+        };
+
+        template<class ...Es>
+        struct bound_values<distinct_on_t<Es...>> {
+            static auto of(distinct_on_t<Es...> &clause) {
+                return bound_values_of_all(clause.expressions);
+            }
+        };
+
         template<class ...Es>
         struct bound_values<columns_t<Es...>> {
             static auto of(columns_t<Es...> &selected) {
@@ -6569,6 +6695,17 @@ namespace psql_orm {
             template<class C>
             static auto of(C &clause) {
                 if constexpr (condition_traits<C>::wheres > 0) {
+                    return bound_values_of(clause);
+                } else {
+                    return std::tuple<>();
+                }
+            }
+        };
+
+        struct distinct_on_clauses {
+            template<class C>
+            static auto of(C &clause) {
+                if constexpr (is_distinct_on<C>::value) {
                     return bound_values_of(clause);
                 } else {
                     return std::tuple<>();
@@ -6698,13 +6835,14 @@ namespace psql_orm {
         };
 
         /**
-         *  The values of select as serialize_select writes them: the selected expressions, the joins, WHERE,
-         *  GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
+         *  The values of select as serialize_select writes them: DISTINCT ON, the selected expressions, the joins,
+         *  WHERE, GROUP BY and HAVING, ORDER BY, LIMIT, OFFSET.
          */
         template<class S, class ...Args>
         struct bound_values<select_t<S, Args...>> {
             static auto of(select_t<S, Args...> &statement) {
-                return std::tuple_cat(bound_values_of(statement.selected),
+                return std::tuple_cat(bound_values_of_kind<distinct_on_clauses>(statement.clauses),
+                                      bound_values_of(statement.selected),
                                       bound_values_of_kind<join_clauses>(statement.clauses),
                                       bound_values_of_kind<where_clauses>(statement.clauses),
                                       bound_values_of_kind<group_by_clauses>(statement.clauses),
@@ -7259,6 +7397,13 @@ namespace psql_orm {
             }
         };
 
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, distinct_t<E>> {
+            static std::string serialize(const Tables &tables, const distinct_t<E> &node, parameters &values, bool) {
+                return "DISTINCT " + serialize_query_expression(tables, node.expression, values, false);
+            }
+        };
+
         template<class Tables, class Q>
         struct query_expression_serializer<Tables, exists_t<Q>> {
             static std::string serialize(const Tables &tables, const exists_t<Q> &node, parameters &values, bool) {
@@ -7588,6 +7733,23 @@ namespace psql_orm {
         };
 
         template<class E>
+        struct column_tables<distinct_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_t<E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<distinct_on_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_on_t<Es...> &clause,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, clause.expressions, names);
+            }
+        };
+
+        template<class E>
         struct column_tables<on_t<E>> {
             template<class Tables>
             static void collect(const Tables &tables, const on_t<E> &constraint, std::vector<std::string> &names) {
@@ -7636,7 +7798,10 @@ namespace psql_orm {
         template<class Tables, class S>
         void serialize_selected(const Tables &tables, const S &selected, parameters &values, std::string &sql,
                                 std::vector<std::string> &names) {
-            if constexpr (is_columns<S>::value) {
+            if constexpr (is_distinct<S>::value) {
+                sql += "DISTINCT ";
+                serialize_selected(tables, selected.expression, values, sql, names);
+            } else if constexpr (is_columns<S>::value) {
                 iterate_tuple(selected.expressions, [&tables, &values, &sql, &names](auto &expression) {
                     serialize_selected_expression(tables, expression, values, sql, names);
                 });
@@ -7693,9 +7858,9 @@ namespace psql_orm {
         struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
 
         /**
-         *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
-         *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
-         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
+         *  OFFSET $m` of the selected expressions and the clauses, in this order whatever the order of the arguments,
+         *  so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
          *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
          *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
          *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
@@ -7708,16 +7873,34 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...) or offset(...)");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...) or distinct_on(...)");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
             static_assert(conditions::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
             static_assert(conditions::limits <= 1, "one limit(...)");
             static_assert(conditions::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+            static_assert(check::distinct_ons <= 1, "one distinct_on(...): it takes several expressions");
+            static_assert(check::distinct_ons == 0 || !is_distinct<S>::value,
+                          "distinct(...) or distinct_on(...), not both");
 
             select_statement statement;
             statement.sql = "SELECT ";
+            iterate_tuple(clauses, [&tables, &values, &statement](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (is_distinct_on<C>::value) {
+                    statement.sql += "DISTINCT ON (";
+                    bool first = true;
+                    iterate_tuple(clause.expressions, [&tables, &values, &statement, &first](auto &expression) {
+                        if (!first) {
+                            statement.sql += ", ";
+                        }
+                        first = false;
+                        statement.sql += serialize_query_expression(tables, expression, values, false);
+                    });
+                    statement.sql += ") ";
+                }
+            });
             serialize_selected(tables, selected, values, statement.sql, statement.names);
 
             std::vector<std::string> fromNames;
@@ -10499,7 +10682,7 @@ namespace psql_orm {
             template<class Selected, class Clauses>
             static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
                 using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>>::type;
-                if constexpr (is_columns<Selected>::value) {
+                if constexpr (is_columns<undistinct_t<Selected>>::value) {
                     return row_reader<Fields>::read_all_tuples(queryResult, names);
                 } else {
                     return read_rows<Fields>(queryResult, names);

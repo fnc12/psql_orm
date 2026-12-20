@@ -243,6 +243,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `union_all` | `union_all` | `dev/ast/compound_operator.h` |  |  |
 | `intersect` | `intersect` | `dev/ast/compound_operator.h` |  |  |
 | `except` | `except` | `dev/ast/compound_operator.h` |  |  |
+| `distinct` | `distinct` | `dev/ast/rowset_deduplicators.h` |  | `SELECT DISTINCT` and `count(DISTINCT ...)` |
 | `on_conflict` | `on_conflict` | `dev/ast/crud/upsert_clause.h` |  |  |
 | `internal::on_conflict_t` | `internal::conflict_target` | `dev/ast/crud/upsert_clause.h` |  | other name of the class, the user does not write it |
 | `internal::on_conflict_t::do_nothing` | `conflict_target::do_nothing` | `dev/ast/crud/upsert_clause.h` |  |  |

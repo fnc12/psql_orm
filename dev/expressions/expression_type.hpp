@@ -47,6 +47,12 @@ namespace psql_orm {
             using type = bool;
         };
 
+        /**
+         *  The argument of `count(DISTINCT ...)`, of the type of its expression.
+         */
+        template<class E>
+        struct expression_type<distinct_t<E>> : expression_type<E> {};
+
         template<class E>
         using expression_type_t = typename expression_type<E>::type;
 

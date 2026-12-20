@@ -194,6 +194,23 @@ namespace psql_orm {
         };
 
         template<class E>
+        struct column_tables<distinct_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_t<E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<distinct_on_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_on_t<Es...> &clause,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, clause.expressions, names);
+            }
+        };
+
+        template<class E>
         struct column_tables<on_t<E>> {
             template<class Tables>
             static void collect(const Tables &tables, const on_t<E> &constraint, std::vector<std::string> &names) {
@@ -242,7 +259,10 @@ namespace psql_orm {
         template<class Tables, class S>
         void serialize_selected(const Tables &tables, const S &selected, parameters &values, std::string &sql,
                                 std::vector<std::string> &names) {
-            if constexpr (is_columns<S>::value) {
+            if constexpr (is_distinct<S>::value) {
+                sql += "DISTINCT ";
+                serialize_selected(tables, selected.expression, values, sql, names);
+            } else if constexpr (is_columns<S>::value) {
                 iterate_tuple(selected.expressions, [&tables, &values, &sql, &names](auto &expression) {
                     serialize_selected_expression(tables, expression, values, sql, names);
                 });
@@ -299,9 +319,9 @@ namespace psql_orm {
         struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
 
         /**
-         *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
-         *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
-         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n
+         *  OFFSET $m` of the selected expressions and the clauses, in this order whatever the order of the arguments,
+         *  so that the numbers of the parameters follow the text. Without from<T>() the tables of FROM
          *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
          *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
          *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
@@ -314,16 +334,34 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...) or offset(...)");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...) or distinct_on(...)");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
             static_assert(conditions::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
             static_assert(conditions::limits <= 1, "one limit(...)");
             static_assert(conditions::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+            static_assert(check::distinct_ons <= 1, "one distinct_on(...): it takes several expressions");
+            static_assert(check::distinct_ons == 0 || !is_distinct<S>::value,
+                          "distinct(...) or distinct_on(...), not both");
 
             select_statement statement;
             statement.sql = "SELECT ";
+            iterate_tuple(clauses, [&tables, &values, &statement](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (is_distinct_on<C>::value) {
+                    statement.sql += "DISTINCT ON (";
+                    bool first = true;
+                    iterate_tuple(clause.expressions, [&tables, &values, &statement, &first](auto &expression) {
+                        if (!first) {
+                            statement.sql += ", ";
+                        }
+                        first = false;
+                        statement.sql += serialize_query_expression(tables, expression, values, false);
+                    });
+                    statement.sql += ") ";
+                }
+            });
             serialize_selected(tables, selected, values, statement.sql, statement.names);
 
             std::vector<std::string> fromNames;

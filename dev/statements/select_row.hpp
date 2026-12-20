@@ -113,6 +113,15 @@ namespace psql_orm {
         };
 
         /**
+         *  DISTINCT keeps the rows as they are.
+         */
+        template<class S, class Joins>
+        struct select_fields<distinct_t<S>, Joins> : select_fields<S, Joins> {};
+
+        template<class S, class Joins>
+        struct select_row<distinct_t<S>, Joins> : select_row<S, Joins> {};
+
+        /**
          *  The fields of a row of a query: those of the selected expressions of a select, of the first query of a
          *  compound, whose queries select the same C++ types.
          */

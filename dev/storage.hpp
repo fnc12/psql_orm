@@ -1049,7 +1049,7 @@ namespace psql_orm {
             template<class Selected, class Clauses>
             static auto read_selected(const result &queryResult, const std::vector<std::string> &names) {
                 using Fields = typename select_fields<Selected, clauses_joins_t<Clauses>>::type;
-                if constexpr (is_columns<Selected>::value) {
+                if constexpr (is_columns<undistinct_t<Selected>>::value) {
                     return row_reader<Fields>::read_all_tuples(queryResult, names);
                 } else {
                     return read_rows<Fields>(queryResult, names);

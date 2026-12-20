@@ -18,6 +18,7 @@
 #include "../types/nullable.hpp"
 #include "../types/type_traits.hpp"
 #include "../statements/on_conflict.hpp"
+#include "../statements/select.hpp"
 #include "quote_identifier.hpp"
 
 namespace psql_orm {
@@ -218,6 +219,13 @@ namespace psql_orm {
                 using value_type = typename nullable_traits<T>::value_type;
                 return "CAST(" + serialize_query_expression(tables, node.expression, values, false) + " AS " +
                        std::string(type_traits<value_type>::sql_type_name) + ")";
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, distinct_t<E>> {
+            static std::string serialize(const Tables &tables, const distinct_t<E> &node, parameters &values, bool) {
+                return "DISTINCT " + serialize_query_expression(tables, node.expression, values, false);
             }
         };
 
