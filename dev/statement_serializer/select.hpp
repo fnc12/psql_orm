@@ -21,6 +21,8 @@
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
 #include "../statements/compound.hpp"
+#include "../statements/cte.hpp"
+#include "../expressions/alias.hpp"
 #include "conditions.hpp"
 #include "query_expression.hpp"
 #include "quote_identifier.hpp"
@@ -194,6 +196,22 @@ namespace psql_orm {
             }
         };
 
+        template<class A, class E>
+        struct column_tables<as_t<A, E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const as_t<A, E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class M, class F>
+        struct column_tables<cte_column_t<M, F>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const cte_column_t<M, F> &, std::vector<std::string> &names) {
+                add_name(names, find_table_by_object<M>(tables).name);
+            }
+        };
+
         template<class E>
         struct column_tables<distinct_t<E>> {
             template<class Tables>
@@ -272,7 +290,7 @@ namespace psql_orm {
 
         /**
          *  The SQL of a select and a name for each selected expression, for the messages of errors: the column
-         *  name for a column, the SQL of the expression for anything else.
+         *  name for a column, the alias of as<A>(...), the SQL of the expression for anything else.
          */
         struct select_statement {
             std::string sql;
@@ -282,17 +300,30 @@ namespace psql_orm {
         template<class Tables, class E>
         void serialize_selected_expression(const Tables &tables, const E &expression, parameters &values,
                                            std::string &sql, std::vector<std::string> &names) {
-            const std::string expressionSql = serialize_query_expression(tables, expression, values, false);
-            if (!names.empty()) {
-                sql += ", ";
-            }
-            sql += expressionSql;
-            if constexpr (is_column_pointer<E>::value) {
-                with_table_column(tables, expression.member_pointer, [&names](auto &, auto &column) {
-                    names.push_back(column.name);
-                });
+            if constexpr (is_as<E>::value) {
+                const std::string alias = E::alias_type::get();
+                if (!names.empty()) {
+                    sql += ", ";
+                }
+                sql += serialize_query_expression(tables, expression.expression, values, false) + " AS " +
+                       quote_identifier(alias);
+                names.push_back(alias);
             } else {
-                names.push_back(expressionSql);
+                const std::string expressionSql = serialize_query_expression(tables, expression, values, false);
+                if (!names.empty()) {
+                    sql += ", ";
+                }
+                sql += expressionSql;
+                if constexpr (is_column_pointer<E>::value) {
+                    with_table_column(tables, expression.member_pointer, [&names](auto &, auto &column) {
+                        names.push_back(column.name);
+                    });
+                } else if constexpr (is_cte_column<E>::value) {
+                    names.push_back(
+                        find_table_by_object<typename E::moniker_type>(tables).column_name(expression.field));
+                } else {
+                    names.push_back(expressionSql);
+                }
             }
         }
 

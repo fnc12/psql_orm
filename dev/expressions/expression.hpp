@@ -58,6 +58,12 @@ namespace psql_orm {
         struct select_t;
 
         /**
+         *  `expression AS "a"` (as_t of alias.hpp): a selected expression, kept as it is.
+         */
+        template<class T>
+        struct is_as : std::false_type {};
+
+        /**
          *  A query used inside another one: a value `(SELECT ...)`, the list of `IN (SELECT ...)`, the argument of
          *  EXISTS.
          */
@@ -225,12 +231,12 @@ namespace psql_orm {
         };
 
         /**
-         *  An operand as it is kept in an expression: a node stays as it is, a member pointer becomes a column, a
-         *  string becomes a std::string constant and anything else a constant of its type.
+         *  An operand as it is kept in an expression: a node and `as<A>(...)` stay as they are, a member pointer
+         *  becomes a column, a string becomes a std::string constant and anything else a constant of its type.
          */
         template<class T>
         auto make_operand(T value) {
-            if constexpr (is_expression<T>::value) {
+            if constexpr (is_expression<T>::value || is_as<T>::value) {
                 return value;
             } else if constexpr (std::is_member_object_pointer<T>::value) {
                 return column_pointer_t<T>(value);

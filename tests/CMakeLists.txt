@@ -40,6 +40,7 @@ if(PSQL_ORM_BUILD_TESTS)
         schema/table_tests.cpp
         statement_serializer/compound_tests.cpp
         statement_serializer/conditions_tests.cpp
+        statement_serializer/cte_tests.cpp
         statement_serializer/distinct_tests.cpp
         statement_serializer/locking_tests.cpp
         statement_serializer/query_expression_tests.cpp

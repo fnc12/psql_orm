@@ -17,6 +17,8 @@
 #include "../statements/on_conflict.hpp"
 #include "../statements/select.hpp"
 #include "../statements/compound.hpp"
+#include "../statements/cte.hpp"
+#include "../expressions/alias.hpp"
 #include "statements.hpp"
 
 namespace psql_orm {
@@ -202,6 +204,23 @@ namespace psql_orm {
         struct bound_values<window_function_t<Function, Args...>> {
             static auto of(window_function_t<Function, Args...> &call) {
                 return bound_values_of_all(call.arguments);
+            }
+        };
+
+        template<class A, class E>
+        struct bound_values<as_t<A, E>> {
+            static auto of(as_t<A, E> &node) {
+                return bound_values_of(node.expression);
+            }
+        };
+
+        template<class M, class F>
+        struct bound_values<cte_column_t<M, F>> : no_bound_values {};
+
+        template<class M, class Cols, class Q>
+        struct bound_values<common_table_expression<M, Cols, Q>> {
+            static auto of(common_table_expression<M, Cols, Q> &definition) {
+                return bound_values_of(definition.query);
             }
         };
 
@@ -512,6 +531,17 @@ namespace psql_orm {
                                       bound_values_of_kind<order_by_clauses>(statement.clauses),
                                       bound_values_of_kind<limit_clauses>(statement.clauses),
                                       bound_values_of_kind<offset_clauses>(statement.clauses));
+            }
+        };
+
+        /**
+         *  The values of with(...) as serialize_with writes them: those of the common table expressions, then of
+         *  the query.
+         */
+        template<class E, class ...CTEs>
+        struct bound_values<with_t<E, CTEs...>> {
+            static auto of(with_t<E, CTEs...> &statement) {
+                return std::tuple_cat(bound_values_of_all(statement.ctes), bound_values_of(statement.expression));
             }
         };
 

@@ -50,6 +50,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::storage_t::remove_all` | `storage_t::remove_all` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::select` | `storage_t::select` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::iterate` | `storage_t::iterate` | `dev/execution/storage.h` |  | `iterate<O>(conditions...)`: the conditions of `get_all`, rows streamed instead of held in memory (D14); the form over `select(...)` of sqlite_orm is not in psql_orm |
+| `internal::storage_t::with` | `storage_t::with` | `dev/execution/storage.h` |  | the rows of `with(...)` |
+| `internal::storage_t::with_recursive` | `storage_t::with_recursive` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::count` | `storage_t::count` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::sum` | `storage_t::sum` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::avg` | `storage_t::avg` | `dev/execution/storage.h` |  |  |
@@ -247,6 +249,23 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `for_update` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `FOR UPDATE`, a condition of get_all, iterate and select; SQLite has no row locks |
 | `internal::locking_t` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | what `for_update()` returns, `for_update().skip_locked()` in the plan |
 | `internal::locking_t::skip_locked` |  |  | new, 2026-12-17, docs/api-plan.md D7 (the plan of #838, fnc12/psql_orm#1) | `SKIP LOCKED` |
+| `with` | `with` | `dev/ast/cte.h` |  | `WITH "cnt" AS (...) query`; several common table expressions in a std::tuple |
+| `with_recursive` | `with_recursive` | `dev/ast/cte.h` |  |  |
+| `cte` | `cte` | `dev/ast/cte.h` |  | `cte<cnt>(aliases...)`, the moniker made by `1_ctealias` or, in C++20, `"cnt"_cte` |
+| `internal::cte_builder` | `internal::cte_builder` | `dev/ast/cte.h` |  |  |
+| `internal::cte_builder::as` | `cte_builder::as` | `dev/ast/cte.h` |  |  |
+| `column` | `column` | `dev/ast/column_pointer.h` |  | `column<cnt>(alias or member pointer)`, a column of a common table expression |
+| `as` | `as` | `dev/ast/alias.h` |  | `expression AS "a"` of the selected expressions; also `expression >>= alias` |
+| `alias_tag` | `alias_tag` | `dev/ast/alias.h` |  | the base of a column alias of the user |
+| `colalias_a` | `colalias_a` | `dev/ast/alias.h` |  | and `1_colalias`, `"a"_col` in C++20 |
+| `colalias_b` | `colalias_b` | `dev/ast/alias.h` |  |  |
+| `colalias_c` | `colalias_c` | `dev/ast/alias.h` |  |  |
+| `colalias_d` | `colalias_d` | `dev/ast/alias.h` |  |  |
+| `colalias_e` | `colalias_e` | `dev/ast/alias.h` |  |  |
+| `colalias_f` | `colalias_f` | `dev/ast/alias.h` |  |  |
+| `colalias_g` | `colalias_g` | `dev/ast/alias.h` |  |  |
+| `colalias_h` | `colalias_h` | `dev/ast/alias.h` |  |  |
+| `colalias_i` | `colalias_i` | `dev/ast/alias.h` |  |  |
 | `window` | `window` | `dev/ast/window.h` |  | `WINDOW "w" AS (...)`, a clause of select |
 | `window_ref` | `window_ref` | `dev/ast/window.h` |  | `OVER "w"` |
 | `partition_by` | `partition_by` | `dev/ast/window.h` |  |  |
@@ -346,6 +365,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 - `internal::window_function_t`
 - `internal::frame_spec_t`
 - `internal::locking_t`
+- `internal::cte_builder`
 - `internal::on_conflict_t`
 - `internal::referential_actions`
 - `internal::foreign_key_columns_t`
