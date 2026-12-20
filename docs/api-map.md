@@ -133,6 +133,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `uuid::str` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes` |  |  | pending, 2026-12-19, named in README.md only |  |
 | `uuid::bytes_type` |  |  | pending, 2026-12-19, the type of bytes(); named in README.md only |  |
+| `json` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | `json<T>`, `T` = std::string by default; another `T` through `type_traits<json<T>>` |
+| `jsonb` |  |  | new, 2026-12-17, docs/api-plan.md D8 (the plan of #838, fnc12/psql_orm#1) | as json |
 
 ## Schema
 
@@ -140,6 +142,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 |---|---|---|---|---|
 | `make_table` | `make_table` | `dev/schema/ordinary_table.h` |  |  |
 | `make_column` | `make_column` | `dev/schema/column.h` |  |  |
+| `make_enum` |  |  | new, 2026-12-17, docs/api-plan.md D5 (the plan of #838, fnc12/psql_orm#1) | `CREATE TYPE ... AS ENUM`; binds the C++ enum to the type (D8) |
 | `primary_key` | `primary_key` | `dev/schema/constraints/primary_key.h` |  |  |
 | `unique` | `unique` | `dev/schema/constraints/unique.h` |  |  |
 | `default_value` | `default_value` | `dev/schema/constraints/default.h` |  |  |
