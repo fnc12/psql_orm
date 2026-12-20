@@ -400,8 +400,9 @@ TEST_CASE("type_traits: text form of an array for constants of the schema") {
     using psql_orm::internal::has_to_literal;
     REQUIRE(type_traits<std::vector<std::int32_t>>::to_literal({1, -2}) == R"({"1","-2"})");
     REQUIRE(type_traits<std::vector<std::int32_t>>::to_literal({}) == "{}");
-    REQUIRE(type_traits<std::vector<std::string>>::to_literal({"a\"b", "c\\d", "", "NULL"}) ==
-            R"({"a\"b","c\\d","","NULL"})");
+    //  MSVC does not take a raw string with \" in the arguments of a macro
+    const std::string_view texts = R"({"a\"b","c\\d","","NULL"})";
+    REQUIRE(type_traits<std::vector<std::string>>::to_literal({"a\"b", "c\\d", "", "NULL"}) == texts);
     REQUIRE(type_traits<std::vector<std::optional<std::string>>>::to_literal({std::nullopt, "x"}) == R"({NULL,"x"})");
     REQUIRE(type_traits<std::vector<bool>>::to_literal({true, false}) == R"({"t","f"})");
     REQUIRE(type_traits<std::vector<double>>::to_literal({std::numeric_limits<double>::quiet_NaN(),
@@ -410,8 +411,8 @@ TEST_CASE("type_traits: text form of an array for constants of the schema") {
             R"({"NaN","Infinity","-Infinity"})");
     REQUIRE(type_traits<std::vector<psql_orm::uuid>>::to_literal({psql_orm::uuid()}) ==
             R"({"00000000-0000-0000-0000-000000000000"})");
-    REQUIRE(type_traits<std::vector<psql_orm::jsonb<>>>::to_literal({psql_orm::jsonb<>(R"({"a": 1})")}) ==
-            R"({"{\"a\": 1}"})");
+    const std::string_view documents = R"({"{\"a\": 1}"})";
+    REQUIRE(type_traits<std::vector<psql_orm::jsonb<>>>::to_literal({psql_orm::jsonb<>(R"({"a": 1})")}) == documents);
     REQUIRE(has_to_literal<std::vector<std::int64_t>>::value);
     REQUIRE(has_to_literal<std::vector<std::vector<std::byte>>>::value);
 }

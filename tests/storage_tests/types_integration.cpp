@@ -452,12 +452,15 @@ TEST_CASE("json, jsonb and arrays survive the round trip through a real server",
     REQUIRE_FALSE(empty.maybe.has_value());
 
     //  the server has the values, not text: what it prints of them
+    //  MSVC does not take a raw string with \" in the arguments of a macro
+    const std::string printed =
+        R"({"b": 1, "a": [1,2], "b": 2} | {"a": [1, 2], "b": 2} | null | {1,2,3} | {"a\"b",NULL,"c d",""} | )"
+        R"({t,f} | {0.1,-1e+300,Infinity} | {12.50,NaN} | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11} | )"
+        R"({[],"{\"x\": \"y\"}"} | {"\\x00ff","\\x"} | {} | 0)";
     REQUIRE(execTestSql(connectionString,
                         "SELECT concat_ws(' | ', raw, parsed, extra, ints, texts, flags, reals, amounts, ids, "
                         "documents, blobs, maybe, cardinality(maybe)) FROM psql_orm_documents WHERE id = 1") ==
-            R"({"b": 1, "a": [1,2], "b": 2} | {"a": [1, 2], "b": 2} | null | {1,2,3} | {"a\"b",NULL,"c d",""} | )"
-            R"({t,f} | {0.1,-1e+300,Infinity} | {12.50,NaN} | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11} | )"
-            R"({[],"{\"x\": \"y\"}"} | {"\\x00ff","\\x"} | {} | 0)");
+            printed);
     REQUIRE(execTestSql(connectionString,
                         "SELECT concat_ws(' | ', parsed, ints, texts, maybe IS NULL) FROM psql_orm_documents "
                         "WHERE id = 2") == "{} | {} | {} | t");
