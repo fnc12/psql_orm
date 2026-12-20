@@ -103,17 +103,18 @@ namespace psql_orm {
         }
 
         /**
-         *  The date; of `infinity` and `-infinity` the infinite date of the same sign.
+         *  The year, month and day of a finite timestamp, as of date; of an infinite one they are not meaningful.
          */
-        date day() const noexcept {
-            if (this->is_infinity()) {
-                return date::infinity();
-            }
-            if (this->is_minus_infinity()) {
-                return date::minus_infinity();
-            }
-            return date::from_days_since_2000(
-                std::int32_t(internal::floor_divide(this->value, internal::microseconds_per_day)));
+        int year() const noexcept {
+            return this->date_part().year();
+        }
+
+        unsigned month() const noexcept {
+            return this->date_part().month();
+        }
+
+        unsigned day() const noexcept {
+            return this->date_part().day();
         }
 
         /**
@@ -162,6 +163,11 @@ namespace psql_orm {
         }
 
     private:
+        date date_part() const noexcept {
+            return date::from_days_since_2000(
+                std::int32_t(internal::floor_divide(this->value, internal::microseconds_per_day)));
+        }
+
         std::int64_t value = internal::unix_epoch_microseconds;
     };
 }

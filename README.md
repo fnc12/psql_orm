@@ -155,7 +155,7 @@ storage.get_all<Event>(where(c(&Event::moment) > moment && c(&Event::day) < psql
   `time(std::chrono::microseconds)`, another value is `orm_error_code::invalid_time`. Under `using namespace psql_orm`
   write `psql_orm::time`, the name of `::time` of `<ctime>` clashes with it.
 - `timestamp(date, time)` within 4714-11-24 BC to 294276-12-31, otherwise `orm_error_code::invalid_timestamp`;
-  `day()` and `time_of_day()` give the parts, `timestamp::infinity()` and `timestamp::minus_infinity()` the infinite
+  `year()`, `month()`, `day()` and `time_of_day()` give the parts, `timestamp::infinity()` and `timestamp::minus_infinity()` the infinite
   values. The default value is 1970-01-01 00:00:00.
 - `timestamptz` is `std::chrono::time_point<std::chrono::system_clock, std::chrono::microseconds>`, the same type as
   `std::chrono::sys_time<std::chrono::microseconds>` of C++20; its `max()` and `min()` are `infinity` and

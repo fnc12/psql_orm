@@ -260,10 +260,10 @@ TEST_CASE("timestamp: microseconds since 2000-01-01 and the text the server prin
         REQUIRE(timestamp::from_microseconds_since_2000(value.microseconds) == value.value);
     }
     const timestamp moment(date(-43, 3, 15), psql_orm::time(12, 0, 0, 1));
-    REQUIRE(moment.day() == date(-43, 3, 15));
+    REQUIRE(moment.year() == -43);
+    REQUIRE(moment.month() == 3);
+    REQUIRE(moment.day() == 15);
     REQUIRE(moment.time_of_day() == psql_orm::time(12, 0, 0, 1));
-    REQUIRE(timestamp::infinity().day() == date::infinity());
-    REQUIRE(timestamp::minus_infinity().day() == date::minus_infinity());
     REQUIRE(timestamp::infinity().time_of_day() == psql_orm::time());
     REQUIRE(timestamp::infinity().is_infinity());
     REQUIRE(timestamp::minus_infinity().is_minus_infinity());
