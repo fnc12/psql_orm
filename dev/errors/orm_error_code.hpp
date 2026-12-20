@@ -25,6 +25,8 @@ namespace psql_orm {
         statement_of_another_storage,
         invalid_numeric,
         invalid_uuid,
+        connection_busy,
+        trying_to_dereference_null_iterator,
         invalid_date,
         invalid_time,
         invalid_timestamp,
@@ -67,6 +69,10 @@ namespace psql_orm {
                         return "Text is not a numeric value";
                     case orm_error_code::invalid_uuid:
                         return "Text is not a uuid";
+                    case orm_error_code::connection_busy:
+                        return "Connection is busy with an iteration: finish it before the next query";
+                    case orm_error_code::trying_to_dereference_null_iterator:
+                        return "Trying to dereference null iterator";
                     case orm_error_code::invalid_date:
                         return "Not a date PostgreSQL keeps";
                     case orm_error_code::invalid_time:

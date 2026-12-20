@@ -28,6 +28,10 @@ TEST_CASE("orm_error_code") {
             "Prepared statement belongs to the connection of another storage");
     REQUIRE(std::error_code(orm_error_code::invalid_numeric).message() == "Text is not a numeric value");
     REQUIRE(std::error_code(orm_error_code::invalid_uuid).message() == "Text is not a uuid");
+    REQUIRE(std::error_code(orm_error_code::connection_busy).message() ==
+            "Connection is busy with an iteration: finish it before the next query");
+    REQUIRE(std::error_code(orm_error_code::trying_to_dereference_null_iterator).message() ==
+            "Trying to dereference null iterator");
     REQUIRE(std::error_code(orm_error_code::invalid_date).message() == "Not a date PostgreSQL keeps");
     REQUIRE(std::error_code(orm_error_code::invalid_time).message() == "Not a time of day");
     REQUIRE(std::error_code(orm_error_code::invalid_timestamp).message() == "Not a timestamp PostgreSQL keeps");

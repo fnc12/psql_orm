@@ -49,6 +49,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::storage_t::remove` | `storage_t::remove` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::remove_all` | `storage_t::remove_all` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::select` | `storage_t::select` | `dev/execution/storage.h` |  |  |
+| `internal::storage_t::iterate` | `storage_t::iterate` | `dev/execution/storage.h` |  | `iterate<O>(conditions...)`: the conditions of `get_all`, rows streamed instead of held in memory (D14); the form over `select(...)` of sqlite_orm is not in psql_orm |
 | `internal::storage_t::count` | `storage_t::count` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::sum` | `storage_t::sum` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::avg` | `storage_t::avg` | `dev/execution/storage.h` |  |  |
@@ -60,6 +61,10 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::storage_t::sync_schema_simulate` | `storage_t::sync_schema_simulate` | `dev/execution/storage.h` |  |  |
 | `internal::storage_t::drop_table` |  |  | new, 2026-12-19, the owner on #990: typed drop_table<O>() and table_exists<O>() over the string versions | `drop_table<O>()`; the string version comes from storage_base by `using` |
 | `internal::storage_t::table_exists` |  |  | new, 2026-12-19, the owner on #990: typed drop_table<O>() and table_exists<O>() over the string versions | `table_exists<O>()`; the string version comes from storage_base by `using` |
+| `internal::mapped_view` | `internal::mapped_view` | `dev/result_set/mapped_view.h` |  | what `iterate<O>()` returns |
+| `internal::mapped_view::begin` | `mapped_view::begin` | `dev/result_set/mapped_view.h` |  | sends the query |
+| `internal::mapped_view::end` | `mapped_view::end` | `dev/result_set/mapped_view.h` |  |  |
+| `internal::mapped_iterator` | `internal::mapped_iterator` | `dev/result_set/mapped_iterator.h` |  |  |
 | `internal::storage_base` | `internal::storage_base` | `dev/execution/storage_base.h` |  |  |
 | `internal::storage_base::drop_table` | `storage_base::drop_table` | `dev/execution/storage_base.h` |  | `drop_table(const std::string&)` |
 | `internal::storage_base::drop_table_if_exists` | `storage_base::drop_table_if_exists` | `dev/execution/storage_base.h` |  | `drop_table_if_exists(const std::string&)` |
@@ -111,7 +116,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `pg_error_fields` |  |  | pending, 2026-12-19, the fields of PQresultErrorField that construct pg_error; not named in the plan |  |
 | `sqlstate` |  |  | new, 2026-12-17, docs/api-plan.md D10 (the plan of #838, fnc12/psql_orm#1) | `error.code() == psql_orm::sqlstate::unique_violation` |
 | `get_sqlstate_category` |  |  | pending, 2026-12-19, the std::error_category of sqlstate (D10 asks for the category, not this name; the counterpart of get_orm_error_category) |  |
-| `orm_error_code` | `orm_error_code` | `dev/error_code.h` |  | PostgreSQL codes added (D10) |
+| `orm_error_code` | `orm_error_code` | `dev/error_code.h` |  | PostgreSQL codes added (D10); `connection_busy` during an iteration (D14) |
 | `get_orm_error_category` | `get_orm_error_category` | `dev/error_code.h` |  |  |
 | `make_error_code` | `make_error_code` | `dev/error_code.h` |  | for orm_error_code and sqlstate |
 
@@ -259,6 +264,8 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 
 - `internal::storage_t`
 - `internal::storage_base`
+- `internal::mapped_view`
+- `internal::mapped_iterator`
 - `internal::condition_methods`
 - `internal::order_by_t`
 - `internal::group_by_t`

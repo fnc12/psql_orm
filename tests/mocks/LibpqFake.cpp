@@ -20,6 +20,7 @@ int LibpqFake::serverVersion = 190001;
 int LibpqFake::backendPID = 4242;
 PGTransactionStatusType LibpqFake::transactionStatus = PQTRANS_IDLE;
 std::deque<LibpqFake::Reply> LibpqFake::replies;
+int LibpqFake::sendQueryResult = 1;
 int LibpqFake::liveResults = 0;
 LibpqFake::Reply LibpqFake::currentReply;
 
@@ -34,6 +35,10 @@ libpq_api LibpqFake::make() {
     result.PQprepare = LibpqFake::PQprepare;
     result.PQexecPrepared = LibpqFake::PQexecPrepared;
     result.PQclosePrepared = LibpqFake::PQclosePrepared;
+    result.PQsendQueryParams = LibpqFake::PQsendQueryParams;
+    result.PQsetSingleRowMode = LibpqFake::PQsetSingleRowMode;
+    result.PQsetChunkedRowsMode = LibpqFake::PQsetChunkedRowsMode;
+    result.PQgetResult = LibpqFake::PQgetResult;
     result.PQresultStatus = LibpqFake::PQresultStatus;
     result.PQresultErrorField = LibpqFake::PQresultErrorField;
     result.PQclear = LibpqFake::PQclear;
@@ -58,6 +63,12 @@ libpq_api LibpqFake::makeWithoutClosePrepared() {
     return result;
 }
 
+libpq_api LibpqFake::makeWithoutChunkedRows() {
+    libpq_api result = make();
+    result.PQsetChunkedRowsMode = nullptr;
+    return result;
+}
+
 void LibpqFake::reset() {
     connectStatus = CONNECTION_OK;
     resetStatus = CONNECTION_OK;
@@ -68,6 +79,7 @@ void LibpqFake::reset() {
     backendPID = 4242;
     transactionStatus = PQTRANS_IDLE;
     replies.clear();
+    sendQueryResult = 1;
     liveResults = 0;
     currentReply = Reply{};
     LibpqProxy::calls.clear();
@@ -193,6 +205,49 @@ PGresult* LibpqFake::PQexecPrepared(PGconn *conn,
 
 PGresult* LibpqFake::PQclosePrepared(PGconn *conn, const char *stmtName) {
     LibpqProxy::calls.push_back(LibpqProxy::PQclosePreparedCall{conn, stmtName});
+    return takeReply();
+}
+
+int LibpqFake::PQsendQueryParams(PGconn *conn,
+                                 const char *command,
+                                 int nParams,
+                                 const Oid *paramTypes,
+                                 const char *const *paramValues,
+                                 const int *paramLengths,
+                                 const int *paramFormats,
+                                 int resultFormat) {
+    LibpqProxy::PQsendQueryParamsCall call;
+    call.conn = conn;
+    call.command = command;
+    for (int index = 0; index < nParams; ++index) {
+        call.paramTypes.push_back(paramTypes[index]);
+        call.paramFormats.push_back(paramFormats[index]);
+        if (paramValues[index]) {
+            call.paramValues.emplace_back(std::string(paramValues[index], std::size_t(paramLengths[index])));
+        } else {
+            call.paramValues.emplace_back(std::nullopt);
+        }
+    }
+    call.resultFormat = resultFormat;
+    LibpqProxy::calls.push_back(std::move(call));
+    return sendQueryResult;
+}
+
+int LibpqFake::PQsetSingleRowMode(PGconn *conn) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQsetSingleRowModeCall{conn});
+    return 1;
+}
+
+int LibpqFake::PQsetChunkedRowsMode(PGconn *conn, int chunkSize) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQsetChunkedRowsModeCall{conn, chunkSize});
+    return 1;
+}
+
+PGresult* LibpqFake::PQgetResult(PGconn *conn) {
+    LibpqProxy::calls.push_back(LibpqProxy::PQgetResultCall{conn});
+    if (replies.empty()) {
+        return nullptr;
+    }
     return takeReply();
 }
 

@@ -517,6 +517,33 @@ OFFSET, whatever the order of the arguments); for `get` and `remove` they are th
   new text under the same name.
 - Prepared statements are not transactional: one prepared in a transaction that is rolled back stays prepared.
 
+## Iteration
+
+```cpp
+for (const User &user : storage.iterate<User>(where(c(&User::visits) > 10), order_by(&User::id))) {
+    // one row at a time: the result is never held in memory as a whole
+}
+```
+
+`iterate<O>` takes the conditions of `get_all` and reads the rows as the server sends them: in chunks of 256 rows
+with libpq 17 or newer (`PQsetChunkedRowsMode`), one row per result otherwise (`PQsetSingleRowMode`). No server-side
+cursor (`DECLARE ... CURSOR`) is used, so it works outside a transaction too. The query is sent by `begin()`, and
+every `begin()` sends it again.
+
+- While the rows are read, the connection is busy. Any other query on the same storage, one inside the loop
+  included, throws `std::system_error` with `orm_error_code::connection_busy`; so do `reset()` and a second
+  iteration. Read what the loop needs into memory first, or use a second storage.
+- `commit()` and `rollback()` of a transaction guard throw `connection_busy` inside the loop too, and send nothing:
+  the guard is still active, end it after the loop. A guard destroyed during the loop (`storage.transaction(f)` with
+  an iterator kept after `f`) leaves its rollback to the iteration, which sends it once the rows are over.
+- Leaving the loop early (`break`, an exception) reads and drops the rows left, so the connection is ready for the
+  next query. The query is not cancelled: a cancel would abort the transaction it runs in.
+- An error of the server in the middle of the rows (`division by zero` at row 500) throws `pg_error` from `++` of the
+  iterator, after the rows before it were given to the loop: all of them in single-row mode, those of the whole
+  chunks before it in chunked rows mode (rows 1 to 256), since libpq drops the rows of the chunk the error cut.
+- The view and its iterators refer to the storage and must not outlive it; dereferencing the end iterator throws
+  `std::system_error` with `orm_error_code::trying_to_dereference_null_iterator`.
+
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
