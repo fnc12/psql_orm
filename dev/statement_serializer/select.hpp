@@ -17,11 +17,16 @@
 #include "../expressions/functions.hpp"
 #include "../expressions/aggregates.hpp"
 #include "../expressions/cast.hpp"
+#include "../prepared/statements.hpp"
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
+#include "../statements/compound.hpp"
+#include "../statements/cte.hpp"
+#include "../expressions/alias.hpp"
 #include "conditions.hpp"
 #include "query_expression.hpp"
 #include "quote_identifier.hpp"
+#include "window.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -191,6 +196,78 @@ namespace psql_orm {
             }
         };
 
+        template<class A, class E>
+        struct column_tables<as_t<A, E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const as_t<A, E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class M, class F>
+        struct column_tables<cte_column_t<M, F>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const cte_column_t<M, F> &, std::vector<std::string> &names) {
+                add_name(names, find_table_by_object<M>(tables).name);
+            }
+        };
+
+        template<class E>
+        struct column_tables<distinct_t<E>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_t<E> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.expression, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<distinct_on_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const distinct_on_t<Es...> &clause,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, clause.expressions, names);
+            }
+        };
+
+        template<class Function, class ...Args>
+        struct column_tables<window_function_t<Function, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_function_t<Function, Args...> &call,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, call.arguments, names);
+            }
+        };
+
+        template<class ...Es>
+        struct column_tables<partition_by_t<Es...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const partition_by_t<Es...> &partition,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, partition.expressions, names);
+            }
+        };
+
+        /**
+         *  The tables of the function and of PARTITION BY and ORDER BY of its window.
+         */
+        template<class F, class ...Args>
+        struct column_tables<over_t<F, Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const over_t<F, Args...> &node, std::vector<std::string> &names) {
+                collect_column_tables(tables, node.function, names);
+                collect_column_tables_of_all(tables, node.arguments, names);
+            }
+        };
+
+        template<class ...Args>
+        struct column_tables<window_defn_t<Args...>> {
+            template<class Tables>
+            static void collect(const Tables &tables, const window_defn_t<Args...> &window,
+                                std::vector<std::string> &names) {
+                collect_column_tables_of_all(tables, window.arguments, names);
+            }
+        };
+
         template<class E>
         struct column_tables<on_t<E>> {
             template<class Tables>
@@ -213,7 +290,7 @@ namespace psql_orm {
 
         /**
          *  The SQL of a select and a name for each selected expression, for the messages of errors: the column
-         *  name for a column, the SQL of the expression for anything else.
+         *  name for a column, the alias of as<A>(...), the SQL of the expression for anything else.
          */
         struct select_statement {
             std::string sql;
@@ -223,24 +300,40 @@ namespace psql_orm {
         template<class Tables, class E>
         void serialize_selected_expression(const Tables &tables, const E &expression, parameters &values,
                                            std::string &sql, std::vector<std::string> &names) {
-            const std::string expressionSql = serialize_query_expression(tables, expression, values, false);
-            if (!names.empty()) {
-                sql += ", ";
-            }
-            sql += expressionSql;
-            if constexpr (is_column_pointer<E>::value) {
-                with_table_column(tables, expression.member_pointer, [&names](auto &, auto &column) {
-                    names.push_back(column.name);
-                });
+            if constexpr (is_as<E>::value) {
+                const std::string alias = E::alias_type::get();
+                if (!names.empty()) {
+                    sql += ", ";
+                }
+                sql += serialize_query_expression(tables, expression.expression, values, false) + " AS " +
+                       quote_identifier(alias);
+                names.push_back(alias);
             } else {
-                names.push_back(expressionSql);
+                const std::string expressionSql = serialize_query_expression(tables, expression, values, false);
+                if (!names.empty()) {
+                    sql += ", ";
+                }
+                sql += expressionSql;
+                if constexpr (is_column_pointer<E>::value) {
+                    with_table_column(tables, expression.member_pointer, [&names](auto &, auto &column) {
+                        names.push_back(column.name);
+                    });
+                } else if constexpr (is_cte_column<E>::value) {
+                    names.push_back(
+                        find_table_by_object<typename E::moniker_type>(tables).column_name(expression.field));
+                } else {
+                    names.push_back(expressionSql);
+                }
             }
         }
 
         template<class Tables, class S>
         void serialize_selected(const Tables &tables, const S &selected, parameters &values, std::string &sql,
                                 std::vector<std::string> &names) {
-            if constexpr (is_columns<S>::value) {
+            if constexpr (is_distinct<S>::value) {
+                sql += "DISTINCT ";
+                serialize_selected(tables, selected.expression, values, sql, names);
+            } else if constexpr (is_columns<S>::value) {
                 iterate_tuple(selected.expressions, [&tables, &values, &sql, &names](auto &expression) {
                     serialize_selected_expression(tables, expression, values, sql, names);
                 });
@@ -297,13 +390,14 @@ namespace psql_orm {
         struct tuple_select_check<std::tuple<Args...>> : select_check<std::decay_t<Args>...> {};
 
         /**
-         *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
-         *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
-         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
-         *  in the select, its joins (ON), where, group_by and order_by that are not joined; none, no FROM, and a
-         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent. Several
-         *  tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds tighter than a comma,
-         *  so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
+         *  `SELECT [DISTINCT ON (...)] ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... WINDOW ... ORDER BY ...
+         *  LIMIT $n OFFSET $m FOR UPDATE ...` of the selected expressions and the clauses, in this order whatever the
+         *  order of the arguments, so that the numbers of the parameters follow the text. Without from<T>() the tables
+         *  of FROM are those of the columns in the select, its joins (ON), where, group_by and order_by that are not
+         *  joined; none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before
+         *  anything is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN
+         *  binds tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is
+         *  left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -312,16 +406,35 @@ namespace psql_orm {
             using conditions = tuple_conditions_check<Clauses>;
             static_assert(check::all_clauses,
                           "a clause of select is expected: from<T>(), a join, where(...), group_by(...), "
-                          "order_by(...), multi_order_by(...), limit(...) or offset(...)");
+                          "order_by(...), multi_order_by(...), limit(...), offset(...), distinct_on(...), "
+                          "window(...) or a row lock, for_update()");
             static_assert(check::froms <= 1, "one from<...>(): it takes several tables");
             static_assert(check::group_bys <= 1, "one group_by(...): it takes several expressions");
             static_assert(conditions::wheres <= 1, "one where(...): join the conditions with && or ||");
             static_assert(conditions::orders <= 1, "one order_by(...): several terms go into multi_order_by(...)");
             static_assert(conditions::limits <= 1, "one limit(...)");
             static_assert(conditions::offsets <= 1, "one offset(...): alone or in limit(count, offset(n)), not both");
+            static_assert(check::distinct_ons <= 1, "one distinct_on(...): it takes several expressions");
+            static_assert(check::distinct_ons == 0 || !is_distinct<S>::value,
+                          "distinct(...) or distinct_on(...), not both");
 
             select_statement statement;
             statement.sql = "SELECT ";
+            iterate_tuple(clauses, [&tables, &values, &statement](auto &clause) {
+                using C = std::decay_t<decltype(clause)>;
+                if constexpr (is_distinct_on<C>::value) {
+                    statement.sql += "DISTINCT ON (";
+                    bool first = true;
+                    iterate_tuple(clause.expressions, [&tables, &values, &statement, &first](auto &expression) {
+                        if (!first) {
+                            statement.sql += ", ";
+                        }
+                        first = false;
+                        statement.sql += serialize_query_expression(tables, expression, values, false);
+                    });
+                    statement.sql += ") ";
+                }
+            });
             serialize_selected(tables, selected, values, statement.sql, statement.names);
 
             std::vector<std::string> fromNames;
@@ -394,8 +507,88 @@ namespace psql_orm {
                     }
                 }
             });
+            statement.sql += serialize_windows(tables, clauses, values);
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
+            statement.sql += serialize_locks(tables, clauses);
             return statement;
         }
+
+        /**
+         *  Whether a query in a compound select needs parentheses: a compound, and a select with ORDER BY, LIMIT or
+         *  OFFSET, which would otherwise apply to the whole compound or not parse.
+         */
+        template<class Q>
+        struct is_parenthesized_in_compound : is_compound<Q> {};
+
+        template<class S, class ...Args>
+        struct is_parenthesized_in_compound<select_t<S, Args...>> {
+            using check = tuple_conditions_check<std::tuple<Args...>>;
+            static constexpr bool value = check::orders > 0 || check::limits > 0 || check::offsets > 0;
+        };
+
+        template<class Tables, class Q>
+        select_statement serialize_query(const Tables &tables, const Q &query, parameters &values);
+
+        /**
+         *  `query UNION query ...`, the names those of the first query.
+         */
+        template<class Tables, class ...Qs>
+        select_statement serialize_compound(const Tables &tables, const compound_t<Qs...> &compound,
+                                            parameters &values) {
+            select_statement statement;
+            bool first = true;
+            iterate_tuple(compound.queries, [&tables, &compound, &values, &statement, &first](auto &query) {
+                using Q = std::decay_t<decltype(query)>;
+                select_statement serialized = serialize_query(tables, query, values);
+                if (first) {
+                    statement.names = std::move(serialized.names);
+                } else {
+                    statement.sql += " " + std::string(compound.keyword) + " ";
+                }
+                first = false;
+                if constexpr (is_parenthesized_in_compound<Q>::value) {
+                    statement.sql += "(" + serialized.sql + ")";
+                } else {
+                    statement.sql += serialized.sql;
+                }
+            });
+            return statement;
+        }
+
+        /**
+         *  The SQL of a select or a compound select and the names of its selected expressions.
+         */
+        template<class Tables, class Q>
+        select_statement serialize_query(const Tables &tables, const Q &query, parameters &values) {
+            if constexpr (is_compound<Q>::value) {
+                return serialize_compound(tables, query, values);
+            } else {
+                return serialize_select(tables, query.selected, query.clauses, values);
+            }
+        }
+
+        template<class Tables, class Q>
+        std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values) {
+            return serialize_query(tables, query, values).sql;
+        }
+
+        /**
+         *  `(SELECT ...)`, a subquery as a value.
+         */
+        template<class Tables, class S, class ...Args>
+        struct query_expression_serializer<Tables, select_t<S, Args...>> {
+            static std::string serialize(const Tables &tables, const select_t<S, Args...> &query, parameters &values,
+                                         bool) {
+                return "(" + serialize_subquery(tables, query, values) + ")";
+            }
+        };
+
+        template<class Tables, class ...Qs>
+        struct query_expression_serializer<Tables, compound_t<Qs...>> {
+            static std::string serialize(const Tables &tables, const compound_t<Qs...> &query, parameters &values,
+                                         bool) {
+                return "(" + serialize_subquery(tables, query, values) + ")";
+            }
+        };
     }
 }

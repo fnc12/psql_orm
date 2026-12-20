@@ -106,6 +106,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
         };
 
         struct condition_traits_base {
@@ -114,6 +115,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
         };
 
         template<class E>
@@ -159,6 +161,7 @@ namespace psql_orm {
             static constexpr int orders = 0;
             static constexpr int limits = 0;
             static constexpr int offsets = 0;
+            static constexpr int locks = 0;
             static constexpr bool where_only = true;
         };
 
@@ -172,7 +175,9 @@ namespace psql_orm {
             static constexpr int orders = traits::orders + rest::orders;
             static constexpr int limits = traits::limits + rest::limits;
             static constexpr int offsets = traits::offsets + rest::offsets;
-            static constexpr bool where_only = all_conditions && orders == 0 && limits == 0 && offsets == 0;
+            static constexpr int locks = traits::locks + rest::locks;
+            static constexpr bool where_only =
+                all_conditions && orders == 0 && limits == 0 && offsets == 0 && locks == 0;
         };
     }
 

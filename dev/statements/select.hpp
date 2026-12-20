@@ -7,6 +7,7 @@
 #include <utility>  //  std::move, std::declval
 
 #include "../expressions/expression.hpp"
+#include "../expressions/window.hpp"
 #include "conditions.hpp"
 
 namespace psql_orm {
@@ -29,11 +30,45 @@ namespace psql_orm {
         struct is_columns<columns_t<Es...>> : std::true_type {};
 
         /**
-         *  What select takes as its first argument: columns(...) as it is, anything else as an operand.
+         *  `DISTINCT expression`: the selected expressions of `SELECT DISTINCT`, or the argument of an aggregate,
+         *  `count(DISTINCT ...)`.
+         */
+        template<class E>
+        struct distinct_t {
+            using expression_type = E;
+
+            E expression;
+        };
+
+        template<class T>
+        struct is_distinct : std::false_type {};
+
+        template<class E>
+        struct is_distinct<distinct_t<E>> : std::true_type {};
+
+        /**
+         *  The selected expressions without DISTINCT.
+         */
+        template<class S>
+        struct undistinct {
+            using type = S;
+        };
+
+        template<class S>
+        struct undistinct<distinct_t<S>> {
+            using type = S;
+        };
+
+        template<class S>
+        using undistinct_t = typename undistinct<S>::type;
+
+        /**
+         *  What select takes as its first argument: columns(...) and distinct(...) as they are, anything else as an
+         *  operand.
          */
         template<class S>
         auto make_selected(S selected) {
-            if constexpr (is_columns<S>::value) {
+            if constexpr (is_columns<S>::value || is_distinct<S>::value) {
                 return selected;
             } else {
                 return make_operand(std::move(selected));
@@ -170,6 +205,37 @@ namespace psql_orm {
             static constexpr int group_bys = 1;
         };
 
+        /**
+         *  `DISTINCT ON (a, b)` of a select: the first row of each group of rows equal in these expressions, the
+         *  first as order_by sorts them.
+         */
+        template<class ...Es>
+        struct distinct_on_t {
+            using expressions_type = std::tuple<Es...>;
+
+            expressions_type expressions;
+        };
+
+        template<class ...Es>
+        struct select_clause_traits<distinct_on_t<Es...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
+        template<class T>
+        struct is_distinct_on : std::false_type {};
+
+        template<class ...Es>
+        struct is_distinct_on<distinct_on_t<Es...>> : std::true_type {};
+
+        template<class ...Args>
+        struct select_clause_traits<window_defn_t<Args...>> {
+            static constexpr bool is_clause = true;
+            static constexpr int froms = 0;
+            static constexpr int group_bys = 0;
+        };
+
         template<class T>
         struct is_join : std::false_type {};
 
@@ -186,6 +252,7 @@ namespace psql_orm {
             static constexpr int froms = 0;
             static constexpr int group_bys = 0;
             static constexpr int joins = 0;
+            static constexpr int distinct_ons = 0;
         };
 
         template<class A, class ...Args>
@@ -198,6 +265,7 @@ namespace psql_orm {
             static constexpr int froms = traits::froms + rest::froms;
             static constexpr int group_bys = traits::group_bys + rest::group_bys;
             static constexpr int joins = (is_join<A>::value ? 1 : 0) + rest::joins;
+            static constexpr int distinct_ons = (is_distinct_on<A>::value ? 1 : 0) + rest::distinct_ons;
         };
     }
 
@@ -207,6 +275,27 @@ namespace psql_orm {
     template<class ...Es>
     internal::columns_t<internal::operand_t<Es>...> columns(Es ...expressions) {
         return {{internal::make_operand(std::move(expressions))...}};
+    }
+
+    /**
+     *  `SELECT DISTINCT`: `select(distinct(&User::name))`, `select(distinct(columns(&User::name,
+     *  &User::departmentId)))`, the rows without repeats; `count(distinct(&User::name))`, `count(DISTINCT ...)`.
+     */
+    template<class E>
+    internal::distinct_t<internal::selected_t<E>> distinct(E expression) {
+        return {internal::make_selected(std::move(expression))};
+    }
+
+    /**
+     *  `SELECT DISTINCT ON (a, b)`: a clause of select, the first row of each group of rows equal in the
+     *  expressions, which order_by begins with: `select(columns(&User::departmentId, &User::name),
+     *  distinct_on(&User::departmentId), multi_order_by(order_by(&User::departmentId),
+     *  order_by(&User::visits).desc()))`, the most active user of each department.
+     */
+    template<class E, class ...Es>
+    internal::distinct_on_t<internal::operand_t<E>, internal::operand_t<Es>...> distinct_on(E expression,
+                                                                                          Es ...expressions) {
+        return {{internal::make_operand(std::move(expression)), internal::make_operand(std::move(expressions))...}};
     }
 
     /**

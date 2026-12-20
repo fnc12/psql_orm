@@ -1,7 +1,8 @@
 #pragma once
 
 #include <string>  //  std::string
-#include <type_traits>  //  std::is_same, std::decay_t
+#include <tuple>  //  std::get
+#include <type_traits>  //  std::is_same, std::decay_t, std::false_type
 
 #include "../column_traits.hpp"
 #include "../table_traits.hpp"
@@ -13,9 +14,11 @@
 #include "../expressions/assign.hpp"
 #include "../expressions/aggregates.hpp"
 #include "../expressions/cast.hpp"
+#include "../expressions/exists.hpp"
 #include "../types/nullable.hpp"
 #include "../types/type_traits.hpp"
 #include "../statements/on_conflict.hpp"
+#include "../statements/select.hpp"
 #include "quote_identifier.hpp"
 
 namespace psql_orm {
@@ -32,6 +35,22 @@ namespace psql_orm {
 
         template<class Tables, class E>
         struct query_expression_serializer;
+
+        /**
+         *  The SQL of a subquery without parentheses, its values numbered after those before it; defined with
+         *  serialize_select.
+         */
+        template<class Tables, class Q>
+        std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values);
+
+        /**
+         *  The values of IN are one subquery: `IN (SELECT ...)`, not a list of one value.
+         */
+        template<class ...Vs>
+        struct is_subquery_list : std::false_type {};
+
+        template<class Q>
+        struct is_subquery_list<Q> : is_subquery<Q> {};
 
         template<class Tables, class M>
         struct query_expression_serializer<Tables, column_pointer_t<M>> {
@@ -104,14 +123,18 @@ namespace psql_orm {
                                          bool nested) {
                 std::string result = serialize_query_expression(tables, node.operand, values, true) +
                                      (node.negated ? " NOT IN (" : " IN (");
-                bool first = true;
-                iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
-                    if (!first) {
-                        result += ", ";
-                    }
-                    first = false;
-                    result += serialize_query_expression(tables, value, values, false);
-                });
+                if constexpr (is_subquery_list<Vs...>::value) {
+                    result += serialize_subquery(tables, std::get<0>(node.values), values);
+                } else {
+                    bool first = true;
+                    iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
+                        if (!first) {
+                            result += ", ";
+                        }
+                        first = false;
+                        result += serialize_query_expression(tables, value, values, false);
+                    });
+                }
                 result += ")";
                 return nested ? "(" + result + ")" : result;
             }
@@ -196,6 +219,20 @@ namespace psql_orm {
                 using value_type = typename nullable_traits<T>::value_type;
                 return "CAST(" + serialize_query_expression(tables, node.expression, values, false) + " AS " +
                        std::string(type_traits<value_type>::sql_type_name) + ")";
+            }
+        };
+
+        template<class Tables, class E>
+        struct query_expression_serializer<Tables, distinct_t<E>> {
+            static std::string serialize(const Tables &tables, const distinct_t<E> &node, parameters &values, bool) {
+                return "DISTINCT " + serialize_query_expression(tables, node.expression, values, false);
+            }
+        };
+
+        template<class Tables, class Q>
+        struct query_expression_serializer<Tables, exists_t<Q>> {
+            static std::string serialize(const Tables &tables, const exists_t<Q> &node, parameters &values, bool) {
+                return "EXISTS (" + serialize_subquery(tables, node.query, values) + ")";
             }
         };
 
