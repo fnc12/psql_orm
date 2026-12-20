@@ -43,6 +43,7 @@ if(PSQL_ORM_BUILD_TESTS)
         statement_serializer/quote_identifier_tests.cpp
         statement_serializer/select_tests.cpp
         statement_serializer/sql_literal_tests.cpp
+        statement_serializer/subquery_tests.cpp
         storage_tests/begin_commit.cpp
         storage_tests/composite_key.cpp
         storage_tests/conditions_integration.cpp

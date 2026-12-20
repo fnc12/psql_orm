@@ -238,6 +238,7 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `cross_join` | `cross_join` | `dev/ast/join.h` |  |  |
 | `on` | `on` | `dev/ast/join.h` |  |  |
 | `using_` | `using_` | `dev/ast/join.h` |  |  |
+| `exists` | `exists` | `dev/ast/exists.h` |  | `EXISTS (SELECT ...)`; `!exists(...)` is NOT EXISTS |
 | `on_conflict` | `on_conflict` | `dev/ast/crud/upsert_clause.h` |  |  |
 | `internal::on_conflict_t` | `internal::conflict_target` | `dev/ast/crud/upsert_clause.h` |  | other name of the class, the user does not write it |
 | `internal::on_conflict_t::do_nothing` | `conflict_target::do_nothing` | `dev/ast/crud/upsert_clause.h` |  |  |

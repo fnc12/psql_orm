@@ -12,6 +12,7 @@
 #include "expression.hpp"
 #include "aggregates.hpp"
 #include "cast.hpp"
+#include "exists.hpp"
 
 namespace psql_orm {
     namespace internal {
@@ -39,6 +40,11 @@ namespace psql_orm {
         template<class T, class E>
         struct expression_type<cast_t<T, E>> {
             using type = T;
+        };
+
+        template<class Q>
+        struct expression_type<exists_t<Q>> {
+            using type = bool;
         };
 
         template<class E>

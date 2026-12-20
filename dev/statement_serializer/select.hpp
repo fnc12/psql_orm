@@ -17,6 +17,7 @@
 #include "../expressions/functions.hpp"
 #include "../expressions/aggregates.hpp"
 #include "../expressions/cast.hpp"
+#include "../prepared/statements.hpp"
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
 #include "conditions.hpp"
@@ -299,11 +300,11 @@ namespace psql_orm {
         /**
          *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
          *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
-         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
-         *  in the select, its joins (ON), where, group_by and order_by that are not joined; none, no FROM, and a
-         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent. Several
-         *  tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds tighter than a comma,
-         *  so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
+         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
+         *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
+         *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
+         *  tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -397,5 +398,21 @@ namespace psql_orm {
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
             return statement;
         }
+
+        template<class Tables, class Q>
+        std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values) {
+            return serialize_select(tables, query.selected, query.clauses, values).sql;
+        }
+
+        /**
+         *  `(SELECT ...)`, a subquery as a value.
+         */
+        template<class Tables, class S, class ...Args>
+        struct query_expression_serializer<Tables, select_t<S, Args...>> {
+            static std::string serialize(const Tables &tables, const select_t<S, Args...> &query, parameters &values,
+                                         bool) {
+                return "(" + serialize_subquery(tables, query, values) + ")";
+            }
+        };
     }
 }

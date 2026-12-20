@@ -54,6 +54,19 @@ namespace psql_orm {
         template<class E, class Low, class High>
         struct between_t;
 
+        template<class S, class ...Args>
+        struct select_t;
+
+        /**
+         *  A query used inside another one: a value `(SELECT ...)`, the list of `IN (SELECT ...)`, the argument of
+         *  EXISTS.
+         */
+        template<class T>
+        struct is_subquery : std::false_type {};
+
+        template<class S, class ...Args>
+        struct is_subquery<select_t<S, Args...>> : std::true_type {};
+
         /**
          *  The type a constant of a list is kept as: a string as std::string, anything else as it is.
          */

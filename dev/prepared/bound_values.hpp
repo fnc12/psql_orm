@@ -8,6 +8,7 @@
 #include "../expressions/aggregates.hpp"
 #include "../expressions/assign.hpp"
 #include "../expressions/cast.hpp"
+#include "../expressions/exists.hpp"
 #include "../expressions/expression.hpp"
 #include "../expressions/functions.hpp"
 #include "../expressions/operators.hpp"
@@ -145,6 +146,13 @@ namespace psql_orm {
         struct bound_values<cast_t<T, E>> {
             static auto of(cast_t<T, E> &node) {
                 return bound_values_of(node.expression);
+            }
+        };
+
+        template<class Q>
+        struct bound_values<exists_t<Q>> {
+            static auto of(exists_t<Q> &node) {
+                return bound_values_of(node.query);
             }
         };
 

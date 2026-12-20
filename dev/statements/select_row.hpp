@@ -8,6 +8,7 @@
 #include "../column_traits.hpp"
 #include "../expressions/expression.hpp"
 #include "../expressions/expression_type.hpp"
+#include "../prepared/statements.hpp"
 #include "../types/nullable.hpp"
 #include "select.hpp"
 
@@ -94,5 +95,32 @@ namespace psql_orm {
         struct select_row<columns_t<Es...>, Joins> {
             using type = typename select_fields<columns_t<Es...>, Joins>::type;
         };
+
+        /**
+         *  The fields of a row of a query: those of its selected expressions.
+         */
+        template<class Q>
+        struct query_fields;
+
+        template<class S, class ...Args>
+        struct query_fields<select_t<S, Args...>> {
+            using type = typename select_fields<S, joins_of_t<Args...>>::type;
+        };
+
+        /**
+         *  A subquery as a value: its only selected expression, std::optional as it is NULL without rows.
+         */
+        template<class Q>
+        struct subquery_value_type {
+            using fields_type = typename query_fields<Q>::type;
+            static_assert(std::tuple_size<fields_type>::value == 1, "a subquery as a value selects one expression");
+            using field_type = std::tuple_element_t<0, fields_type>;
+            using type = std::conditional_t<nullable_traits<field_type>::is_nullable,
+                                            field_type,
+                                            std::optional<field_type>>;
+        };
+
+        template<class S, class ...Args>
+        struct expression_type<select_t<S, Args...>> : subquery_value_type<select_t<S, Args...>> {};
     }
 }

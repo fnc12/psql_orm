@@ -4084,6 +4084,19 @@ namespace psql_orm {
         template<class E, class Low, class High>
         struct between_t;
 
+        template<class S, class ...Args>
+        struct select_t;
+
+        /**
+         *  A query used inside another one: a value `(SELECT ...)`, the list of `IN (SELECT ...)`, the argument of
+         *  EXISTS.
+         */
+        template<class T>
+        struct is_subquery : std::false_type {};
+
+        template<class S, class ...Args>
+        struct is_subquery<select_t<S, Args...>> : std::true_type {};
+
         /**
          *  The type a constant of a list is kept as: a string as std::string, anything else as it is.
          */
@@ -5416,6 +5429,38 @@ namespace psql_orm {
     }
 }
 
+// #include "expressions/exists.hpp"
+
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  `EXISTS (SELECT ...)`: whether the subquery gives at least one row; `!exists(...)` is NOT EXISTS.
+         */
+        template<class Q>
+        struct exists_t : expression_tag {
+            using query_type = Q;
+
+            explicit exists_t(Q query) : query(std::move(query)) {}
+
+            Q query;
+        };
+    }
+
+    /**
+     *  `EXISTS (SELECT ...)`: `where(exists(select(&Order::id, from<Order>(), where(c(&Order::userId) ==
+     *  &User::id))))`, the users with an order.
+     */
+    template<class Q>
+    internal::exists_t<Q> exists(Q query) {
+        static_assert(internal::is_subquery<Q>::value, "exists(...) takes a query: exists(select(...))");
+        return internal::exists_t<Q>(std::move(query));
+    }
+}
+
 namespace psql_orm {
     namespace internal {
 
@@ -5442,6 +5487,11 @@ namespace psql_orm {
         template<class T, class E>
         struct expression_type<cast_t<T, E>> {
             using type = T;
+        };
+
+        template<class Q>
+        struct expression_type<exists_t<Q>> {
+            using type = bool;
         };
 
         template<class E>
@@ -5507,6 +5557,166 @@ namespace psql_orm {
         struct expression_type<aggregate_t<max_function, E, F>> {
             using type = std::optional<aggregated_type_t<E>>;
         };
+    }
+}
+
+// #include "prepared/statements.hpp"
+
+#include <tuple>  //  std::tuple
+#include <type_traits>  //  std::false_type, std::true_type
+#include <utility>  //  std::move
+
+
+namespace psql_orm {
+    namespace internal {
+
+        /**
+         *  The statements a storage prepares (D13), each the call of the storage of the same name kept as a value:
+         *  `storage.prepare(get_all<User>(where(c(&User::id) > 10)))` is `storage.get_all<User>(where(...))` run
+         *  later, any number of times, with the values changed by get<N>(statement) in between.
+         */
+        template<class O, class ...Cs>
+        struct get_all_t {
+            using object_type = O;
+            using conditions_type = std::tuple<Cs...>;
+
+            conditions_type conditions;
+        };
+
+        template<class O, class ...Ids>
+        struct get_t {
+            using object_type = O;
+            using ids_type = std::tuple<Ids...>;
+
+            ids_type ids;
+        };
+
+        template<class O>
+        struct insert_t {
+            using object_type = O;
+
+            O object;
+        };
+
+        template<class O>
+        struct update_t {
+            using object_type = O;
+
+            O object;
+        };
+
+        template<class O, class ...Ids>
+        struct remove_t {
+            using object_type = O;
+            using ids_type = std::tuple<Ids...>;
+
+            ids_type ids;
+        };
+
+        template<class O, class ...Cs>
+        struct remove_all_t {
+            using object_type = O;
+            using conditions_type = std::tuple<Cs...>;
+
+            conditions_type conditions;
+        };
+
+        template<class S, class ...Cs>
+        struct update_all_t {
+            using set_type = S;
+            using conditions_type = std::tuple<Cs...>;
+
+            S assigns;
+            conditions_type conditions;
+        };
+
+        /**
+         *  `SELECT ...` as a value: prepared, or a subquery of another statement, `in(&User::id, select(...))`,
+         *  `exists(select(...))`, `c(&User::visits) > select(avg(&User::visits))`.
+         */
+        template<class S, class ...Args>
+        struct select_t : expression_tag {
+            using selected_type = S;
+            using clauses_type = std::tuple<Args...>;
+
+            select_t(S selected, clauses_type clauses) : selected(std::move(selected)), clauses(std::move(clauses)) {}
+
+            S selected;
+            clauses_type clauses;
+        };
+
+        template<class T>
+        struct is_update_statement : std::false_type {};
+
+        template<class O>
+        struct is_update_statement<update_t<O>> : std::true_type {};
+    }
+
+    /**
+     *  storage.get_all<O>(conditions...) to prepare.
+     */
+    template<class O, class ...Cs>
+    internal::get_all_t<O, Cs...> get_all(Cs ...conditions) {
+        return {{std::move(conditions)...}};
+    }
+
+    /**
+     *  storage.get<O>(ids...) to prepare.
+     */
+    template<class O, class ...Ids>
+    internal::get_t<O, Ids...> get(Ids ...ids) {
+        return {{std::move(ids)...}};
+    }
+
+    /**
+     *  storage.insert(object) to prepare; get<0>(statement) is the object.
+     */
+    template<class O>
+    internal::insert_t<O> insert(O object) {
+        return {std::move(object)};
+    }
+
+    /**
+     *  storage.update(object) to prepare; get<0>(statement) is the object.
+     */
+    template<class O>
+    internal::update_t<O> update(O object) {
+        return {std::move(object)};
+    }
+
+    /**
+     *  storage.remove<O>(ids...) to prepare.
+     */
+    template<class O, class ...Ids>
+    internal::remove_t<O, Ids...> remove(Ids ...ids) {
+        return {{std::move(ids)...}};
+    }
+
+    /**
+     *  storage.remove_all<O>(where(...)) to prepare.
+     */
+    template<class O, class ...Cs>
+    internal::remove_all_t<O, Cs...> remove_all(Cs ...conditions) {
+        return {{std::move(conditions)...}};
+    }
+
+    /**
+     *  storage.update_all(set(...), where(...)) to prepare.
+     */
+    template<class ...As, class ...Cs>
+    internal::update_all_t<internal::set_t<As...>, Cs...> update_all(internal::set_t<As...> assigns,
+                                                                     Cs ...conditions) {
+        return {std::move(assigns), {std::move(conditions)...}};
+    }
+
+    /**
+     *  storage.select(selected, clauses...) to prepare, or a subquery of another statement. A subquery that
+     *  names columns of the statement around it (correlated) gives its own tables with from<T>(): without it the
+     *  tables of FROM are those of all its columns, the outer ones too.
+     */
+    template<class S, class ...Args>
+    internal::select_t<internal::selected_t<S>, Args...> select(S selected, Args ...clauses) {
+        return {internal::make_selected(std::move(selected)), {std::move(clauses)...}};
     }
 }
 
@@ -5593,6 +5803,33 @@ namespace psql_orm {
         struct select_row<columns_t<Es...>, Joins> {
             using type = typename select_fields<columns_t<Es...>, Joins>::type;
         };
+
+        /**
+         *  The fields of a row of a query: those of its selected expressions.
+         */
+        template<class Q>
+        struct query_fields;
+
+        template<class S, class ...Args>
+        struct query_fields<select_t<S, Args...>> {
+            using type = typename select_fields<S, joins_of_t<Args...>>::type;
+        };
+
+        /**
+         *  A subquery as a value: its only selected expression, std::optional as it is NULL without rows.
+         */
+        template<class Q>
+        struct subquery_value_type {
+            using fields_type = typename query_fields<Q>::type;
+            static_assert(std::tuple_size<fields_type>::value == 1, "a subquery as a value selects one expression");
+            using field_type = std::tuple_element_t<0, fields_type>;
+            using type = std::conditional_t<nullable_traits<field_type>::is_nullable,
+                                            field_type,
+                                            std::optional<field_type>>;
+        };
+
+        template<class S, class ...Args>
+        struct expression_type<select_t<S, Args...>> : subquery_value_type<select_t<S, Args...>> {};
     }
 }
 
@@ -5990,158 +6227,6 @@ namespace psql_orm {
     }
 }
 
-// #include "prepared/statements.hpp"
-
-#include <tuple>  //  std::tuple
-#include <type_traits>  //  std::false_type, std::true_type
-#include <utility>  //  std::move
-
-
-namespace psql_orm {
-    namespace internal {
-
-        /**
-         *  The statements a storage prepares (D13), each the call of the storage of the same name kept as a value:
-         *  `storage.prepare(get_all<User>(where(c(&User::id) > 10)))` is `storage.get_all<User>(where(...))` run
-         *  later, any number of times, with the values changed by get<N>(statement) in between.
-         */
-        template<class O, class ...Cs>
-        struct get_all_t {
-            using object_type = O;
-            using conditions_type = std::tuple<Cs...>;
-
-            conditions_type conditions;
-        };
-
-        template<class O, class ...Ids>
-        struct get_t {
-            using object_type = O;
-            using ids_type = std::tuple<Ids...>;
-
-            ids_type ids;
-        };
-
-        template<class O>
-        struct insert_t {
-            using object_type = O;
-
-            O object;
-        };
-
-        template<class O>
-        struct update_t {
-            using object_type = O;
-
-            O object;
-        };
-
-        template<class O, class ...Ids>
-        struct remove_t {
-            using object_type = O;
-            using ids_type = std::tuple<Ids...>;
-
-            ids_type ids;
-        };
-
-        template<class O, class ...Cs>
-        struct remove_all_t {
-            using object_type = O;
-            using conditions_type = std::tuple<Cs...>;
-
-            conditions_type conditions;
-        };
-
-        template<class S, class ...Cs>
-        struct update_all_t {
-            using set_type = S;
-            using conditions_type = std::tuple<Cs...>;
-
-            S assigns;
-            conditions_type conditions;
-        };
-
-        template<class S, class ...Args>
-        struct select_t {
-            using selected_type = S;
-            using clauses_type = std::tuple<Args...>;
-
-            S selected;
-            clauses_type clauses;
-        };
-
-        template<class T>
-        struct is_update_statement : std::false_type {};
-
-        template<class O>
-        struct is_update_statement<update_t<O>> : std::true_type {};
-    }
-
-    /**
-     *  storage.get_all<O>(conditions...) to prepare.
-     */
-    template<class O, class ...Cs>
-    internal::get_all_t<O, Cs...> get_all(Cs ...conditions) {
-        return {{std::move(conditions)...}};
-    }
-
-    /**
-     *  storage.get<O>(ids...) to prepare.
-     */
-    template<class O, class ...Ids>
-    internal::get_t<O, Ids...> get(Ids ...ids) {
-        return {{std::move(ids)...}};
-    }
-
-    /**
-     *  storage.insert(object) to prepare; get<0>(statement) is the object.
-     */
-    template<class O>
-    internal::insert_t<O> insert(O object) {
-        return {std::move(object)};
-    }
-
-    /**
-     *  storage.update(object) to prepare; get<0>(statement) is the object.
-     */
-    template<class O>
-    internal::update_t<O> update(O object) {
-        return {std::move(object)};
-    }
-
-    /**
-     *  storage.remove<O>(ids...) to prepare.
-     */
-    template<class O, class ...Ids>
-    internal::remove_t<O, Ids...> remove(Ids ...ids) {
-        return {{std::move(ids)...}};
-    }
-
-    /**
-     *  storage.remove_all<O>(where(...)) to prepare.
-     */
-    template<class O, class ...Cs>
-    internal::remove_all_t<O, Cs...> remove_all(Cs ...conditions) {
-        return {{std::move(conditions)...}};
-    }
-
-    /**
-     *  storage.update_all(set(...), where(...)) to prepare.
-     */
-    template<class ...As, class ...Cs>
-    internal::update_all_t<internal::set_t<As...>, Cs...> update_all(internal::set_t<As...> assigns,
-                                                                     Cs ...conditions) {
-        return {std::move(assigns), {std::move(conditions)...}};
-    }
-
-    /**
-     *  storage.select(selected, clauses...) to prepare.
-     */
-    template<class S, class ...Args>
-    internal::select_t<internal::selected_t<S>, Args...> select(S selected, Args ...clauses) {
-        return {internal::make_selected(std::move(selected)), {std::move(clauses)...}};
-    }
-}
-
 namespace psql_orm {
     namespace internal {
 
@@ -6271,6 +6356,13 @@ namespace psql_orm {
         struct bound_values<cast_t<T, E>> {
             static auto of(cast_t<T, E> &node) {
                 return bound_values_of(node.expression);
+            }
+        };
+
+        template<class Q>
+        struct bound_values<exists_t<Q>> {
+            static auto of(exists_t<Q> &node) {
+                return bound_values_of(node.query);
             }
         };
 
@@ -6829,7 +6921,8 @@ namespace psql_orm {
 // #include "statement_serializer/query_expression.hpp"
 
 #include <string>  //  std::string
-#include <type_traits>  //  std::is_same, std::decay_t
+#include <tuple>  //  std::get
+#include <type_traits>  //  std::is_same, std::decay_t, std::false_type
 
 
 namespace psql_orm {
@@ -6846,6 +6939,22 @@ namespace psql_orm {
 
         template<class Tables, class E>
         struct query_expression_serializer;
+
+        /**
+         *  The SQL of a subquery without parentheses, its values numbered after those before it; defined with
+         *  serialize_select.
+         */
+        template<class Tables, class Q>
+        std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values);
+
+        /**
+         *  The values of IN are one subquery: `IN (SELECT ...)`, not a list of one value.
+         */
+        template<class ...Vs>
+        struct is_subquery_list : std::false_type {};
+
+        template<class Q>
+        struct is_subquery_list<Q> : is_subquery<Q> {};
 
         template<class Tables, class M>
         struct query_expression_serializer<Tables, column_pointer_t<M>> {
@@ -6918,14 +7027,18 @@ namespace psql_orm {
                                          bool nested) {
                 std::string result = serialize_query_expression(tables, node.operand, values, true) +
                                      (node.negated ? " NOT IN (" : " IN (");
-                bool first = true;
-                iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
-                    if (!first) {
-                        result += ", ";
-                    }
-                    first = false;
-                    result += serialize_query_expression(tables, value, values, false);
-                });
+                if constexpr (is_subquery_list<Vs...>::value) {
+                    result += serialize_subquery(tables, std::get<0>(node.values), values);
+                } else {
+                    bool first = true;
+                    iterate_tuple(node.values, [&tables, &values, &result, &first](auto &value) {
+                        if (!first) {
+                            result += ", ";
+                        }
+                        first = false;
+                        result += serialize_query_expression(tables, value, values, false);
+                    });
+                }
                 result += ")";
                 return nested ? "(" + result + ")" : result;
             }
@@ -7010,6 +7123,13 @@ namespace psql_orm {
                 using value_type = typename nullable_traits<T>::value_type;
                 return "CAST(" + serialize_query_expression(tables, node.expression, values, false) + " AS " +
                        std::string(type_traits<value_type>::sql_type_name) + ")";
+            }
+        };
+
+        template<class Tables, class Q>
+        struct query_expression_serializer<Tables, exists_t<Q>> {
+            static std::string serialize(const Tables &tables, const exists_t<Q> &node, parameters &values, bool) {
+                return "EXISTS (" + serialize_subquery(tables, node.query, values) + ")";
             }
         };
 
@@ -7442,11 +7562,11 @@ namespace psql_orm {
         /**
          *  `SELECT ... FROM ... JOIN ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT $n OFFSET $m` of the
          *  selected expressions and the clauses, in this order whatever the order of the arguments, so that the
-         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM are those of the columns
-         *  in the select, its joins (ON), where, group_by and order_by that are not joined; none, no FROM, and a
-         *  join without a table in FROM throws orm_error_code::join_without_from before anything is sent. Several
-         *  tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds tighter than a comma,
-         *  so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
+         *  numbers of the parameters follow the text. Without from<T>() the tables of FROM
+         *  are those of the columns in the select, its joins (ON), where, group_by and order_by that are not joined;
+         *  none, no FROM, and a join without a table in FROM throws orm_error_code::join_without_from before anything
+         *  is sent. Several tables of FROM are joined with CROSS JOIN rather than a comma: in PostgreSQL JOIN binds
+         *  tighter than a comma, so ON after "a", "b" could not see "a", while the chain of JOINs is left-associative.
          */
         template<class Tables, class S, class Clauses>
         select_statement serialize_select(const Tables &tables, const S &selected, const Clauses &clauses,
@@ -7540,6 +7660,22 @@ namespace psql_orm {
             statement.sql += serialize_order_by_limit_offset(tables, clauses, values);
             return statement;
         }
+
+        template<class Tables, class Q>
+        std::string serialize_subquery(const Tables &tables, const Q &query, parameters &values) {
+            return serialize_select(tables, query.selected, query.clauses, values).sql;
+        }
+
+        /**
+         *  `(SELECT ...)`, a subquery as a value.
+         */
+        template<class Tables, class S, class ...Args>
+        struct query_expression_serializer<Tables, select_t<S, Args...>> {
+            static std::string serialize(const Tables &tables, const select_t<S, Args...> &query, parameters &values,
+                                         bool) {
+                return "(" + serialize_subquery(tables, query, values) + ")";
+            }
+        };
     }
 }
 

@@ -5,6 +5,7 @@
 #include <utility>  //  std::move
 
 #include "../expressions/assign.hpp"
+#include "../expressions/expression.hpp"
 #include "../statements/conditions.hpp"
 #include "../statements/select.hpp"
 
@@ -71,10 +72,16 @@ namespace psql_orm {
             conditions_type conditions;
         };
 
+        /**
+         *  `SELECT ...` as a value: prepared, or a subquery of another statement, `in(&User::id, select(...))`,
+         *  `exists(select(...))`, `c(&User::visits) > select(avg(&User::visits))`.
+         */
         template<class S, class ...Args>
-        struct select_t {
+        struct select_t : expression_tag {
             using selected_type = S;
             using clauses_type = std::tuple<Args...>;
+
+            select_t(S selected, clauses_type clauses) : selected(std::move(selected)), clauses(std::move(clauses)) {}
 
             S selected;
             clauses_type clauses;
@@ -145,7 +152,9 @@ namespace psql_orm {
     }
 
     /**
-     *  storage.select(selected, clauses...) to prepare.
+     *  storage.select(selected, clauses...) to prepare, or a subquery of another statement. A subquery that
+     *  names columns of the statement around it (correlated) gives its own tables with from<T>(): without it the
+     *  tables of FROM are those of all its columns, the outer ones too.
      */
     template<class S, class ...Args>
     internal::select_t<internal::selected_t<S>, Args...> select(S selected, Args ...clauses) {
