@@ -68,8 +68,6 @@ A row in **bold** in the notes names a difference from sqlite_orm that is not a 
 | `internal::storage_base` | `internal::storage_base` | `dev/execution/storage_base.h` |  |  |
 | `internal::storage_base::drop_table` | `storage_base::drop_table` | `dev/execution/storage_base.h` |  | `drop_table(const std::string&)` |
 | `internal::storage_base::drop_table_if_exists` | `storage_base::drop_table_if_exists` | `dev/execution/storage_base.h` |  | `drop_table_if_exists(const std::string&)` |
-| `internal::storage_base::execute_sql` |  |  | new, 2026-12-17, docs/api-plan.md D9 (the plan of #838, fnc12/psql_orm#1) | raw SQL without results; values bound as parameters |
-| `internal::storage_base::select_sql` |  |  | new, 2026-12-17, docs/api-plan.md D9 (the plan of #838, fnc12/psql_orm#1) | `select_sql<std::tuple<int64_t, std::string>>("SELECT ... WHERE x = $1", 42)` |
 | `internal::storage_base::table_exists` | `storage_base::table_exists` | `dev/execution/storage_base.h` |  | `table_exists(const std::string&)` |
 | `internal::storage_base::transaction` | `storage_base::transaction` | `dev/execution/storage_base.h` |  | also takes the options of D12 before the function |
 | `internal::storage_base::transaction_guard` | `storage_base::transaction_guard` | `dev/execution/storage_base.h` |  | also takes the options of D12 |

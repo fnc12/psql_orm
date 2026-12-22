@@ -438,6 +438,8 @@ WAITING_NAMES = frozenset({
 # status, since the reference to an approval is written by the author of the row; the list only grows
 REJECTED_NAMES = frozenset({
     "create_table",  # the owner, 2026-12-19: tables are made by sync_schema only, as in sqlite_orm
+    "execute_sql",   # the owner, 2026-12-22: no raw SQL, sqlite_orm has none; everything through the DSL
+    "select_sql",    # the owner, 2026-12-22: same
 })
 CLASS_ITEM = re.compile(r"^- `([^`]+)`")
 CLASSES_HEADING = "## Classes of internal the user works with"

@@ -15,6 +15,15 @@ A C++ ORM for PostgreSQL built the way sqlite_orm is built: the schema is declar
 structs, tuples or scalars. A user of sqlite_orm should be able to read psql_orm code without a manual. Dual license,
 like sqlite_orm: AGPL-3.0 and a commercial license for closed-source use.
 
+Two principles that decide every API question (the owner, 2026-12-22):
+
+- **No strings.** There is no API that takes SQL as text, never. Whatever the DSL lacks is added to the DSL. The point of
+  the library is that its user gives up strings for good; a string escape hatch would make it one more ordinary ORM.
+- **Map the DBMS, not the SQL standard.** sqlite_orm follows SQLite, not standard SQL: SQLite has both `sum` and `total`
+  (one of them nullable), so sqlite_orm has both. psql_orm follows PostgreSQL the same way: what PostgreSQL has, with its
+  own names and behaviour, is mapped as it is; nothing "typical for an ORM" is invented on top. A name that sqlite_orm
+  does not have is allowed only when it maps a feature of PostgreSQL and the owner approved it.
+
 It talks to the server through libpq, the official C client of PostgreSQL. It does not implement the wire protocol
 itself: libpq brings TLS, GSSAPI, SCRAM authentication, `service` files, `PGPASSFILE`, multi-host connection
 strings and target-session-attrs for free, and is installed wherever PostgreSQL is.
@@ -127,7 +136,7 @@ auto storage = psql_orm::make_storage("host=localhost dbname=app",
 - Indexes: `make_index` / `make_unique_index` over columns or expressions, `.where(...)` for partial indexes,
   `.using_(index_method::gin)` and the other methods, `.include(...)`.
 - Enums: `make_enum<E>(name, mapping)` creates `CREATE TYPE ... AS ENUM` and binds `E` to it.
-- Views, triggers, sequences, partitions: not in the first release; raw SQL covers them (D9).
+- Views, triggers, sequences, partitions: not in the first release; they come later through the DSL, as `make_view` and `make_trigger` of sqlite_orm. No raw SQL API (the owner, 2026-12-22).
 
 **D6. `sync_schema`.** Same contract as sqlite_orm (`sync_schema(preserve)` returns what it did per table), with two
 PostgreSQL advantages used deliberately: DDL is transactional, so `sync_schema` runs in one transaction and either
@@ -265,9 +274,7 @@ optionally `to_literal` (the text form used for constants in utility statements,
 replaces the three traits of sqlite_orm (`type_printer`, `statement_binder`, `row_extractor`), because in PostgreSQL
 they always change together.
 
-**D9. Raw SQL.** For what the DSL does not cover: `storage.execute_sql("...")` for statements without results, and
-`storage.select_sql<std::tuple<int64_t, std::string>>("SELECT ... WHERE x = $1", 42)` with parameters bound by the
-same type traits. Values still never go into the text.
+**D9. No raw SQL.** sqlite_orm has no `execute_sql`/`select_sql`, and neither does psql_orm: everything goes through the typed DSL (the owner, 2026-12-22; the earlier D9 with raw SQL is withdrawn).
 
 **D10. Results and errors.** One internal executor owns each `PGresult` (RAII, `PQclear` on every path). Errors:
 
@@ -415,7 +422,7 @@ Each item is one card and one pull request with tests; each leaves the library u
 13. Types: `json` / `jsonb`, arrays, enums; `type_traits` extension point documented.
 14. `iterate` (D14).
 15. CTEs, `UNION` and friends, subqueries, `DISTINCT ON`, row locks, window functions.
-16. Raw SQL (D9), indexes, schemas.
+16. Indexes, schemas.
 17. `async_io_context` and `async_storage`: connect and CRUD (D15).
 18. Asynchronous transactions, cursors, pipeline mode.
 19. Cancellation, `LISTEN` / `NOTIFY`.
