@@ -572,24 +572,6 @@ every `begin()` sends it again.
 - The view and its iterators refer to the storage and must not outlive it; dereferencing the end iterator throws
   `std::system_error` with `orm_error_code::trying_to_dereference_null_iterator`.
 
-## Raw SQL
-
-For what the DSL does not cover, views, triggers, functions and sequences among them (D9):
-
-```cpp
-storage.execute_sql("CREATE VIEW adults AS SELECT * FROM users WHERE age >= 18");
-storage.execute_sql("UPDATE users SET visits = visits + 1 WHERE id = $1", id);
-auto rows = storage.select_sql<std::tuple<int64_t, std::string>>("SELECT id, email FROM users WHERE id > $1", 42);
-auto emails = storage.select_sql<std::string>("SELECT email FROM adults");
-```
-
-- Values are bound to `$1`, `$2`, ... by `type_traits`, as every query binds them; they never go into the text.
-- `execute_sql` without values sends the text as it is (`PQexec`), several statements included; with values the
-  text is one statement. A statement that returns rows is an error there: `select_sql` reads rows.
-- `select_sql<Row>` returns a `std::vector<Row>`: `Row` is a `std::tuple` with a field per column of the result, or
-  one type for a result of one column. The columns are checked as every result is (`column_count_mismatch`,
-  `type_mismatch`, a column named by its number from 1).
-
 ## Requirements
 
 - C++17: GCC 9, Clang with libc++ 8 (Xcode 11), Visual Studio 2017 15.9 or newer (docs/api-plan.md, D1).
