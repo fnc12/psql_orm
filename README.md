@@ -4,6 +4,11 @@ A header-only C++ ORM for PostgreSQL, built the way [sqlite_orm](https://github.
 schema is declared in C++ over plain structs, queries are C++ expressions serialized to SQL, results come back as
 structs. It talks to the server through libpq. Site: [psqlorm.org](https://psqlorm.org).
 
+No strings. As in sqlite_orm, there is no API that takes SQL as text: every statement is a C++ expression, and what
+is missing is added to the DSL rather than let through as a string. psql_orm maps PostgreSQL itself, not the SQL
+standard: what PostgreSQL has, with its own names and quirks, is what psql_orm has, the way sqlite_orm maps SQLite
+(`sum` and `total` both exist there because SQLite has both).
+
 **Status: early development.** The API is fixed in advance in [docs/api-plan.md](docs/api-plan.md) and implemented
 one feature at a time in the order of its section 11. What works today is the 2023 core: `make_storage`,
 `make_table`, `make_column`, `primary_key()`, `insert`, `update`, `get`, `get_all`, `remove`, `remove_all`, `begin`,
@@ -470,12 +475,13 @@ storage.transaction(isolation::serializable, access::read_only, deferrable(), [&
     return true;
 });
 
+std::vector<Line> lines = {{order.id, 1, 1200, 2}, {order.id, 2, 350, 1}};
 storage.transaction([&] {
     storage.insert(order);
-    storage.savepoint("lines", [&] {   // SAVEPOINT "lines"
+    storage.savepoint("order_lines", [&] {   // SAVEPOINT "order_lines"
         storage.insert_range(lines.begin(), lines.end());
-        return valid(lines);           // RELEASE SAVEPOINT, or ROLLBACK TO SAVEPOINT: the order is kept either way
-    });
+        return std::all_of(lines.begin(), lines.end(), [](const Line &line) { return line.quantity > 0; });
+    });                                        // true: RELEASE SAVEPOINT; false: ROLLBACK TO SAVEPOINT, the order is kept either way
     return true;
 });
 
